@@ -2,7 +2,7 @@
 
 Idle-GPU Mixture-of-Agents (MoA) distillation engine, deterministic execution verifier, anti-regression promotion gate, and [Mesh-LLM](https://github.com/Mesh-LLM/mesh-llm) v3 plugin (`model-trainer.v1`).
 
-Distills verified network intelligence captured via `MESH_MOA_CAPTURE_PATH` ([Mesh-LLM/mesh-llm#3298](https://github.com/Mesh-LLM/mesh-llm/pull/3298)) into small node-local `Q4_K_M` GGUF models for [Mesh-LLM/mesh-llm#2575](https://github.com/Mesh-LLM/mesh-llm/issues/2575) and [#1923](https://github.com/Mesh-LLM/mesh-llm/issues/1923), with **0 MB idle GPU VRAM**, instant **`local_inference_observation.v1` process-group preemption** when local inference arrives, deterministic execution verification (`rusqlite` read-only SQLite, sandboxed `jq`, CLI rubrics), `#3298` worker-draft DPO mining, and a mandatory pre-registered **`GO / NO-GO` promotion gate**.
+Distills verified network intelligence captured via `MESH_MOA_CAPTURE_PATH` ([Mesh-LLM/mesh-llm#3298](https://github.com/Mesh-LLM/mesh-llm/pull/3298), shipped in `mesh-llm v0.81.0+`) into small node-local `Q4_K_M` GGUF models for [Mesh-LLM/mesh-llm#2575](https://github.com/Mesh-LLM/mesh-llm/issues/2575) and [#1923](https://github.com/Mesh-LLM/mesh-llm/issues/1923), with **0 MB idle GPU VRAM**, instant **`local_inference_observation.v1` process-group preemption** when local inference arrives, deterministic execution verification (`rusqlite` read-only SQLite, sandboxed `jq`, CLI rubrics), `#3298` worker-draft DPO mining, and a mandatory pre-registered **`GO / NO-GO` promotion gate**.
 
 ## Gate 0 Empirical Result: **`GO`** (`4/4` Pre-Registered Gates Pass)
 
@@ -21,7 +21,7 @@ Evaluated end-to-end through **unmodified `mesh-llm serve`** (`Q4_K_M`, `2.53 Gi
 
 - **`18x` strict task success** (`1/50 -> 18/50`, `31W / 4L / 15T`, two-sided sign test `p < 4e-6`), closing **`63.2%`** of the reasoning gap to the live 27B/35B public-mesh MoA teacher at **`1.77x` lower p50 latency** (`14.84 s` vs. `26.28 s`) with **`10/10` control retention** and **`0.0%` grounding violations**.
 - Full 4-round progression (including honest `NO-GO` bounds in `v1` CLI regex, `v2` 3-language regression proof, and `v3` cold-start `jq`): [benchmarks/gate0/README.md](benchmarks/gate0/README.md).
-- *Capture provenance note:* Because of a public-mesh `first_answer_grace` early-cancellation quirk (`1500 ms` from dispatch canceling workers on all-big-tier committees), v4/v4.1 training capture combined live public-mesh `#3298` turns with an unmodified `#3298` Rust private-gateway MoA pool over open-weight Qwen3 (`qwen3-14b`, `qwen3-32b`, `qwen3-235b-a22b-2507`). Held-out evaluation ran against the unmodified live public-mesh MoA teacher.
+- *Capture provenance note:* Before [Mesh-LLM/mesh-llm#3316](https://github.com/Mesh-LLM/mesh-llm/pull/3316) shipped in `mesh-llm v0.81.0`, a public-mesh `first_answer_grace` early-cancellation quirk (`1500 ms` from dispatch canceling workers on all-big-tier committees) skipped synthesis on multi-second public turns, so v4/v4.1 training capture combined live public-mesh `#3298` turns with an unmodified `#3298` Rust private-gateway MoA pool over open-weight Qwen3 (`qwen3-14b`, `qwen3-32b`, `qwen3-235b-a22b-2507`). Held-out evaluation ran against the unmodified live public-mesh MoA teacher.
 
 ## Architecture (`layerstream` Coordinator Pattern)
 
@@ -40,9 +40,10 @@ Evaluated end-to-end through **unmodified `mesh-llm serve`** (`Q4_K_M`, `2.53 Gi
 [[plugin]]
 name = "mesh-distill"
 allow_inference_observation = true
-args = [
-  "--jobs-dir", "/var/lib/mesh-llm/distill-jobs",
-]
+
+[plugin.settings]
+jobs_dir = "/var/lib/mesh-llm/distill-jobs"
+preempt_on_inference = true
 ```
 
 ## Standalone CLI

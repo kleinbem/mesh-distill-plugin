@@ -399,12 +399,16 @@ impl JobStore {
     /// # Errors
     ///
     /// Returns [`JobError`] if persistence fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
     pub fn plan(&self, spec: JobSpec) -> Result<JobRecord, JobError> {
         spec.validate()?;
         let _guard = self
             .write_lock
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .expect("job store write lock poisoned");
         let now = now_unix_secs();
         let record = JobRecord {
             id: JobId::generate(),
@@ -472,6 +476,11 @@ impl JobStore {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let expected_id = JobId::try_new(stem)?;
             let raw = fs::read_to_string(&path).map_err(|source| JobError::Io {
                 path: path.display().to_string(),
                 source,
@@ -481,6 +490,13 @@ impl JobStore {
                     path: path.display().to_string(),
                     source,
                 })?;
+            if rec.id != expected_id {
+                return Err(JobError::MismatchedId {
+                    path: path.display().to_string(),
+                    expected: expected_id,
+                    found: rec.id,
+                });
+            }
             records.push(rec);
         }
         records.sort_by(|a, b| {
@@ -496,6 +512,10 @@ impl JobStore {
     /// # Errors
     ///
     /// Returns [`JobError::InvalidTransition`] if attempting to move out of a terminal state.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
     pub fn transition(
         &self,
         id: &JobId,
@@ -505,7 +525,7 @@ impl JobStore {
         let _guard = self
             .write_lock
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .expect("job store write lock poisoned");
         let mut record = self.load(id)?;
         if record.phase.is_terminal() && record.phase != next {
             return Err(JobError::InvalidTransition {

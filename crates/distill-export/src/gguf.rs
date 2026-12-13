@@ -830,10 +830,7 @@ pub fn execute_quantize_plan(plan: &ExportPlan) -> Result<ArtifactManifest, Expo
         let manifest_path = work_dir.join("artifact-manifest.json");
         let mut bytes = serde_json::to_vec_pretty(&manifest)?;
         bytes.push(b'\n');
-        fs::write(&manifest_path, bytes).map_err(|source| ExportError::Io {
-            path: manifest_path.display().to_string(),
-            source,
-        })?;
+        write_bytes_atomic(work_dir, &manifest_path, "artifact-manifest", &bytes)?;
     }
     Ok(manifest)
 }
@@ -849,18 +846,16 @@ pub struct PromotedSlot {
     pub previous_gguf: Option<PathBuf>,
 }
 
-fn write_slot_atomic(
-    slot_dir: &Path,
-    active_json_path: &Path,
-    slot: &PromotedSlot,
+fn write_bytes_atomic(
+    dir: &Path,
+    dest_path: &Path,
+    prefix: &str,
+    payload: &[u8],
 ) -> Result<(), ExportError> {
-    let tmp_path = slot_dir.join(format!(".active.{}.json.tmp", Uuid::new_v4()));
-    let mut payload = serde_json::to_vec_pretty(slot)?;
-    payload.push(b'\n');
-
+    let tmp_path = dir.join(format!(".{prefix}.{}.json.tmp", Uuid::new_v4()));
     let write_and_sync = || -> Result<(), std::io::Error> {
         let mut f = File::create(&tmp_path)?;
-        f.write_all(&payload)?;
+        f.write_all(payload)?;
         f.sync_all()?;
         Ok(())
     };
@@ -871,18 +866,28 @@ fn write_slot_atomic(
             source,
         });
     }
-    fs::rename(&tmp_path, active_json_path).map_err(|source| {
+    fs::rename(&tmp_path, dest_path).map_err(|source| {
         let _ = fs::remove_file(&tmp_path);
         ExportError::Io {
-            path: active_json_path.display().to_string(),
+            path: dest_path.display().to_string(),
             source,
         }
     })?;
     #[cfg(unix)]
-    if let Ok(dir) = File::open(slot_dir) {
-        let _ = dir.sync_all();
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
     }
     Ok(())
+}
+
+fn write_slot_atomic(
+    slot_dir: &Path,
+    active_json_path: &Path,
+    slot: &PromotedSlot,
+) -> Result<(), ExportError> {
+    let mut payload = serde_json::to_vec_pretty(slot)?;
+    payload.push(b'\n');
+    write_bytes_atomic(slot_dir, active_json_path, "active", &payload)
 }
 
 /// Promote `candidate_gguf` into `slot_dir/active.json` ONLY when `verdict.decision == Decision::Go`.

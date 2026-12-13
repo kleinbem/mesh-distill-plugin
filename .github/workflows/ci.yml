@@ -118,6 +118,12 @@ jobs:
         with:
           args: "format --check workers benchmarks/gate0/src benchmarks/gate0/tests"
 
+      - name: Type check (Pyright & Mypy)
+        run: |
+          python -m pip install --disable-pip-version-check "benchmarks/gate0[typecheck]"
+          (cd benchmarks/gate0 && pyright && mypy src)
+          pyright workers
+
       - name: Unit tests
         run: PYTHONPATH=benchmarks/gate0/src python -m unittest discover -s benchmarks/gate0/tests -v
 

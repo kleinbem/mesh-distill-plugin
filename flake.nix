@@ -42,6 +42,8 @@
             jq
             python3
             ruff
+            pyright
+            mypy
           ];
         };
 

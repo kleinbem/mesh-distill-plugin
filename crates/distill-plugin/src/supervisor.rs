@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use distill_core::{JobError, JobId, JobPhase, JobRecord, JobSpec, JobStore};
@@ -95,6 +95,22 @@ struct WorkerJobEnvelope {
     spec: JobSpec,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostPluginSettings {
+    jobs_dir: Option<String>,
+    worker_python: Option<String>,
+    worker_script: Option<String>,
+    preempt_on_inference: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+struct RuntimeConfig {
+    store: JobStore,
+    worker_python: PathBuf,
+    worker_script: PathBuf,
+}
+
 struct RunningWorker {
     job_id: JobId,
     pid: Option<u32>,
@@ -115,9 +131,7 @@ struct SupervisorInner {
 /// Coordinates isolated GPU training subprocesses against live Mesh-LLM inference activity.
 #[derive(Clone)]
 pub struct TrainerSupervisor {
-    store: JobStore,
-    worker_python: PathBuf,
-    worker_script: PathBuf,
+    config: Arc<RwLock<RuntimeConfig>>,
     inner: Arc<Mutex<SupervisorInner>>,
     finalizing_notify: Arc<tokio::sync::Notify>,
 }
@@ -129,11 +143,13 @@ const _: () = {
 
 impl fmt::Debug for TrainerSupervisor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TrainerSupervisor")
-            .field("store", &self.store)
-            .field("worker_python", &self.worker_python)
-            .field("worker_script", &self.worker_script)
-            .finish_non_exhaustive()
+        let mut s = f.debug_struct("TrainerSupervisor");
+        if let Ok(cfg) = self.config.try_read() {
+            s.field("store", &cfg.store)
+                .field("worker_python", &cfg.worker_python)
+                .field("worker_script", &cfg.worker_script);
+        }
+        s.finish_non_exhaustive()
     }
 }
 
@@ -147,9 +163,11 @@ impl TrainerSupervisor {
         preempt_policy: PreemptPolicy,
     ) -> Self {
         Self {
-            store,
-            worker_python,
-            worker_script,
+            config: Arc::new(RwLock::new(RuntimeConfig {
+                store,
+                worker_python,
+                worker_script,
+            })),
             inner: Arc::new(Mutex::new(SupervisorInner {
                 observation_state: "unsubscribed".to_string(),
                 active_inferences: BTreeSet::new(),
@@ -164,10 +182,111 @@ impl TrainerSupervisor {
         }
     }
 
-    /// Borrow the underlying [`JobStore`].
+    /// Return a clone of the active [`JobStore`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal configuration lock was poisoned.
     #[must_use]
-    pub fn store(&self) -> &JobStore {
-        &self.store
+    pub fn store(&self) -> JobStore {
+        self.config
+            .read()
+            .expect("supervisor config lock poisoned")
+            .store
+            .clone()
+    }
+
+    /// Return the configured isolated worker Python executable path.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal configuration lock was poisoned.
+    #[must_use]
+    pub fn worker_python(&self) -> PathBuf {
+        self.config
+            .read()
+            .expect("supervisor config lock poisoned")
+            .worker_python
+            .clone()
+    }
+
+    /// Apply `[plugin.settings]` JSON delivered by `mesh-llm` during `Initialize`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason suitable for `PluginError::startup_disabled` if
+    /// `settings_json` contains unknown fields, blank paths, or an unopenable `jobs_dir`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal configuration lock was poisoned.
+    pub async fn apply_settings_json(&self, settings_json: &str) -> Result<(), String> {
+        let trimmed = settings_json.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let parsed: HostPluginSettings = serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid plugin settings JSON: {e}"))?;
+
+        let new_store = if let Some(raw_dir) = parsed.jobs_dir {
+            let dir = raw_dir.trim().to_string();
+            if dir.is_empty() {
+                return Err("plugin setting `jobs_dir` cannot be empty".to_string());
+            }
+            let opened = tokio::task::spawn_blocking(move || JobStore::open(&dir))
+                .await
+                .map_err(|e| format!("open jobs_dir join failed: {e}"))?
+                .map_err(|e| format!("failed opening plugin `jobs_dir`: {e}"))?;
+            Some(opened)
+        } else {
+            None
+        };
+
+        let new_python = match parsed.worker_python {
+            Some(raw) => {
+                let s = raw.trim();
+                if s.is_empty() {
+                    return Err("plugin setting `worker_python` cannot be empty".to_string());
+                }
+                Some(PathBuf::from(s))
+            }
+            None => None,
+        };
+        let new_script = match parsed.worker_script {
+            Some(raw) => {
+                let s = raw.trim();
+                if s.is_empty() {
+                    return Err("plugin setting `worker_script` cannot be empty".to_string());
+                }
+                Some(PathBuf::from(s))
+            }
+            None => None,
+        };
+
+        {
+            let mut cfg = self
+                .config
+                .write()
+                .expect("supervisor config lock poisoned");
+            if let Some(st) = new_store {
+                cfg.store = st;
+            }
+            if let Some(py) = new_python {
+                cfg.worker_python = py;
+            }
+            if let Some(sc) = new_script {
+                cfg.worker_script = sc;
+            }
+        }
+        if let Some(preempt) = parsed.preempt_on_inference {
+            let mut guard = self.inner.lock().await;
+            guard.preempt_policy = if preempt {
+                PreemptPolicy::PreemptOnInference
+            } else {
+                PreemptPolicy::AllowConcurrent
+            };
+        }
+        Ok(())
     }
 
     /// Update the human-readable observation subscription state.
@@ -177,7 +296,7 @@ impl TrainerSupervisor {
     }
 
     async fn persist_transition(&self, id: JobId, phase: JobPhase, detail: String) {
-        let store = self.store.clone();
+        let store = self.store();
         match tokio::task::spawn_blocking(move || store.transition(&id, phase, Some(detail))).await
         {
             Ok(Ok(_)) => {}
@@ -371,7 +490,7 @@ impl TrainerSupervisor {
         if let Some(worker) = active_match {
             reap_process_group(worker.pid, worker.child).await;
         }
-        let store = self.store.clone();
+        let store = self.store();
         let id_cloned = id.clone();
         let rec = tokio::task::spawn_blocking(move || {
             store.transition(
@@ -399,14 +518,14 @@ impl TrainerSupervisor {
         &self,
         record: &JobRecord,
     ) -> Result<(Option<u32>, Child), SupervisorError> {
-        let command_summary = format!(
-            "{} {}",
-            self.worker_python.display(),
-            self.worker_script.display()
-        );
-        let mut cmd = Command::new(&self.worker_python);
+        let (worker_python, worker_script) = {
+            let cfg = self.config.read().expect("supervisor config lock poisoned");
+            (cfg.worker_python.clone(), cfg.worker_script.clone())
+        };
+        let command_summary = format!("{} {}", worker_python.display(), worker_script.display());
+        let mut cmd = Command::new(&worker_python);
         cmd.arg("-I")
-            .arg(&self.worker_script)
+            .arg(&worker_script)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -490,7 +609,8 @@ impl TrainerSupervisor {
             g.cancel_admitting = false;
         };
 
-        let record = match self.store.load(id) {
+        let store = self.store();
+        let record = match store.load(id) {
             Ok(rec) => rec,
             Err(err) => {
                 clear_admitting().await;
@@ -514,7 +634,6 @@ impl TrainerSupervisor {
         };
 
         // Transition durable state while `admitting` still serializes competing starts.
-        let store = self.store.clone();
         let rec_id = record.id.clone();
         let updated_res = tokio::task::spawn_blocking(move || {
             store.transition(

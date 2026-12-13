@@ -12,6 +12,10 @@ use clap::{Args, Parser, Subcommand};
     about = "Idle-GPU MoA distillation, deterministic verification, and bounded LoRA/DPO trainer plugin for Mesh-LLM"
 )]
 pub struct Cli {
+    /// Print the packaged `PluginManifest` JSON to stdout and exit (`mesh-llm` command-plugin schema probe).
+    #[arg(long, global = true, default_value_t = false)]
+    pub print_package_manifest: bool,
+
     /// Shared daemon and plugin options.
     #[command(flatten)]
     pub plugin_args: PluginArgs,

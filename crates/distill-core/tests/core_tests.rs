@@ -1,10 +1,12 @@
 //! Integration tests for `distill-core`.
 
 use std::fs;
+use std::str::FromStr;
 
 use distill_core::{
-    DraftRecovery, GradeVerdict, JobError, JobPhase, JobSpec, JobStore, ParseJsonOutcome,
-    PrepareOptions, VerificationMode, parse_strict_json_object, prepare_dataset,
+    CliCategory, CliTool, DraftRecovery, ExecKind, GradeVerdict, JobError, JobId, JobPhase,
+    JobSpec, JobStore, ParseJsonOutcome, PrepareOptions, SchemaMode, Split, VerificationMode,
+    build_task_messages, load_tasks, parse_strict_json_object, prepare_dataset,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -336,4 +338,153 @@ fn load_tasks_rejects_invalid_rubric_regex_and_duplicate_task_ids() {
     )
     .unwrap();
     assert!(distill_core::load_tasks(&dup_id_path, &[]).is_err());
+}
+
+#[test]
+fn job_store_list_validates_filename_id_and_spec_bounds() {
+    let dir = tempdir().expect("tempdir");
+    let jobs_dir = dir.path().join("jobs");
+    let store = JobStore::open(&jobs_dir).unwrap();
+    assert_eq!(store.root(), jobs_dir.as_path());
+
+    let id = JobId::from_str("job_alpha-1").unwrap();
+    assert_eq!(id.as_ref(), "job_alpha-1");
+    assert_eq!(id.to_string(), "job_alpha-1");
+    assert_eq!(id.into_inner(), "job_alpha-1");
+    assert!(JobId::try_from("bad/id").is_err());
+    assert!(JobId::try_from(String::from("bad..id")).is_err());
+    assert!(JobId::try_from("   ").is_err());
+
+    assert!(JobPhase::RunningSft.is_running());
+    assert!(!JobPhase::Planned.is_running());
+    assert!(JobPhase::RejectedByGate.is_terminal());
+    assert_eq!(JobPhase::ExportingGguf.to_string(), "exporting_gguf");
+
+    let base_spec = JobSpec::new("Qwen/Qwen3-4B".into(), "sft.jsonl".into(), "out".into());
+    for mut bad in [
+        {
+            let mut s = base_spec.clone();
+            s.base_model = " ".into();
+            s
+        },
+        {
+            let mut s = base_spec.clone();
+            s.quant_type.clear();
+            s
+        },
+        {
+            let mut s = base_spec.clone();
+            s.lora_r = 0;
+            s
+        },
+        {
+            let mut s = base_spec.clone();
+            s.dpo_beta = -0.1;
+            s
+        },
+    ] {
+        assert!(matches!(
+            store.plan(bad.clone()),
+            Err(JobError::InvalidSpec(_))
+        ));
+        bad.dpo_beta = 0.25;
+    }
+
+    let r1 = store.plan(base_spec.clone()).unwrap();
+    let r2 = store.plan(base_spec).unwrap();
+    fs::write(jobs_dir.join("ignore.tmp"), b"scratch").unwrap();
+    let listed = store.list().unwrap();
+    assert_eq!(listed.len(), 2);
+
+    // Writing `r1`'s payload under `r2`'s filename (or another stem) must fail `load` AND `list`.
+    let spoof_path = jobs_dir.join("spoofed-id.json");
+    fs::write(&spoof_path, serde_json::to_vec(&r1).unwrap()).unwrap();
+    assert!(matches!(
+        store.load(&JobId::try_new("spoofed-id").unwrap()),
+        Err(JobError::MismatchedId { .. })
+    ));
+    assert!(matches!(store.list(), Err(JobError::MismatchedId { .. })));
+    fs::remove_file(&spoof_path).unwrap();
+    let _ = r2;
+}
+
+#[test]
+fn schema_enums_cli_tasks_and_json_parser_edge_cases() {
+    for (raw, expected, trainable) in [
+        ("train", Split::Train, true),
+        ("train_replay", Split::TrainReplay, true),
+        ("eval", Split::Eval, false),
+        ("control", Split::Control, false),
+    ] {
+        let parsed = Split::from_str(raw).unwrap();
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.is_trainable(), trainable);
+        assert_eq!(parsed.to_string(), raw);
+    }
+    assert!(Split::from_str("unknown").is_err());
+
+    for s in ["cargo", "rustc", "nix", "nixos-rebuild", "jj", "systemd"] {
+        assert_eq!(CliTool::from_str(s).unwrap().to_string(), s);
+    }
+    assert!(CliTool::from_str("pip").is_err());
+
+    for s in [
+        "linker",
+        "feature_flag",
+        "borrow_checker",
+        "flake_lock",
+        "impermanence",
+        "sandbox",
+        "bookmark",
+        "permissions",
+        "unit_ordering",
+    ] {
+        assert_eq!(CliCategory::from_str(s).unwrap().to_string(), s);
+    }
+    assert!(CliCategory::from_str("other").is_err());
+    assert_eq!(ExecKind::Python.to_string(), "python");
+    assert_eq!(
+        SchemaMode::Compact.required_keys(),
+        &["kind", "solution", "why"]
+    );
+    assert_eq!(
+        SchemaMode::PlanFirst.required_keys(),
+        &["kind", "plan", "solution"]
+    );
+
+    assert!(matches!(
+        parse_strict_json_object("<think>only thought</think>   "),
+        ParseJsonOutcome::Invalid { .. }
+    ));
+    assert!(matches!(
+        parse_strict_json_object("[1, 2, 3]"),
+        ParseJsonOutcome::Invalid { .. }
+    ));
+    assert!(matches!(
+        parse_strict_json_object("Here: {\"a\": 1} thanks"),
+        ParseJsonOutcome::WrappedObject { .. }
+    ));
+    assert!(matches!(
+        parse_strict_json_object("broken {not: json} brace"),
+        ParseJsonOutcome::Invalid { .. }
+    ));
+
+    let dir = tempdir().expect("tempdir");
+    let tasks_path = dir.path().join("mixed.jsonl");
+    fs::write(
+        &tasks_path,
+        concat!(
+            r#"{"id":"cli-1","split":"train","prompt":"Fix linker","expected_tool":"cargo","expected_category":"linker","diagnosis_any":["cargo"],"fix_any":["cargo"]}"#,
+            "\n",
+            r#"{"id":"custom-1","split":"eval","task_type":"exec","exec_kind":"jq","prompt":"Run jq","system_prompt":"Custom sys"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let all = load_tasks(&tasks_path, &[]).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(build_task_messages(&all[1])[0].content, "Custom sys");
+    assert!(build_task_messages(&all[0])[0].content.contains("Jujutsu"));
+    let eval_only = load_tasks(&tasks_path, &[Split::Eval]).unwrap();
+    assert_eq!(eval_only.len(), 1);
 }

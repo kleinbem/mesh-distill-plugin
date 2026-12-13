@@ -1067,6 +1067,21 @@ class ExecutionVerifiedV2Tests(unittest.TestCase):
         )
         self.assertFalse(forged["strict_pass"])
 
+        from subprocess import CompletedProcess
+        from unittest import mock
+
+        with mock.patch.object(
+            exec_grader.subprocess,
+            "run",
+            return_value=CompletedProcess(args=[], returncode=0, stdout="[1, 2]", stderr=""),
+        ):
+            non_obj = exec_grader.grade_exec_response(
+                py_task,
+                json.dumps({"kind": "python", "plan": "p", "solution": "def solve(x): return x"}),
+            )
+        self.assertFalse(non_obj["strict_pass"])
+        self.assertTrue(any("non-object JSON" in r for r in non_obj["reasons"]))
+
         strptime_ok = exec_grader.grade_exec_response(
             py_task,
             json.dumps(

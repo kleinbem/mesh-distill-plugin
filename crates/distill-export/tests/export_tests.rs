@@ -1,12 +1,12 @@
 //! Integration tests for `distill-export`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use distill_export::{
-    DatasetStageSpec, ExportBackend, ExportError, ModelStageSpec, build_export_plan, promote_if_go,
-    promote_verified_if_go, rollback_promotion, stage_dataset_repo, stage_model_repo,
-    verify_gguf_header,
+    DatasetStageSpec, ExportBackend, ExportError, ModelStageSpec, build_export_plan,
+    execute_quantize_plan, promote_if_go, promote_verified_if_go, rollback_promotion,
+    stage_dataset_repo, stage_model_repo, verify_gguf_header,
 };
 use distill_verify::{Decision, GateCheckResults, GateStatus, GoNoGoVerdict};
 use serde_json::json;
@@ -336,4 +336,140 @@ fn stage_model_repo_scrubs_urls_and_excludes_pickle_files() {
     assert!(!model_out.join("adapter/pytorch_model.bin").exists());
     let clean_base = fs::read_to_string(model_out.join("eval-base.json")).unwrap();
     assert!(!clean_base.contains("192.168.1.50") && !clean_base.contains("/home/secret"));
+}
+
+fn push_gguf_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+#[test]
+fn gguf_verifier_covers_metadata_types_alignment_arrays_and_quant_blocks() {
+    let dir = tempdir().expect("tempdir");
+    let rich_gguf = dir.path().join("rich.gguf");
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&2_u32.to_le_bytes()); // GGUF v2
+    b.extend_from_slice(&1_u64.to_le_bytes()); // 1 tensor
+    b.extend_from_slice(&7_u64.to_le_bytes()); // 7 metadata KVs
+
+    // 1. general.alignment = 64 (u32, type 4)
+    push_gguf_str(&mut b, "general.alignment");
+    b.extend_from_slice(&4_u32.to_le_bytes());
+    b.extend_from_slice(&64_u32.to_le_bytes());
+    // 2. u8 (type 0)
+    push_gguf_str(&mut b, "k.u8");
+    b.extend_from_slice(&0_u32.to_le_bytes());
+    b.push(7);
+    // 3. u16 (type 2)
+    push_gguf_str(&mut b, "k.u16");
+    b.extend_from_slice(&2_u32.to_le_bytes());
+    b.extend_from_slice(&512_u16.to_le_bytes());
+    // 4. f32 (type 6)
+    push_gguf_str(&mut b, "k.f32");
+    b.extend_from_slice(&6_u32.to_le_bytes());
+    b.extend_from_slice(&1.5_f32.to_le_bytes());
+    // 5. bool (type 7)
+    push_gguf_str(&mut b, "k.bool");
+    b.extend_from_slice(&7_u32.to_le_bytes());
+    b.push(1);
+    // 6. u64 (type 10)
+    push_gguf_str(&mut b, "k.u64");
+    b.extend_from_slice(&10_u32.to_le_bytes());
+    b.extend_from_slice(&99_u64.to_le_bytes());
+    // 7. array of strings (type 9, elem_type 8, count 2)
+    push_gguf_str(&mut b, "tokenizer.ggml.tokens");
+    b.extend_from_slice(&9_u32.to_le_bytes());
+    b.extend_from_slice(&8_u32.to_le_bytes());
+    b.extend_from_slice(&2_u64.to_le_bytes());
+    push_gguf_str(&mut b, "<s>");
+    push_gguf_str(&mut b, "</s>");
+
+    // Tensor: Q4_K (ggml_type 12: block_elems=256, type_bytes=144), dim0=256, rel_offset=64.
+    push_gguf_str(&mut b, "blk.0.attn_q.weight");
+    b.extend_from_slice(&1_u32.to_le_bytes());
+    b.extend_from_slice(&256_u64.to_le_bytes());
+    b.extend_from_slice(&12_u32.to_le_bytes());
+    b.extend_from_slice(&64_u64.to_le_bytes());
+    while !b.len().is_multiple_of(64) {
+        b.push(0);
+    }
+    b.resize(b.len() + 64 + 144, 0);
+    fs::write(&rich_gguf, &b).unwrap();
+    let summary = verify_gguf_header(&rich_gguf).unwrap();
+    assert_eq!(summary.version, 2);
+    assert_eq!(summary.metadata_kv_count, 7);
+
+    // Invalid bool byte (2) must be rejected.
+    let bad_bool_gguf = dir.path().join("bad_bool.gguf");
+    let mut bad_bool = Vec::new();
+    bad_bool.extend_from_slice(b"GGUF");
+    bad_bool.extend_from_slice(&3_u32.to_le_bytes());
+    bad_bool.extend_from_slice(&1_u64.to_le_bytes());
+    bad_bool.extend_from_slice(&1_u64.to_le_bytes());
+    push_gguf_str(&mut bad_bool, "flag");
+    bad_bool.extend_from_slice(&7_u32.to_le_bytes());
+    bad_bool.push(2);
+    fs::write(&bad_bool_gguf, bad_bool).unwrap();
+    assert!(matches!(
+        verify_gguf_header(&bad_bool_gguf),
+        Err(ExportError::InvalidGguf { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn execute_quantize_plan_writes_atomic_manifest_and_rejects_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().expect("tempdir");
+    let adapter_dir = dir.path().join("adapter");
+    let work_dir = dir.path().join("work");
+    let fused_dir = work_dir.join("fused-safetensors");
+    fs::create_dir_all(&adapter_dir).unwrap();
+    fs::create_dir_all(&fused_dir).unwrap();
+    fs::write(adapter_dir.join("adapter_config.json"), b"{}").unwrap();
+    fs::write(fused_dir.join("model.safetensors"), b"weights").unwrap();
+
+    let fake_tool = dir.path().join("fake_gguf_writer.sh");
+    // Minimal shell helper using `/bin/sh` + `dd`/octal printf? Even simpler: use python3 or a tiny Rust-written template copy!
+    let template_gguf = dir.path().join("template.gguf");
+    write_minimal_gguf_v3(&template_gguf, b"exported");
+    fs::write(
+        &fake_tool,
+        format!(
+            "#!/bin/sh\nfor last; do true; done\n# handle --outfile <path> or positional output\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--outfile\" ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\nif [ -z \"$out\" ]; then out=\"$2\"; fi\ncp {:?} \"$out\"\n",
+            template_gguf.display().to_string()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let plan = build_export_plan(
+        "Qwen/Qwen3-4B",
+        None,
+        &adapter_dir,
+        &work_dir,
+        "Q4_K_M",
+        Some("CustomSlug"),
+        &ExportBackend::LlamaCpp {
+            python_bin: fake_tool.clone(),
+            convert_script: PathBuf::from("convert.py"),
+            quantize_bin: fake_tool,
+        },
+    );
+    assert!(
+        plan.quant_gguf
+            .ends_with("CustomSlug-MoA-Distill-Q4_K_M.gguf")
+    );
+    let manifest = execute_quantize_plan(&plan).unwrap();
+    assert!(manifest.bf16_gguf_sha256.is_some());
+    assert!(manifest.quant_gguf_sha256.is_some());
+    assert!(work_dir.join("artifact-manifest.json").is_file());
+
+    std::os::unix::fs::symlink(&template_gguf, adapter_dir.join("sneaky.gguf")).unwrap();
+    assert!(matches!(
+        execute_quantize_plan(&plan),
+        Err(ExportError::Io { .. })
+    ));
 }

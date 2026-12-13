@@ -2,7 +2,7 @@
 
 Reproducible Gate 0 distillation harness for [Mesh-LLM/mesh-llm#2575](https://github.com/Mesh-LLM/mesh-llm/issues/2575) (*"Distill network intelligence into the local model"*) and [#1923](https://github.com/Mesh-LLM/mesh-llm/issues/1923) (*bounded local LoRA fine-tuning*).
 
-Consumes opt-in Mixture-of-Agents (MoA) committee turn logs written by `MESH_MOA_CAPTURE_PATH` ([Mesh-LLM/mesh-llm#3298](https://github.com/Mesh-LLM/mesh-llm/pull/3298)), verifies teacher outputs and individual `#3298` worker `"drafts"` with deterministic execution graders (zero LLM-as-a-judge), trains bounded QLoRA SFT + `#3298` worker-draft DPO on small local student models (`Qwen3-1.7B` / `Qwen3-4B`), fuses to `Q4_K_M` GGUF with exact tensor parity, serves through unmodified `mesh-llm serve`, and evaluates against pre-registered Go/No-Go gates.
+Consumes opt-in Mixture-of-Agents (MoA) committee turn logs written by `MESH_MOA_CAPTURE_PATH` ([Mesh-LLM/mesh-llm#3298](https://github.com/Mesh-LLM/mesh-llm/pull/3298), shipped in `mesh-llm v0.81.0+`), verifies teacher outputs and individual `#3298` worker `"drafts"` with deterministic execution graders (zero LLM-as-a-judge), trains bounded QLoRA SFT + `#3298` worker-draft DPO on small local student models (`Qwen3-1.7B` / `Qwen3-4B`), fuses to `Q4_K_M` GGUF with exact tensor parity, serves through unmodified `mesh-llm serve`, and evaluates against pre-registered Go/No-Go gates.
 
 ## Headline Result: Gate 0 **`GO`** (`4/4` Pre-Registered Gates Pass)
 
@@ -14,7 +14,7 @@ On the recurring 7-table fleet operations SQL suite (`prompts/fleet_sql_tasks.js
 - **Local escalation rate:** `70.0%` -> **`28.0% (-42.0 pp)`**
 - **Control retention (`10` plain-text tasks):** **`10/10 (100%)`** · **Grounding violations:** **`0.0%`**
 - **Edge latency (`orin-nano`, `Q4_K_M`, `mesh-llm serve`):** **`14.84 s` p50** (`-470 ms` vs. Base `15.31 s`, **`1.77x` faster** than Live MoA Teacher `26.28 s`)
-- **Training capture provenance:** Because of a public-mesh `first_answer_grace` early-cancellation quirk (`1500 ms` from dispatch canceling workers on all-big-tier committees), v4/v4.1 training capture combined live public-mesh `#3298` turns with an unmodified `#3298` Rust private-gateway MoA pool over open-weight Qwen3 (`qwen3-14b`, `qwen3-32b`, `qwen3-235b-a22b-2507`). Held-out evaluation ran against the unmodified live public-mesh MoA teacher.
+- **Training capture provenance:** Before [Mesh-LLM/mesh-llm#3316](https://github.com/Mesh-LLM/mesh-llm/pull/3316) shipped in `mesh-llm v0.81.0`, a public-mesh `first_answer_grace` early-cancellation quirk (`1500 ms` from dispatch canceling workers on all-big-tier committees) skipped synthesis on multi-second public turns, so v4/v4.1 training capture combined live public-mesh `#3298` turns with an unmodified `#3298` Rust private-gateway MoA pool over open-weight Qwen3 (`qwen3-14b`, `qwen3-32b`, `qwen3-235b-a22b-2507`). Held-out evaluation ran against the unmodified live public-mesh MoA teacher.
 - **Training footprint (`max_seq_len=2048`, `0` rows/pairs dropped):** `3.63 GiB` peak VRAM (SFT, 560 s on L4) / `4.48 GiB` peak VRAM (DPO, 316 s on L4), within an 8 GB edge GPU budget.
 
 ## Complete 4-Round Gate 0 Progression (Honest `NO-GO` and `GO` History)

@@ -520,6 +520,8 @@ def _run_python_cases(code: str, inputs: list[Any]) -> tuple[bool, list[Any], st
         resp = json.loads(proc.stdout)
     except json.JSONDecodeError:
         return False, [], "python runner produced non-JSON output", False
+    if not isinstance(resp, dict):
+        return False, [], "python runner produced non-object JSON output", False
     if not resp.get("ok"):
         return (
             False,
@@ -527,7 +529,7 @@ def _run_python_cases(code: str, inputs: list[Any]) -> tuple[bool, list[Any], st
             str(resp.get("error") or "python execution failed"),
             bool(resp.get("violation")),
         )
-    outputs = resp.get("outputs")
+    outputs: object = resp.get("outputs")
     if not isinstance(outputs, list) or len(outputs) != len(inputs):
         return (
             False,
@@ -535,7 +537,7 @@ def _run_python_cases(code: str, inputs: list[Any]) -> tuple[bool, list[Any], st
             f"python runner returned {len(outputs) if isinstance(outputs, list) else 0} outputs, expected {len(inputs)}",
             False,
         )
-    return True, cast(list[Any], outputs), None, False
+    return True, outputs, None, False
 
 
 def _eval_cases(

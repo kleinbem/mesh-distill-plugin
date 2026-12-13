@@ -25,7 +25,7 @@ use tracing_subscriber::EnvFilter;
 use mesh_distill::cli::{Cli, Command, JobCmd, StageHfCmd};
 use mesh_distill::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
 use mesh_distill::hw_probe::run_preflight;
-use mesh_distill::mesh_adapter::{DEFAULT_PLUGIN_NAME, build_manifest, run_mesh_plugin};
+use mesh_distill::mesh_adapter::{build_manifest, resolved_plugin_name_from_env, run_mesh_plugin};
 use mesh_distill::supervisor::{PreemptPolicy, TrainerSupervisor};
 
 fn load_report(path: &Path) -> Result<EvalReport> {
@@ -349,6 +349,12 @@ fn cmd_grade(splits: &str, opts: &GradeEndpointOptions<'_>, out: &Path) -> Resul
     Ok(())
 }
 
+fn print_package_manifest() -> Result<()> {
+    let manifest = build_manifest(&resolved_plugin_name_from_env());
+    println!("{}", mesh_llm_plugin::package_manifest_json(&manifest)?);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -358,13 +364,12 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if cli.print_package_manifest {
+        return print_package_manifest();
+    }
 
     match cli.command {
-        Some(Command::Manifest) => {
-            let manifest = build_manifest(DEFAULT_PLUGIN_NAME);
-            println!("{}", mesh_llm_plugin::package_manifest_json(&manifest)?);
-            Ok(())
-        }
+        Some(Command::Manifest) => print_package_manifest(),
         Some(Command::Check { json }) => cmd_check(&cli.plugin_args, json),
         Some(Command::VerifySuite { tasks }) => verify_suite_references(&tasks),
         Some(Command::Prepare {

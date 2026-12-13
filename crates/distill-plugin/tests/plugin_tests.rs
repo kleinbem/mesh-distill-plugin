@@ -139,6 +139,7 @@ fn manifest_declares_model_trainer_observation_status_and_operations() {
         "check",
         "prepare",
         "plan_job",
+        "list_jobs",
         "run_job",
         "cancel_job",
         "compare",
@@ -525,13 +526,18 @@ async fn call_ipc_op(stream: &mut LocalStream, id: u64, op: &str, input: Value) 
     Ok(parsed.get("structuredContent").cloned().unwrap_or(parsed))
 }
 
-async fn handshake_and_subscribe(stream: &mut LocalStream) -> Result<()> {
+async fn handshake_and_subscribe(stream: &mut LocalStream, settings_jobs_dir: &Path) -> Result<()> {
     let init = exchange_ipc(
         stream,
         1,
         proto::envelope::Payload::InitializeRequest(proto::InitializeRequest {
             host_protocol_version: PROTOCOL_VERSION,
             host_version: "mesh-distill-ipc-test".into(),
+            settings_json: json!({
+                "jobs_dir": settings_jobs_dir.display().to_string(),
+                "preempt_on_inference": true,
+            })
+            .to_string(),
             host_capabilities: vec![
                 host_capabilities::LOCAL_INFERENCE_OBSERVATION.into(),
                 host_capabilities::PLUGIN_STATUS.into(),
@@ -551,7 +557,7 @@ async fn handshake_and_subscribe(stream: &mut LocalStream) -> Result<()> {
             .iter()
             .any(|c| c == "model-trainer.v1")
     );
-    assert_eq!(manifest.operations.len(), 7);
+    assert_eq!(manifest.operations.len(), 8);
 
     let sub_req = timeout(Duration::from_secs(10), read_envelope(stream)).await??;
     assert!(matches!(
@@ -594,6 +600,22 @@ fn short_ipc_id() -> String {
     format!("{:016x}", Uuid::new_v4().as_u128() & 0xffff_ffff_ffff_ffff)
 }
 
+async fn wait_for_ipc_preemption(stream: &mut LocalStream) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = call_ipc_op(stream, 7, "status", json!({})).await?;
+        if st["supervisor"]["preemptions_total"] == 1 {
+            assert!(st["supervisor"]["active_job_id"].is_null());
+            assert_eq!(st["supervisor"]["idle_gpu"], false);
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for IPC preemption: {st}");
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn executable_ipc_handshake_operations_observation_preemption_and_zero_stdout() -> Result<()>
 {
@@ -610,7 +632,14 @@ async fn executable_ipc_handshake_operations_observation_preemption_and_zero_std
     let mut child_stdout = child.stdout.take().context("piped stdout")?;
     let mut stream = timeout(Duration::from_secs(10), ipc_listener.accept()).await??;
 
-    handshake_and_subscribe(&mut stream).await?;
+    let settings_jobs_dir = dir.path().join("settings-jobs");
+    handshake_and_subscribe(&mut stream, &settings_jobs_dir).await?;
+
+    let status_init = call_ipc_op(&mut stream, 30, "status", json!({})).await?;
+    assert_eq!(
+        status_init["jobs_dir"],
+        settings_jobs_dir.display().to_string()
+    );
 
     let health = exchange_ipc(
         &mut stream,
@@ -643,6 +672,10 @@ async fn executable_ipc_handshake_operations_observation_preemption_and_zero_std
     .await?;
     let job_id = planned["id"].as_str().context("job id")?.to_string();
     assert_eq!(planned["phase"], "planned");
+    assert!(settings_jobs_dir.join(format!("{job_id}.json")).is_file());
+    let listed = call_ipc_op(&mut stream, 50, "list_jobs", json!({})).await?;
+    assert_eq!(listed["jobs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(listed["jobs"][0]["id"], job_id);
 
     let running = call_ipc_op(&mut stream, 6, "run_job", json!({ "job_id": job_id })).await?;
     assert_eq!(running["phase"], "running_sft");
@@ -658,20 +691,7 @@ async fn executable_ipc_handshake_operations_observation_preemption_and_zero_std
         proto::envelope::Payload::InferenceObservationBatch(make_obs_batch(1, 77, true)),
     )
     .await?;
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let st = call_ipc_op(&mut stream, 7, "status", json!({})).await?;
-        if st["supervisor"]["preemptions_total"] == 1 {
-            assert!(st["supervisor"]["active_job_id"].is_null());
-            assert_eq!(st["supervisor"]["idle_gpu"], false);
-            break;
-        }
-        if Instant::now() >= deadline {
-            bail!("timed out waiting for IPC preemption: {st}");
-        }
-        sleep(Duration::from_millis(20)).await;
-    }
+    wait_for_ipc_preemption(&mut stream).await?;
 
     send_ipc(
         &mut stream,
@@ -738,6 +758,45 @@ async fn executable_ipc_incompatible_protocol_returns_startup_disabled() -> Resu
     assert_eq!(err.code, STARTUP_DISABLED_ERROR_CODE);
     drop(stream);
     let _ = timeout(Duration::from_secs(5), child.wait()).await;
+
+    // Also verify invalid settings_json returns STARTUP_DISABLED_ERROR_CODE and unit-test
+    // apply_settings_json edge cases (blank paths, unknown keys, preempt_on_inference toggle).
+    let store = JobStore::open(dir.path().join("unit-jobs"))?;
+    let sup = TrainerSupervisor::new(
+        store,
+        PYTHON_BIN.clone(),
+        dummy_script.clone(),
+        PreemptPolicy::PreemptOnInference,
+    );
+    assert!(sup.apply_settings_json("   ").await.is_ok());
+    assert!(sup.apply_settings_json(r#"{"unknown":1}"#).await.is_err());
+    assert!(
+        sup.apply_settings_json(r#"{"jobs_dir":" "}"#)
+            .await
+            .is_err()
+    );
+    assert!(
+        sup.apply_settings_json(r#"{"worker_python":""}"#)
+            .await
+            .is_err()
+    );
+    assert!(
+        sup.apply_settings_json(r#"{"worker_script":"\t"}"#)
+            .await
+            .is_err()
+    );
+    sup.apply_settings_json(&format!(
+        r#"{{"worker_python":{:?},"worker_script":{:?},"preempt_on_inference":false}}"#,
+        PYTHON_BIN.display().to_string(),
+        dummy_script.display().to_string()
+    ))
+    .await
+    .expect("valid settings");
+    assert_eq!(
+        sup.status().await.preempt_policy,
+        PreemptPolicy::AllowConcurrent
+    );
+    assert!(format!("{sup:?}").contains("TrainerSupervisor"));
     Ok(())
 }
 
@@ -826,4 +885,276 @@ fn eval_client_grades_local_http_endpoint_and_blocks_cleartext_remote_api_keys()
         .output()
         .unwrap();
     assert!(cancel_out.status.success());
+}
+
+fn run_cli(args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_mesh-distill"));
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("execute mesh-distill CLI")
+}
+
+fn write_minimal_cli_gguf(path: &Path) {
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&3_u32.to_le_bytes());
+    b.extend_from_slice(&1_u64.to_le_bytes());
+    b.extend_from_slice(&0_u64.to_le_bytes());
+    b.extend_from_slice(&1_u64.to_le_bytes());
+    b.extend_from_slice(b"w");
+    b.extend_from_slice(&1_u32.to_le_bytes());
+    b.extend_from_slice(&1_u64.to_le_bytes());
+    b.extend_from_slice(&0_u32.to_le_bytes());
+    b.extend_from_slice(&0_u64.to_le_bytes());
+    while !b.len().is_multiple_of(32) {
+        b.push(0);
+    }
+    b.extend_from_slice(&1.0_f32.to_le_bytes());
+    fs::write(path, b).expect("write minimal gguf");
+}
+
+#[test]
+fn cli_print_package_manifest_check_verify_prepare_and_export_plan() {
+    let dir = tempdir().unwrap();
+
+    // 1. `--print-package-manifest` works alongside plugin args and honors MESH_LLM_PLUGIN_NAME
+    //    (falling back to `mesh-distill` when blank).
+    let custom_out = run_cli(
+        &["--jobs-dir", "/tmp/jobs", "--print-package-manifest"],
+        &[("MESH_LLM_PLUGIN_NAME", "custom-distiller")],
+    );
+    assert!(custom_out.status.success());
+    let custom_manifest: Value = serde_json::from_slice(&custom_out.stdout).unwrap();
+    assert_eq!(
+        custom_manifest["config_schema"]["plugin_name"],
+        "custom-distiller"
+    );
+
+    let blank_out = run_cli(&["manifest"], &[("MESH_LLM_PLUGIN_NAME", "   ")]);
+    assert!(blank_out.status.success());
+    let blank_manifest: Value = serde_json::from_slice(&blank_out.stdout).unwrap();
+    assert_eq!(
+        blank_manifest["config_schema"]["plugin_name"],
+        "mesh-distill"
+    );
+
+    // 2. `check` (human-readable + `--json`).
+    let chk_txt = run_cli(&["check"], &[]);
+    assert!(chk_txt.status.success());
+    assert!(String::from_utf8_lossy(&chk_txt.stdout).contains("mesh-distill check:"));
+    let chk_json = run_cli(&["check", "--json"], &[]);
+    assert!(chk_json.status.success());
+    let chk_val: Value = serde_json::from_slice(&chk_json.stdout).unwrap();
+    assert_eq!(chk_val["os"], std::env::consts::OS);
+
+    // 3. `verify-suite`, `prepare`, and `export-plan`.
+    let tasks_path = dir.path().join("tasks.jsonl");
+    fs::write(
+        &tasks_path,
+        r#"{"id":"t-1","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Select one","reference_solution":"SELECT 1","public_cases":[{"setup_sql":"SELECT 1;","expected":[[1]]}],"hidden_cases":[]}"#,
+    )
+    .unwrap();
+    let ver_out = run_cli(
+        &["verify-suite", "--tasks", tasks_path.to_str().unwrap()],
+        &[],
+    );
+    assert!(ver_out.status.success());
+
+    let cap_path = dir.path().join("moa.jsonl");
+    let ans = r#"{"kind":"sql","plan":"p","solution":"SELECT 1"}"#;
+    fs::write(
+        &cap_path,
+        serde_json::to_string(&json!({
+            "synthesized": true,
+            "messages": [{"role": "user", "content": "Select one"}],
+            "drafts": [{"model": "a", "text": ans}, {"model": "b", "text": "bad"}],
+            "final": {"role": "assistant", "content": ans}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let prep_dir = dir.path().join("prepared");
+    let prep_out = run_cli(
+        &[
+            "prepare",
+            "--capture",
+            cap_path.to_str().unwrap(),
+            "--tasks",
+            tasks_path.to_str().unwrap(),
+            "--out-dir",
+            prep_dir.to_str().unwrap(),
+            "--recover-verified-drafts",
+        ],
+        &[],
+    );
+    assert!(prep_out.status.success());
+    let prep_stats: Value = serde_json::from_slice(&prep_out.stdout).unwrap();
+    assert_eq!(prep_stats["kept_examples"], 1);
+
+    let plan_out = run_cli(
+        &[
+            "export-plan",
+            "--base-model",
+            "Qwen/Qwen3-4B",
+            "--adapter-dir",
+            "ad",
+            "--work-dir",
+            "wk",
+        ],
+        &[],
+    );
+    assert!(plan_out.status.success());
+}
+
+fn sample_eval_report_json(pass_pct: f64, rea: f64, sha: Option<&str>) -> Value {
+    json!({
+        "model": "Qwen3-4B",
+        "model_sha256": sha,
+        "summary": {
+            "eval": {"count": 10, "strict_pass": 5, "strict_pass_pct": pass_pct, "mean_score": 70.0, "mean_style_score": 40.0, "mean_reasoning_score": rea, "grounding_violation_pct": 0.0, "escalation_rate_pct": 20.0, "latency_p50_ms": 100.0, "latency_p95_ms": 200.0},
+            "control": {"count": 5, "strict_pass": 5, "strict_pass_pct": 100.0, "mean_score": 100.0, "mean_style_score": 40.0, "mean_reasoning_score": 60.0, "grounding_violation_pct": 0.0, "escalation_rate_pct": 0.0, "latency_p50_ms": 50.0, "latency_p95_ms": 80.0}
+        },
+        "results": [{"task_id": "e-1", "split": "eval", "score": 100, "style_score": 40, "reasoning_score": 60, "strict_pass": true, "grounding_violation": false, "should_escalate": false, "elapsed_ms": 10.0, "checks": {}, "reasons": []}]
+    })
+}
+
+fn write_eval_file(dir: &Path, name: &str, pass_pct: f64, rea: f64, sha: Option<&str>) -> String {
+    let p = dir.join(name);
+    fs::write(&p, sample_eval_report_json(pass_pct, rea, sha).to_string())
+        .expect("write eval fixture");
+    p.to_str().expect("utf8 fixture path").to_string()
+}
+
+#[test]
+fn cli_compare_promote_and_rollback() {
+    let dir = tempdir().unwrap();
+    let g1 = dir.path().join("m1.gguf");
+    let g2 = dir.path().join("m2.gguf");
+    write_minimal_cli_gguf(&g1);
+    write_minimal_cli_gguf(&g2);
+    let g1_sha = distill_core::sha256_file(&g1).unwrap();
+    let g2_sha = distill_core::sha256_file(&g2).unwrap();
+
+    let base_s = write_eval_file(dir.path(), "base.json", 10.0, 10.0, None);
+    let unverified_s = write_eval_file(dir.path(), "tuned_no_sha.json", 50.0, 30.0, None);
+    let first_s = write_eval_file(dir.path(), "tuned_v1.json", 50.0, 30.0, Some(&g1_sha));
+    let second_s = write_eval_file(dir.path(), "tuned_v2.json", 55.0, 32.0, Some(&g2_sha));
+    let g1_s = g1.to_str().unwrap();
+    let g2_s = g2.to_str().unwrap();
+    let slot_dir = dir.path().join("slot");
+    let slot_s = slot_dir.to_str().unwrap();
+
+    assert!(
+        run_cli(&["compare", &base_s, &first_s], &[])
+            .status
+            .success()
+    );
+    assert!(
+        run_cli(
+            &[
+                "compare",
+                &base_s,
+                &first_s,
+                "--teacher",
+                &second_s,
+                "--json"
+            ],
+            &[],
+        )
+        .status
+        .success()
+    );
+    let promote = |gguf: &str, tuned: &str| {
+        run_cli(
+            &[
+                "promote",
+                "--candidate-gguf",
+                gguf,
+                "--base-report",
+                &base_s,
+                "--tuned-report",
+                tuned,
+                "--slot-dir",
+                slot_s,
+            ],
+            &[],
+        )
+        .status
+        .success()
+    };
+    assert!(!promote(g1_s, &unverified_s));
+    assert!(promote(g1_s, &first_s));
+    assert!(promote(g2_s, &second_s));
+    assert!(
+        run_cli(&["rollback", "--slot-dir", slot_s], &[])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn cli_job_lifecycle_and_stage_hf() {
+    let dir = tempdir().unwrap();
+    let base_rep = dir.path().join("base.json");
+    let tuned_rep = dir.path().join("tuned.json");
+    fs::write(
+        &base_rep,
+        sample_eval_report_json(10.0, 10.0, None).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &tuned_rep,
+        sample_eval_report_json(50.0, 30.0, None).to_string(),
+    )
+    .unwrap();
+
+    let jobs_dir = dir.path().join("jobs");
+    let jobs_s = jobs_dir.to_str().unwrap();
+    let planned: Value = serde_json::from_slice(
+        &run_cli(
+            &[
+                "--jobs-dir",
+                jobs_s,
+                "job",
+                "plan",
+                "--train-sft",
+                "sft.jsonl",
+                "--output-dir",
+                "out",
+            ],
+            &[],
+        )
+        .stdout,
+    )
+    .unwrap();
+    let jid = planned["id"].as_str().unwrap();
+    assert!(
+        run_cli(&["--jobs-dir", jobs_s, "job", "list"], &[])
+            .status
+            .success()
+    );
+    assert!(
+        run_cli(&["--jobs-dir", jobs_s, "job", "status", jid], &[])
+            .status
+            .success()
+    );
+    assert!(
+        run_cli(
+            &[
+                "stage-hf",
+                "model",
+                "--base-report",
+                base_rep.to_str().unwrap(),
+                "--tuned-report",
+                tuned_rep.to_str().unwrap(),
+                "--out-dir",
+                dir.path().join("hf-m").to_str().unwrap(),
+            ],
+            &[]
+        )
+        .status
+        .success()
+    );
 }

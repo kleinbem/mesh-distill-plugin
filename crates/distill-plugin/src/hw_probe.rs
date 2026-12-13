@@ -160,7 +160,10 @@ fn cmd_exists(program: &str, arg: &str) -> bool {
                 return true;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => return false,
+            Err(_) => {
+                kill_probe_group(&mut child);
+                return false;
+            }
         }
     }
 }
@@ -268,5 +271,43 @@ pub fn run_preflight(mesh_llm_bin: &str, worker_python: &str) -> PreflightReport
         skippy_quantize_found: cmd_exists("skippy-quantize", "--help"),
         llama_quantize_found: cmd_exists("llama-quantize", "--help"),
         worker_python_version: cmd_first_line(worker_python, &["--version"]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmd_exists_and_first_line_distinguish_present_and_missing_binaries() {
+        assert!(cmd_exists(env!("CARGO"), "--version"));
+        assert!(!cmd_exists(
+            "nonexistent-mesh-distill-binary-9f8a7b6c",
+            "--version"
+        ));
+
+        let ver = cmd_first_line(env!("CARGO"), &["--version"]).expect("cargo --version line");
+        assert!(ver.starts_with("cargo "), "unexpected banner: {ver}");
+        assert!(
+            cmd_first_line("nonexistent-mesh-distill-binary-9f8a7b6c", &["--version"]).is_none()
+        );
+    }
+
+    #[test]
+    fn meminfo_and_ina3221_power_parsers_handle_valid_and_edge_inputs() {
+        let sample = "MemTotal:       16384000 kB\nMemAvailable:    8192000 kB\nSwapFree:              0 kB\n";
+        assert_eq!(parse_meminfo_kb(sample, "MemTotal:"), Some(16_384_000));
+        assert_eq!(parse_meminfo_kb(sample, "MemAvailable:"), Some(8_192_000));
+        assert_eq!(parse_meminfo_kb(sample, "SwapFree:"), Some(0));
+        assert_eq!(parse_meminfo_kb(sample, "Missing:"), None);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("in1_input"), "5000\n").expect("write mv");
+        fs::write(dir.path().join("curr1_input"), "1500\n").expect("write ma");
+        assert_eq!(read_channel_mw(dir.path(), 1), Some(7_500));
+
+        fs::write(dir.path().join("curr1_input"), "-25\n").expect("write neg ma");
+        assert_eq!(read_channel_mw(dir.path(), 1), Some(0));
+        assert_eq!(read_channel_mw(dir.path(), 2), None);
     }
 }
