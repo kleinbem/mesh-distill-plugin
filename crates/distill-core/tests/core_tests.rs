@@ -134,6 +134,123 @@ fn prepare_recovers_verified_drafts_mines_dpo_and_blocks_leaks() {
     );
 }
 
+fn grade_select_sql(expected_sql: &str, raw: &str) -> GradeVerdict {
+    let (strict, obj_opt) = match parse_strict_json_object(raw) {
+        ParseJsonOutcome::StrictObject(m) => (true, Some(m)),
+        ParseJsonOutcome::WrappedObject { object, .. } => (false, Some(object)),
+        ParseJsonOutcome::Invalid { .. } => (false, None),
+    };
+    let sol_ok = obj_opt
+        .as_ref()
+        .and_then(|m| m.get("solution"))
+        .and_then(|v| v.as_str())
+        == Some(expected_sql);
+    let style = if strict { 20 } else { 0 } + if obj_opt.is_some() { 20 } else { 0 };
+    let rea = if sol_ok { 60 } else { 20 };
+    GradeVerdict {
+        score: style + rea,
+        style_score: style,
+        reasoning_score: rea,
+        strict_pass: style + rea == 100,
+        schema_exact: obj_opt.is_some(),
+        grounding_violation: false,
+    }
+}
+
+fn write_truncated_draft_fixtures(tasks_path: &std::path::Path, capture_path: &std::path::Path) {
+    let tasks = [
+        json!({"id":"t-blocked","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Blocked truncated rescue","public_cases":[],"hidden_cases":[]}),
+        json!({"id":"t-dpo","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Skip truncated DPO","public_cases":[],"hidden_cases":[]}),
+        json!({"id":"t-null","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Null truncated legacy row","public_cases":[],"hidden_cases":[]}),
+    ];
+    fs::write(
+        tasks_path,
+        tasks
+            .iter()
+            .map(|t| serde_json::to_string(t).expect("serialize task"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("write tasks");
+
+    let good_sql = r#"{"kind":"sql","plan":"p","solution":"SELECT 1"}"#;
+    let strict_wrong_sql = r#"{"kind":"sql","plan":"p","solution":"SELECT 0"}"#;
+    let fenced_wrong_sql =
+        "```json\n{\"kind\":\"sql\",\"plan\":\"p\",\"solution\":\"SELECT 2\"}\n```";
+    let captures = [
+        json!({
+            "synthesized": true,
+            "messages": [{"role": "user", "content": "Blocked truncated rescue"}],
+            "drafts": [
+                {"model": "cut-32b", "truncated": true, "text": good_sql},
+                {"model": "complete-14b", "truncated": false, "text": strict_wrong_sql}
+            ],
+            "final": {"role": "assistant", "content": strict_wrong_sql}
+        }),
+        json!({
+            "synthesized": true,
+            "messages": [{"role": "user", "content": "Skip truncated DPO"}],
+            "drafts": [
+                {"model": "cut-32b", "truncated": true, "text": strict_wrong_sql},
+                {"model": "complete-14b", "truncated": false, "text": fenced_wrong_sql}
+            ],
+            "final": {"role": "assistant", "content": good_sql}
+        }),
+        json!({
+            "synthesized": true,
+            "messages": [{"role": "user", "content": "Null truncated legacy row"}],
+            "drafts": [
+                {"model": "legacy-32b", "truncated": null, "text": good_sql},
+                {"model": "cut-14b", "truncated": true, "text": strict_wrong_sql}
+            ],
+            "final": {"role": "assistant", "content": strict_wrong_sql}
+        }),
+    ];
+    fs::write(
+        capture_path,
+        captures
+            .iter()
+            .map(|c| serde_json::to_string(c).expect("serialize capture"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("write captures");
+}
+
+#[test]
+fn prepare_skips_truncated_worker_drafts_in_rescue_and_dpo() {
+    let dir = tempdir().expect("tempdir");
+    let tasks_path = dir.path().join("tasks.jsonl");
+    let capture_path = dir.path().join("moa-turns.jsonl");
+    write_truncated_draft_fixtures(&tasks_path, &capture_path);
+
+    let out_dir = dir.path().join("prepared");
+    let opts = PrepareOptions {
+        min_drafts: 2,
+        verification: VerificationMode::RequireScore { min_score: 100 },
+        draft_recovery: DraftRecovery::RecoverVerified,
+    };
+    let manifest = prepare_dataset(&[capture_path], &tasks_path, &out_dir, &opts, |_t, raw| {
+        grade_select_sql("SELECT 1", raw)
+    })
+    .expect("prepare_dataset");
+
+    assert_eq!(manifest.stats.skipped_failed_verification, 1);
+    assert_eq!(manifest.stats.kept_examples, 2);
+    assert_eq!(manifest.stats.kept_recovered_drafts, 1);
+    assert_eq!(manifest.stats.kept_dpo_pairs, 1);
+
+    let dpo_jsonl = fs::read_to_string(out_dir.join("train_dpo.jsonl")).expect("read dpo");
+    let dpo_rows: Vec<serde_json::Value> = dpo_jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("parse dpo row"))
+        .collect();
+    assert_eq!(dpo_rows.len(), 1);
+    assert_eq!(dpo_rows[0]["task_id"], "t-dpo");
+    assert_eq!(dpo_rows[0]["rejected_model"], "complete-14b");
+    assert_eq!(dpo_rows[0]["rejected_score"], 40);
+}
+
 #[test]
 fn job_store_persists_atomically_and_blocks_terminal_reentry() {
     let dir = tempdir().expect("tempdir");

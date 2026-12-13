@@ -1311,6 +1311,118 @@ class ExecutionVerifiedV2Tests(unittest.TestCase):
             with mock.patch.object(sys, "stdin", io.StringIO("")):
                 self.assertEqual(worker_mod.main(), 2)
 
+    def test_prepare_skips_truncated_worker_drafts_in_rescue_and_dpo(self) -> None:
+        pub_case = {
+            "setup_sql": "CREATE TABLE t(x INT); INSERT INTO t VALUES (1);",
+            "expected": [[1]],
+        }
+        hid_case = {
+            "setup_sql": "CREATE TABLE t(x INT); INSERT INTO t VALUES (2);",
+            "expected": [[2]],
+        }
+        tasks = [
+            {
+                "id": "t-blocked",
+                "split": "train",
+                "task_type": "exec",
+                "exec_kind": "sql",
+                "schema_mode": "plan_first",
+                "prompt": "Blocked truncated rescue",
+                "public_cases": [pub_case],
+                "hidden_cases": [hid_case],
+            },
+            {
+                "id": "t-dpo",
+                "split": "train",
+                "task_type": "exec",
+                "exec_kind": "sql",
+                "schema_mode": "plan_first",
+                "prompt": "Skip truncated DPO",
+                "public_cases": [pub_case],
+                "hidden_cases": [hid_case],
+            },
+            {
+                "id": "t-null",
+                "split": "train",
+                "task_type": "exec",
+                "exec_kind": "sql",
+                "schema_mode": "plan_first",
+                "prompt": "Null truncated legacy row",
+                "public_cases": [pub_case],
+                "hidden_cases": [hid_case],
+            },
+        ]
+        good_sql = json.dumps({"kind": "sql", "plan": "p", "solution": "SELECT x FROM t"})
+        # Passes public_cases ([[1]]), fails hidden_cases ([[2]]) -> score 80.
+        public_only_sql = json.dumps({"kind": "sql", "plan": "p", "solution": "SELECT 1"})
+        # Fails both public_cases and hidden_cases -> score 60.
+        wrong_sql = json.dumps({"kind": "sql", "plan": "p", "solution": "SELECT 0"})
+
+        records = [
+            # 1. Passing draft is truncated -> rescue must not promote it.
+            {
+                "synthesized": True,
+                "messages": build_task_messages(tasks[0]),
+                "drafts": [
+                    {"model": "cut-32b", "truncated": True, "text": good_sql},
+                    {"model": "complete-14b", "truncated": False, "text": wrong_sql},
+                ],
+                "final": {"role": "assistant", "content": wrong_sql},
+            },
+            # 2. Higher-scoring failing draft (80) is truncated -> DPO picks complete failing draft (60).
+            {
+                "synthesized": True,
+                "messages": build_task_messages(tasks[1]),
+                "drafts": [
+                    {"model": "cut-32b", "truncated": True, "text": public_only_sql},
+                    {"model": "complete-14b", "truncated": False, "text": wrong_sql},
+                ],
+                "final": {"role": "assistant", "content": good_sql},
+            },
+            # 3. `truncated: None` remains eligible for rescue; sole truncated failing draft emits no DPO.
+            {
+                "synthesized": True,
+                "messages": build_task_messages(tasks[2]),
+                "drafts": [
+                    {"model": "legacy-32b", "truncated": None, "text": good_sql},
+                    {"model": "cut-14b", "truncated": True, "text": wrong_sql},
+                ],
+                "final": {"role": "assistant", "content": wrong_sql},
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tasks_file = tmp_path / "tasks.jsonl"
+            tasks_file.write_text(
+                "\n".join(json.dumps(t) for t in tasks) + "\n",
+                encoding="utf-8",
+            )
+            capture = tmp_path / "moa-turns.jsonl"
+            capture.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+            prepared = tmp_path / "prepared"
+
+            manifest = prepare_dataset(
+                [capture],
+                tasks_file,
+                prepared,
+                min_drafts=2,
+                require_grade_pass=True,
+                recover_verified_drafts=True,
+            )
+            stats = manifest["stats"]
+            self.assertEqual(stats["skipped_failed_verification"], 1)
+            self.assertEqual(stats["kept_examples"], 2)
+            self.assertEqual(stats["kept_recovered_drafts"], 1)
+            self.assertEqual(stats["kept_dpo_pairs"], 1)
+
+            dpo_lines = (prepared / "train_dpo.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(dpo_lines), 1)
+            dpo_row = json.loads(dpo_lines[0])
+            self.assertEqual(dpo_row["task_id"], "t-dpo")
+            self.assertEqual(dpo_row["rejected_model"], "complete-14b")
+            self.assertEqual(dpo_row["rejected_score"], 60)
+
 
 if __name__ == "__main__":
     unittest.main()

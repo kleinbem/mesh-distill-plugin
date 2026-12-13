@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -46,6 +47,12 @@ def _extract_user_prompt(messages: list[dict[str, Any]]) -> str | None:
         if msg.get("role") == "user" and isinstance(content, str):
             return content
     return None
+
+
+def _is_draft_truncated(draft: Mapping[str, Any]) -> bool:
+    """Return True when a #3298 worker draft hit its token limit."""
+    val = draft.get("truncated")
+    return val is not None and val is not False
 
 
 def prepare_dataset(
@@ -171,6 +178,8 @@ def prepare_dataset(
                                 if not isinstance(raw_draft, dict):
                                     continue
                                 draft_d = cast(dict[str, Any], raw_draft)
+                                if _is_draft_truncated(draft_d):
+                                    continue
                                 d_raw = str(draft_d.get("text") or "")
                                 if not d_raw.strip():
                                     continue
@@ -229,6 +238,8 @@ def prepare_dataset(
                         if not isinstance(raw_draft, dict):
                             continue
                         draft_d = cast(dict[str, Any], raw_draft)
+                        if _is_draft_truncated(draft_d):
+                            continue
                         draft_text = strip_thinking(str(draft_d.get("text") or ""))
                         if not draft_text or draft_text == final_content:
                             continue

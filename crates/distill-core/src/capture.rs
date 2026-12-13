@@ -43,7 +43,7 @@ pub enum DraftRecovery {
     /// Grade only the reducer `final` response as-is.
     #[default]
     Disabled,
-    /// Canonicalize fence-wrapped JSON and rescue turns from verified `#3298` worker drafts.
+    /// Canonicalize fence-wrapped JSON and rescue turns from non-truncated verified `#3298` worker drafts.
     RecoverVerified,
 }
 
@@ -190,7 +190,7 @@ pub struct PreparedDpoRow {
     pub prompt_messages: Vec<ChatMessage>,
     /// Verified winning assistant completion (`score == 100`).
     pub chosen: String,
-    /// Highest-scoring failed worker draft completion (`score < chosen_score`).
+    /// Highest-scoring non-truncated failed worker draft completion (`score < chosen_score`).
     pub rejected: String,
     /// Deterministic rubric score of `chosen`.
     pub chosen_score: u32,
@@ -321,6 +321,15 @@ where
     }
 }
 
+// Token-limited worker drafts (`"truncated": true` in Mesh-LLM/mesh-llm#3298) stopped
+// mid-generation, so neither draft rescue nor DPO preference mining should train on them.
+fn is_draft_truncated(draft_obj: &Map<String, Value>) -> bool {
+    !matches!(
+        draft_obj.get("truncated"),
+        None | Some(Value::Null | Value::Bool(false))
+    )
+}
+
 fn recover_best_draft<F>(
     task: &Task,
     drafts: &[Value],
@@ -332,6 +341,9 @@ where
 {
     let mut best: Option<(u32, String, String, GradeVerdict)> = None;
     for draft_obj in drafts.iter().filter_map(Value::as_object) {
+        if is_draft_truncated(draft_obj) {
+            continue;
+        }
         let d_raw = draft_obj
             .get("text")
             .and_then(Value::as_str)
@@ -373,6 +385,9 @@ where
     }
     let mut best_rej: Option<(u32, String, String)> = None;
     for draft_obj in drafts.iter().filter_map(Value::as_object) {
+        if is_draft_truncated(draft_obj) {
+            continue;
+        }
         let draft_text = strip_thinking(
             draft_obj
                 .get("text")
