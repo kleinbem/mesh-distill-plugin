@@ -5,9 +5,9 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use distill_core::{
-    DraftRecovery, JobId, JobSpec, JobStore, PrepareOptions, VerificationMode, prepare_dataset,
+    DraftRecovery, JobId, JobSpec, PrepareOptions, VerificationMode, prepare_dataset,
 };
 use distill_verify::{
     EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go, grade_verdict,
@@ -275,7 +275,7 @@ fn register_status_and_check_ops(
             let caps = caps.clone();
             Box::pin(async move {
                 let st = sup.status().await;
-                let jobs_dir = sup.store().root().display().to_string();
+                let jobs_dir = sup.jobs_dir().display().to_string();
                 let negotiated = caps.lock().await.clone();
                 Ok(json!({
                     "plugin_name": plugin_name,
@@ -393,8 +393,7 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
                     spec.max_seq_len = args.max_seq_len;
                     spec.lora_r = args.lora_r;
                     spec.lora_alpha = args.lora_alpha;
-                    let store = sup.store();
-                    let rec = tokio::task::spawn_blocking(move || store.plan(spec))
+                    let rec = tokio::task::spawn_blocking(move || sup.open_store()?.plan(spec))
                         .await
                         .map_err(|e| PluginError::internal(format!("plan_job join failed: {e}")))?
                         .map_err(|e| match e {
@@ -419,8 +418,7 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
             move |_args, _ctx| {
                 let sup = sup.clone();
                 Box::pin(async move {
-                    let store = sup.store();
-                    let jobs = tokio::task::spawn_blocking(move || store.list())
+                    let jobs = tokio::task::spawn_blocking(move || sup.open_store()?.list())
                         .await
                         .map_err(|e| PluginError::internal(format!("list_jobs join failed: {e}")))?
                         .map_err(|e| PluginError::internal(e.to_string()))?;
@@ -575,14 +573,13 @@ pub fn build_plugin(
 ///
 /// Returns an error if opening the `JobStore` or running the plugin runtime fails.
 pub async fn run_mesh_plugin(args: PluginArgs) -> Result<()> {
-    let store = JobStore::open(&args.jobs_dir).context("open durable JobStore")?;
     let policy = if args.no_preempt {
         PreemptPolicy::AllowConcurrent
     } else {
         PreemptPolicy::PreemptOnInference
     };
-    let supervisor = TrainerSupervisor::new(
-        store,
+    let supervisor = TrainerSupervisor::new_deferred(
+        args.jobs_dir.clone(),
         args.worker_python.clone(),
         args.worker_script.clone(),
         policy,

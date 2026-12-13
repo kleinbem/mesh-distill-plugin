@@ -1,12 +1,12 @@
 //! Integration tests for `distill-export`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use distill_export::{
-    DatasetStageSpec, ExportBackend, ExportError, ModelStageSpec, build_export_plan,
-    execute_quantize_plan, promote_if_go, promote_verified_if_go, rollback_promotion,
-    stage_dataset_repo, stage_model_repo, verify_gguf_header,
+    DatasetStageSpec, ExportBackend, ExportError, ModelStageSpec, build_export_plan, promote_if_go,
+    promote_verified_if_go, rollback_promotion, stage_dataset_repo, stage_model_repo,
+    verify_gguf_header,
 };
 use distill_verify::{Decision, GateCheckResults, GateStatus, GoNoGoVerdict};
 use serde_json::json;
@@ -421,6 +421,9 @@ fn gguf_verifier_covers_metadata_types_alignment_arrays_and_quant_blocks() {
 #[test]
 fn execute_quantize_plan_writes_atomic_manifest_and_rejects_symlinks() {
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use distill_export::execute_quantize_plan;
 
     let dir = tempdir().expect("tempdir");
     let adapter_dir = dir.path().join("adapter");

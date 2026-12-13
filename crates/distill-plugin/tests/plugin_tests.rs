@@ -620,7 +620,11 @@ async fn wait_for_ipc_preemption(stream: &mut LocalStream) -> Result<()> {
 async fn executable_ipc_handshake_operations_observation_preemption_and_zero_stdout() -> Result<()>
 {
     let dir = tempdir()?;
-    let jobs_dir = dir.path().join("jobs");
+    // Point the CLI fallback `--jobs-dir` under a regular file so eager directory creation before
+    // `Initialize` would fail; `[plugin.settings] jobs_dir` must resolve first and succeed.
+    let not_a_dir = dir.path().join("blocker-file");
+    fs::write(&not_a_dir, b"file")?;
+    let jobs_dir = not_a_dir.join("uncreatable-cli-default-jobs");
     let worker_listener = TcpListener::bind("127.0.0.1:0").await?;
     let worker_port = worker_listener.local_addr()?.port();
     let pid_file = dir.path().join("ipc_descendant.pid");
@@ -732,7 +736,11 @@ async fn executable_ipc_handshake_operations_observation_preemption_and_zero_std
 #[tokio::test]
 async fn executable_ipc_incompatible_protocol_returns_startup_disabled() -> Result<()> {
     let dir = tempdir()?;
-    let jobs_dir = dir.path().join("jobs");
+    // Point the CLI fallback `--jobs-dir` under a regular file so eager directory creation before
+    // `Initialize` would fail; `[plugin.settings] jobs_dir` must resolve first and succeed.
+    let not_a_dir = dir.path().join("blocker-file");
+    fs::write(&not_a_dir, b"file")?;
+    let jobs_dir = not_a_dir.join("uncreatable-cli-default-jobs");
     let dummy_script = dir.path().join("noop.py");
     fs::write(&dummy_script, "pass\n")?;
 
@@ -797,6 +805,16 @@ async fn executable_ipc_incompatible_protocol_returns_startup_disabled() -> Resu
         PreemptPolicy::AllowConcurrent
     );
     assert!(format!("{sup:?}").contains("TrainerSupervisor"));
+
+    let blocked = dir.path().join("blocked-file");
+    fs::write(&blocked, b"x")?;
+    let deferred = TrainerSupervisor::new_deferred(
+        blocked.join("cannot-create"),
+        PYTHON_BIN.clone(),
+        dummy_script,
+        PreemptPolicy::PreemptOnInference,
+    );
+    assert!(deferred.apply_settings_json("{}").await.is_err());
     Ok(())
 }
 
