@@ -1,0 +1,13 @@
+/target/
+/result
+/result-*
+.direnv/
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+*.egg-info/
+staging/
+*.gguf
