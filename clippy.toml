@@ -1,0 +1,3 @@
+# Allow unwrap and expect in tests, where a panic is the assertion.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
