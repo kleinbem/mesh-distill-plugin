@@ -36,6 +36,14 @@ Evaluated end-to-end through **unmodified `mesh-llm serve`** (`Q4_K_M`, `2.53 Gi
 
 ## Usage with Mesh-LLM
 
+Install the prebuilt release archive directly with `mesh-llm` (`v0.81.0+`):
+
+```bash
+mesh-llm plugins install kleinbem/mesh-distill-plugin --name mesh-distill
+```
+
+Then enable it in `~/.mesh-llm/config.toml`:
+
 ```toml
 [[plugin]]
 name = "mesh-distill"
