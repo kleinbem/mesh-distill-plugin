@@ -1,0 +1,547 @@
+//! Dual-mode entrypoint for `mesh-distill` (standalone CLI + Mesh-LLM v3 plugin).
+
+use std::fs;
+use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use distill_core::{
+    DraftRecovery, JobId, JobPhase, JobSpec, JobStore, PrepareOptions, SchemaMode, Split, TaskSpec,
+    VerificationMode, load_tasks, prepare_dataset,
+};
+use distill_export::{
+    DatasetStageSpec, ExportBackend, ModelStageSpec, build_export_plan, promote_verified_if_go,
+    rollback_promotion, stage_dataset_repo, stage_model_repo,
+};
+use distill_verify::{
+    EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go,
+    format_comparison_markdown, grade_task, grade_verdict,
+};
+use serde_json::json;
+use tracing_subscriber::EnvFilter;
+
+use mesh_distill::cli::{Cli, Command, JobCmd, StageHfCmd};
+use mesh_distill::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
+use mesh_distill::hw_probe::run_preflight;
+use mesh_distill::mesh_adapter::{build_manifest, resolved_plugin_name_from_env, run_mesh_plugin};
+use mesh_distill::supervisor::{PreemptPolicy, TrainerSupervisor};
+
+fn load_report(path: &Path) -> Result<EvalReport> {
+    let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))
+}
+
+fn verify_suite_references(tasks_path: &Path) -> Result<()> {
+    let tasks = load_tasks(tasks_path, &[]).context("load tasks")?;
+    let mut verified = 0_usize;
+    for task in &tasks {
+        if let TaskSpec::Exec {
+            exec_kind,
+            schema_mode,
+            reference_solution: Some(ref_sol),
+            ..
+        } = &task.spec
+        {
+            let payload = match schema_mode {
+                SchemaMode::PlanFirst => json!({
+                    "kind": exec_kind.as_str(),
+                    "plan": "Execute deterministic reference solution.",
+                    "solution": ref_sol,
+                }),
+                SchemaMode::Compact => json!({
+                    "kind": exec_kind.as_str(),
+                    "solution": ref_sol,
+                    "why": "Reference verification.",
+                }),
+            };
+            let raw = serde_json::to_string(&payload)?;
+            let graded = grade_task(task, &raw);
+            if !graded.strict_pass {
+                bail!(
+                    "reference solution failed for {}: score={} reasons={:?}",
+                    task.id,
+                    graded.score,
+                    graded.reasons
+                );
+            }
+            verified += 1;
+        }
+    }
+    if verified == 0 {
+        bail!("no reference solutions found in {}", tasks_path.display());
+    }
+    println!(
+        "verified {verified} reference solution(s) across {} total tasks in {}",
+        tasks.len(),
+        tasks_path.display()
+    );
+    Ok(())
+}
+
+fn cmd_check(plugin_args: &mesh_distill::cli::PluginArgs, json_out: bool) -> Result<()> {
+    let report = run_preflight(
+        &plugin_args.mesh_llm,
+        &plugin_args.worker_python.display().to_string(),
+    );
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "mesh-distill check: os={}/{} mem_avail={:?}MiB swap_free={:?}MiB jetson={} power_mw={:?}",
+            report.os,
+            report.arch,
+            report.mem_available_mib,
+            report.swap_free_mib,
+            report.jetson_tegra,
+            report.board_power_mw,
+        );
+        println!("  gpus: {}", report.gpus.len());
+        for gpu in &report.gpus {
+            println!(
+                "    - {} (total={:?}MiB, free={:?}MiB, uma={})",
+                gpu.name, gpu.vram_total_mib, gpu.vram_free_mib, gpu.unified_memory
+            );
+        }
+        println!("  mesh-llm: {:?}", report.mesh_llm_version);
+        println!("  jq: {:?}", report.jq_version);
+        println!(
+            "  quantizers: skippy-quantize={} llama-quantize={}",
+            report.skippy_quantize_found, report.llama_quantize_found
+        );
+        println!("  worker python: {:?}", report.worker_python_version);
+    }
+    Ok(())
+}
+
+fn cmd_compare(base: &Path, tuned: &Path, teacher: Option<&Path>, json_out: bool) -> Result<()> {
+    let base_rep = load_report(base)?;
+    let tuned_rep = load_report(tuned)?;
+    let teacher_rep = teacher.map(load_report).transpose()?;
+
+    if json_out {
+        let verdict = evaluate_go_no_go(
+            &base_rep.summary,
+            &tuned_rep.summary,
+            GateThresholds::default(),
+        );
+        let wlt = compute_win_loss_tie(&base_rep, &tuned_rep, "eval");
+        let mut out_json = json!({
+            "verdict": verdict,
+            "eval_win_loss_tie": wlt,
+        });
+        if let Some(tr) = &teacher_rep {
+            out_json["teacher_summary"] = serde_json::to_value(&tr.summary)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&out_json)?);
+    } else {
+        let b_name = base
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("base.json");
+        let t_name = tuned
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("tuned.json");
+        let m_ref = teacher_rep.as_ref().map(|tr| {
+            let m_name = teacher
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("teacher.json");
+            (m_name, tr)
+        });
+        print!(
+            "{}",
+            format_comparison_markdown(b_name, &base_rep, t_name, &tuned_rep, m_ref)
+        );
+    }
+    Ok(())
+}
+
+fn cmd_stage_hf(target: StageHfCmd) -> Result<()> {
+    match target {
+        StageHfCmd::Dataset {
+            prepared_dir,
+            tasks,
+            eval_reports,
+            out_dir,
+            repo_id,
+            source_repo_url,
+            domain_summary,
+            capture_note,
+        } => {
+            let mut parsed_reports = Vec::with_capacity(eval_reports.len());
+            for item in eval_reports {
+                let Some((label, path_str)) = item.split_once('=') else {
+                    bail!("expected --eval-report <label>=<path>, got {item:?}");
+                };
+                parsed_reports.push((label.trim().to_string(), std::path::PathBuf::from(path_str)));
+            }
+            let staged = stage_dataset_repo(&DatasetStageSpec {
+                prepared_dir,
+                tasks_path: tasks,
+                eval_reports: parsed_reports,
+                out_dir,
+                repo_id,
+                source_repo_url,
+                domain_summary,
+                capture_note,
+            })?;
+            println!("Staged dataset repo locally at {}", staged.display());
+            Ok(())
+        }
+        StageHfCmd::Model {
+            base_report,
+            tuned_report,
+            teacher_report,
+            run_config,
+            dpo_config,
+            adapter_dir,
+            quant_gguf_name,
+            quant_gguf_sha256,
+            quant_gguf_bytes,
+            export_method,
+            out_dir,
+            repo_id,
+            base_model,
+            dataset_repo_id,
+            source_repo_url,
+        } => {
+            let staged = stage_model_repo(&ModelStageSpec {
+                base_report,
+                tuned_report,
+                teacher_report,
+                run_config_path: run_config,
+                dpo_config_path: dpo_config,
+                adapter_dir,
+                quant_gguf_name,
+                quant_gguf_sha256,
+                quant_gguf_bytes,
+                export_method,
+                out_dir,
+                repo_id,
+                base_model,
+                dataset_repo_id,
+                source_repo_url,
+            })?;
+            println!("Staged model repo locally at {}", staged.display());
+            Ok(())
+        }
+    }
+}
+
+fn cmd_promote(
+    candidate_gguf: &Path,
+    base_report: &Path,
+    tuned_report: &Path,
+    slot_dir: &Path,
+    allow_unverified_digest: bool,
+) -> Result<()> {
+    let base_rep = load_report(base_report)?;
+    let tuned_rep = load_report(tuned_report)?;
+    if !base_rep.results.is_empty() || !tuned_rep.results.is_empty() {
+        let base_ids: std::collections::BTreeSet<(&str, &str)> = base_rep
+            .results
+            .iter()
+            .map(|r| (r.task_id.as_str(), r.split.as_str()))
+            .collect();
+        let tuned_ids: std::collections::BTreeSet<(&str, &str)> = tuned_rep
+            .results
+            .iter()
+            .map(|r| (r.task_id.as_str(), r.split.as_str()))
+            .collect();
+        if base_ids.is_empty() || base_ids != tuned_ids {
+            bail!(
+                "refusing promotion: base ({}) and tuned ({}) reports do not cover the same evaluated task set",
+                base_report.display(),
+                tuned_report.display()
+            );
+        }
+    }
+    if !allow_unverified_digest && tuned_rep.model_sha256.is_none() {
+        bail!(
+            "refusing promotion: tuned report ({}) has no `model_sha256` binding; record it via `mesh-distill grade --model-gguf <PATH>` or pass `--allow-unverified-digest`",
+            tuned_report.display()
+        );
+    }
+    let verdict = evaluate_go_no_go(
+        &base_rep.summary,
+        &tuned_rep.summary,
+        GateThresholds::default(),
+    );
+    let slot = promote_verified_if_go(
+        candidate_gguf,
+        &verdict,
+        tuned_rep.model_sha256.as_deref(),
+        slot_dir,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&slot)?);
+    Ok(())
+}
+
+fn cmd_prepare(
+    captures: &[std::path::PathBuf],
+    tasks: &Path,
+    out_dir: &Path,
+    min_drafts: usize,
+    min_score: u32,
+    no_grade_filter: bool,
+    recover_verified_drafts: bool,
+) -> Result<()> {
+    let opts = PrepareOptions {
+        min_drafts,
+        verification: if no_grade_filter {
+            VerificationMode::Unfiltered
+        } else {
+            VerificationMode::RequireScore { min_score }
+        },
+        draft_recovery: if recover_verified_drafts {
+            DraftRecovery::RecoverVerified
+        } else {
+            DraftRecovery::Disabled
+        },
+    };
+    let manifest = prepare_dataset(captures, tasks, out_dir, &opts, grade_verdict)?;
+    println!("{}", serde_json::to_string_pretty(&manifest.stats)?);
+    Ok(())
+}
+
+fn cmd_export_plan(
+    base_model: &str,
+    adapter_dir: &Path,
+    work_dir: &Path,
+    quant_type: &str,
+    skippy_quantize: std::path::PathBuf,
+) -> Result<()> {
+    let plan = build_export_plan(
+        base_model,
+        None,
+        adapter_dir,
+        work_dir,
+        quant_type,
+        None,
+        &ExportBackend::SkippyQuantize {
+            bin: skippy_quantize,
+        },
+    );
+    println!("{}", serde_json::to_string_pretty(&plan)?);
+    Ok(())
+}
+
+fn cmd_grade(splits: &str, opts: &GradeEndpointOptions<'_>, out: &Path) -> Result<()> {
+    let parsed_splits: Vec<Split> = splits
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Split::from_str)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if parsed_splits.is_empty() {
+        bail!("--splits must name at least one split");
+    }
+    let resolved = GradeEndpointOptions {
+        splits: &parsed_splits,
+        ..*opts
+    };
+    let report = evaluate_endpoint(&resolved)?;
+    write_eval_report(&report, out)?;
+    println!("{}", serde_json::to_string_pretty(&report.summary)?);
+    Ok(())
+}
+
+fn print_package_manifest() -> Result<()> {
+    let manifest = build_manifest(&resolved_plugin_name_from_env());
+    println!("{}", mesh_llm_plugin::package_manifest_json(&manifest)?);
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    if cli.print_package_manifest {
+        return print_package_manifest();
+    }
+
+    match cli.command {
+        Some(Command::Manifest) => print_package_manifest(),
+        Some(Command::Check { json }) => cmd_check(&cli.plugin_args, json),
+        Some(Command::VerifySuite { tasks }) => verify_suite_references(&tasks),
+        Some(Command::Prepare {
+            captures,
+            tasks,
+            out_dir,
+            min_drafts,
+            min_score,
+            no_grade_filter,
+            recover_verified_drafts,
+        }) => cmd_prepare(
+            &captures,
+            &tasks,
+            &out_dir,
+            min_drafts,
+            min_score,
+            no_grade_filter,
+            recover_verified_drafts,
+        ),
+        Some(Command::Grade {
+            base_url,
+            model,
+            model_gguf,
+            tasks,
+            splits,
+            max_tokens,
+            timeout_secs,
+            api_key,
+            out,
+        }) => cmd_grade(
+            &splits,
+            &GradeEndpointOptions {
+                base_url: &base_url,
+                model: &model,
+                model_gguf: model_gguf.as_deref(),
+                tasks_path: &tasks,
+                splits: &[],
+                max_tokens,
+                timeout_secs,
+                api_key: api_key.as_deref(),
+            },
+            &out,
+        ),
+        Some(Command::Compare {
+            base,
+            tuned,
+            teacher,
+            json: json_out,
+        }) => cmd_compare(&base, &tuned, teacher.as_deref(), json_out),
+        Some(Command::ExportPlan {
+            base_model,
+            adapter_dir,
+            work_dir,
+            quant_type,
+            skippy_quantize,
+        }) => cmd_export_plan(
+            &base_model,
+            &adapter_dir,
+            &work_dir,
+            &quant_type,
+            skippy_quantize,
+        ),
+        Some(Command::Promote {
+            candidate_gguf,
+            base_report,
+            tuned_report,
+            slot_dir,
+            allow_unverified_digest,
+        }) => cmd_promote(
+            &candidate_gguf,
+            &base_report,
+            &tuned_report,
+            &slot_dir,
+            allow_unverified_digest,
+        ),
+        Some(Command::Rollback { slot_dir }) => {
+            let slot = rollback_promotion(slot_dir)?;
+            println!("{}", serde_json::to_string_pretty(&slot)?);
+            Ok(())
+        }
+        Some(Command::StageHf { target }) => cmd_stage_hf(*target),
+        Some(Command::Job { action }) => run_job_cli(&cli.plugin_args, action),
+        Some(Command::Plugin) | None => run_async_plugin(cli.plugin_args),
+    }
+}
+
+fn run_job_cli(plugin_args: &mesh_distill::cli::PluginArgs, action: JobCmd) -> Result<()> {
+    let store = JobStore::open(&plugin_args.jobs_dir).context("open JobStore")?;
+    match action {
+        JobCmd::Plan {
+            base_model,
+            train_sft,
+            train_dpo,
+            output_dir,
+            max_seq_len,
+            lora_r,
+            lora_alpha,
+        } => {
+            let mut spec = JobSpec::new(base_model, train_sft, output_dir);
+            spec.train_dpo_path = train_dpo;
+            spec.max_seq_len = max_seq_len;
+            spec.lora_r = lora_r;
+            spec.lora_alpha = lora_alpha;
+            let rec = store.plan(spec)?;
+            println!("{}", serde_json::to_string_pretty(&rec)?);
+            Ok(())
+        }
+        JobCmd::Status { job_id } => {
+            let id = JobId::try_new(job_id)?;
+            let rec = store.load(&id)?;
+            println!("{}", serde_json::to_string_pretty(&rec)?);
+            Ok(())
+        }
+        JobCmd::List => {
+            let list = store.list()?;
+            println!("{}", serde_json::to_string_pretty(&list)?);
+            Ok(())
+        }
+        JobCmd::Cancel { job_id } => {
+            let id = JobId::try_new(job_id)?;
+            let rec = store.transition(
+                &id,
+                JobPhase::Cancelled,
+                Some("cancelled via CLI".to_string()),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&rec)?);
+            Ok(())
+        }
+        JobCmd::Run { job_id } => {
+            let id = JobId::try_new(job_id)?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            rt.block_on(async move {
+                let policy = if plugin_args.no_preempt {
+                    PreemptPolicy::AllowConcurrent
+                } else {
+                    PreemptPolicy::PreemptOnInference
+                };
+                let sup = TrainerSupervisor::new(
+                    store.clone(),
+                    plugin_args.worker_python.clone(),
+                    plugin_args.worker_script.clone(),
+                    policy,
+                );
+                let _ = sup.start_job(&id).await?;
+                loop {
+                    let st = sup.status().await;
+                    if st.active_job_id.is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                let final_rec = store.load(&id)?;
+                println!("{}", serde_json::to_string_pretty(&final_rec)?);
+                if final_rec.phase != JobPhase::Succeeded {
+                    bail!("job {} finished in phase {:?}", id, final_rec.phase);
+                }
+                Ok(())
+            })
+        }
+    }
+}
+
+fn run_async_plugin(args: mesh_distill::cli::PluginArgs) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("build tokio runtime")?;
+    let res = rt.block_on(run_mesh_plugin(args));
+    rt.shutdown_timeout(Duration::from_secs(2));
+    res
+}
