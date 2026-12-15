@@ -1,0 +1,43 @@
+[package]
+name = "distill-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Dual-mode Mesh-LLM v3 plugin and standalone CLI for idle-GPU MoA distillation and bounded LoRA/DPO training"
+
+[lints]
+workspace = true
+
+[lib]
+name = "mesh_distill"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mesh-distill"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+distill-core = { path = "../distill-core" }
+distill-export = { path = "../distill-export" }
+distill-verify = { path = "../distill-verify" }
+mesh-llm-plugin.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ureq.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
