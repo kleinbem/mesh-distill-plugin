@@ -1,0 +1,313 @@
+//! Hardware, memory, power-rail, and toolchain preflight (`mesh-distill check`).
+
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Detected GPU device summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuDeviceInfo {
+    /// Device model name reported by `nvidia-smi`.
+    pub name: String,
+    /// Total VRAM (or unified memory on Tegra) in MiB.
+    pub vram_total_mib: Option<u64>,
+    /// Free VRAM in MiB when reported by `nvidia-smi`.
+    pub vram_free_mib: Option<u64>,
+    /// Whether GPU and CPU share unified system RAM (`nvidia,tegra`).
+    pub unified_memory: bool,
+}
+
+/// Complete host preflight report emitted by `mesh-distill check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightReport {
+    /// Operating system identifier (`"linux"`, `"macos"`, etc.).
+    pub os: String,
+    /// CPU architecture (`"x86_64"`, `"aarch64"`, etc.).
+    pub arch: String,
+    /// Total host RAM in MiB (`MemTotal`).
+    pub mem_total_mib: Option<u64>,
+    /// Available host RAM in MiB (`MemAvailable`).
+    pub mem_available_mib: Option<u64>,
+    /// Free swap capacity in MiB (`SwapFree`).
+    pub swap_free_mib: Option<u64>,
+    /// Whether the host is an NVIDIA Jetson / Tegra board.
+    pub jetson_tegra: bool,
+    /// Instantaneous Jetson INA3221 board power draw in milliwatts.
+    pub board_power_mw: Option<u64>,
+    /// Probed NVIDIA GPU devices.
+    pub gpus: Vec<GpuDeviceInfo>,
+    /// Detected `mesh-llm --version` banner.
+    pub mesh_llm_version: Option<String>,
+    /// Detected `jq --version` banner.
+    pub jq_version: Option<String>,
+    /// Whether `skippy-quantize` was found on `PATH`.
+    pub skippy_quantize_found: bool,
+    /// Whether `llama-quantize` was found on `PATH`.
+    pub llama_quantize_found: bool,
+    /// Detected Python interpreter version for isolated GPU worker runs.
+    pub worker_python_version: Option<String>,
+}
+
+fn parse_meminfo_kb(contents: &str, key: &str) -> Option<u64> {
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix(key) {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok());
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+fn kill_probe_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: `child` was spawned with `process_group(0)` so `-pgid` signals its isolated probe group.
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_probe_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let out_pipe = child.stdout.take();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe {
+            let _ = p.take(64 * 1024).read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if start.elapsed() >= PROBE_TIMEOUT => {
+                kill_probe_group(&mut child);
+                let _ = rx.recv_timeout(Duration::from_millis(50));
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                kill_probe_group(&mut child);
+                return None;
+            }
+        }
+    };
+    let remaining = PROBE_TIMEOUT
+        .saturating_sub(start.elapsed())
+        .max(Duration::from_millis(50));
+    let Ok(bytes) = rx.recv_timeout(remaining) else {
+        kill_probe_group(&mut child);
+        return None;
+    };
+    if !status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn cmd_first_line(program: &str, args: &[&str]) -> Option<String> {
+    let text = run_probe_stdout(program, args)?;
+    text.lines()
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn cmd_exists(program: &str, arg: &str) -> bool {
+    let mut cmd = Command::new(program);
+    cmd.arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if start.elapsed() >= PROBE_TIMEOUT => {
+                kill_probe_group(&mut child);
+                return true;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                kill_probe_group(&mut child);
+                return false;
+            }
+        }
+    }
+}
+
+fn read_channel_mw(dir: &Path, ch: u8) -> Option<u64> {
+    let mv = fs::read_to_string(dir.join(format!("in{ch}_input")))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())?;
+    let ma = fs::read_to_string(dir.join(format!("curr{ch}_input")))
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|i| u64::try_from(i.max(0)).unwrap_or(0))?;
+    Some(mv.saturating_mul(ma) / 1_000)
+}
+
+fn probe_jetson_ina3221_mw() -> Option<u64> {
+    let base = Path::new("/sys/bus/i2c/drivers/ina3221");
+    let mut entries: Vec<_> = fs::read_dir(base).ok()?.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    let mut fallback = None;
+    for entry in entries {
+        let hwmon_root = entry.path().join("hwmon");
+        let Ok(hwmons_iter) = fs::read_dir(hwmon_root) else {
+            continue;
+        };
+        let mut hwmons: Vec<_> = hwmons_iter.flatten().collect();
+        hwmons.sort_by_key(std::fs::DirEntry::file_name);
+        for hm in hwmons {
+            let dir = hm.path();
+            for ch in 1..=3_u8 {
+                let label = fs::read_to_string(dir.join(format!("in{ch}_label"))).ok();
+                if label.as_deref().is_some_and(|l| l.trim() == "VDD_IN")
+                    && let Some(mw) = read_channel_mw(&dir, ch)
+                {
+                    return Some(mw);
+                }
+            }
+            if fallback.is_none() {
+                fallback = read_channel_mw(&dir, 1);
+            }
+        }
+    }
+    fallback
+}
+
+fn probe_nvidia_gpus(jetson_tegra: bool, mem_total_mib: Option<u64>) -> Vec<GpuDeviceInfo> {
+    let Some(stdout) = run_probe_stdout(
+        "nvidia-smi",
+        &[
+            "--query-gpu=name,memory.total,memory.free",
+            "--format=csv,noheader,nounits",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let mut gpus = Vec::new();
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        if parts.is_empty() || parts[0].is_empty() {
+            continue;
+        }
+        let total = parts
+            .get(1)
+            .and_then(|s| s.parse::<u64>().ok())
+            .or(if jetson_tegra { mem_total_mib } else { None });
+        let free = parts.get(2).and_then(|s| s.parse::<u64>().ok());
+        gpus.push(GpuDeviceInfo {
+            name: parts[0].to_string(),
+            vram_total_mib: total,
+            vram_free_mib: free,
+            unified_memory: jetson_tegra,
+        });
+    }
+    gpus
+}
+
+/// Probe host RAM, swap, GPU/Jetson topology, INA3221 power telemetry, and required CLI tools.
+#[must_use]
+pub fn run_preflight(mesh_llm_bin: &str, worker_python: &str) -> PreflightReport {
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let mem_total_mib = parse_meminfo_kb(&meminfo, "MemTotal:").map(|k| k / 1024);
+    let mem_available_mib = parse_meminfo_kb(&meminfo, "MemAvailable:").map(|k| k / 1024);
+    let swap_free_mib = parse_meminfo_kb(&meminfo, "SwapFree:").map(|k| k / 1024);
+
+    let jetson_tegra = Path::new("/etc/nv_tegra_release").is_file()
+        || fs::read_to_string("/proc/device-tree/compatible")
+            .is_ok_and(|c| c.contains("nvidia,tegra"));
+    let board_power_mw = if jetson_tegra {
+        probe_jetson_ina3221_mw()
+    } else {
+        None
+    };
+
+    PreflightReport {
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        mem_total_mib,
+        mem_available_mib,
+        swap_free_mib,
+        jetson_tegra,
+        board_power_mw,
+        gpus: probe_nvidia_gpus(jetson_tegra, mem_total_mib),
+        mesh_llm_version: cmd_first_line(mesh_llm_bin, &["--version"]),
+        jq_version: cmd_first_line("jq", &["--version"]),
+        skippy_quantize_found: cmd_exists("skippy-quantize", "--help"),
+        llama_quantize_found: cmd_exists("llama-quantize", "--help"),
+        worker_python_version: cmd_first_line(worker_python, &["--version"]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmd_exists_and_first_line_distinguish_present_and_missing_binaries() {
+        assert!(cmd_exists(env!("CARGO"), "--version"));
+        assert!(!cmd_exists(
+            "nonexistent-mesh-distill-binary-9f8a7b6c",
+            "--version"
+        ));
+
+        let ver = cmd_first_line(env!("CARGO"), &["--version"]).expect("cargo --version line");
+        assert!(ver.starts_with("cargo "), "unexpected banner: {ver}");
+        assert!(
+            cmd_first_line("nonexistent-mesh-distill-binary-9f8a7b6c", &["--version"]).is_none()
+        );
+    }
+
+    #[test]
+    fn meminfo_and_ina3221_power_parsers_handle_valid_and_edge_inputs() {
+        let sample = "MemTotal:       16384000 kB\nMemAvailable:    8192000 kB\nSwapFree:              0 kB\n";
+        assert_eq!(parse_meminfo_kb(sample, "MemTotal:"), Some(16_384_000));
+        assert_eq!(parse_meminfo_kb(sample, "MemAvailable:"), Some(8_192_000));
+        assert_eq!(parse_meminfo_kb(sample, "SwapFree:"), Some(0));
+        assert_eq!(parse_meminfo_kb(sample, "Missing:"), None);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("in1_input"), "5000\n").expect("write mv");
+        fs::write(dir.path().join("curr1_input"), "1500\n").expect("write ma");
+        assert_eq!(read_channel_mw(dir.path(), 1), Some(7_500));
+
+        fs::write(dir.path().join("curr1_input"), "-25\n").expect("write neg ma");
+        assert_eq!(read_channel_mw(dir.path(), 1), Some(0));
+        assert_eq!(read_channel_mw(dir.path(), 2), None);
+    }
+}
