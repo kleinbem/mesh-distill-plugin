@@ -1,0 +1,91 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mesh-moa-distill"
+version = "0.1.0"
+description = "Bounded local MoA distillation PoC consuming MESH_MOA_CAPTURE_PATH JSONL logs"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = []
+
+[project.optional-dependencies]
+train = [
+    "torch>=2.4",
+    "transformers>=4.51",
+    "peft>=0.15",
+    "trl>=0.16",
+    "datasets>=3.0",
+    "bitsandbytes>=0.45",
+    "accelerate>=1.5",
+    "huggingface_hub>=0.29",
+]
+typecheck = [
+    "mypy>=1.11",
+    "pyright>=1.1",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "W",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "RUF",
+    "S",
+    "ASYNC",
+    "BLE",
+    "DTZ",
+    "PTH",
+    "PERF",
+    "FURB",
+    "C4",
+    "PIE",
+    "RET",
+]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S106", "S310", "S603"]
+"**/tests/**" = ["S101", "S106", "S310", "S603"]
+"scripts/**" = ["S101"]
+"**/scripts/**" = ["S101"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+mypy_path = "src"
+ignore_missing_imports = true
+
+[tool.pyright]
+pythonVersion = "3.11"
+extraPaths = ["src"]
+include = ["src", "tests"]
+strict = [
+    "src/mesh_moa_distill/schema.py",
+    "src/mesh_moa_distill/grade.py",
+    "src/mesh_moa_distill/prepare.py",
+    "src/mesh_moa_distill/export_hf.py",
+    "src/mesh_moa_distill/collect.py",
+]
+typeCheckingMode = "standard"
+reportUnusedImport = "error"
+reportUnusedVariable = "error"
+reportUnnecessaryCast = "error"
+reportMatchNotExhaustive = "error"

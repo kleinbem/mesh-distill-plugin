@@ -1,0 +1,185 @@
+//! Sanitized dataset manifests and immutable SHA-256 bundle manifests (`#1923`).
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::capture::{PrepareOptions, PrepareStats, VerificationMode};
+
+/// Compute lowercase hex SHA-256 of an in-memory byte slice.
+#[must_use]
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// Compute lowercase hex SHA-256 of a file on disk without loading it entirely into RAM.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if the file cannot be opened or read.
+pub fn sha256_file(path: impl AsRef<Path>) -> Result<String, std::io::Error> {
+    let mut file = File::open(path.as_ref())?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Compute relative path -> SHA-256 map for every regular file under `root`.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if directory traversal or file hashing fails.
+pub fn hash_directory(root: impl AsRef<Path>) -> Result<BTreeMap<String, String>, std::io::Error> {
+    let root = root.as_ref();
+    let mut out = BTreeMap::new();
+    if !root.exists() {
+        return Ok(out);
+    }
+    walk_hash(root, root, &mut out)?;
+    Ok(out)
+}
+
+fn walk_hash(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), std::io::Error> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let ft = entry.file_type()?;
+        let path = entry.path();
+        if ft.is_dir() {
+            walk_hash(root, &path, out)?;
+        } else if ft.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.insert(rel, sha256_file(&path)?);
+        }
+    }
+    Ok(())
+}
+
+fn basename_str(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// Filter summary stored inside [`PrepareManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrepareFilters {
+    /// Minimum worker drafts required to accept a captured turn.
+    pub min_drafts: usize,
+    /// Whether deterministic rubric verification was enforced.
+    pub require_grade_pass: bool,
+    /// Minimum rubric score required when `require_grade_pass` is true.
+    pub min_score: u32,
+    /// Whether verified `#3298` worker drafts were eligible to rescue unverified reducer finals.
+    pub recover_verified_drafts: bool,
+}
+
+/// Sanitized output filenames inside [`PrepareManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrepareOutputs {
+    /// Basename of the chat-format SFT dataset (`train_sft.jsonl`).
+    pub train_sft: String,
+    /// Basename of the full provenance dataset (`train_provenance.jsonl`).
+    pub train_provenance: String,
+    /// Basename of the `#3298` worker-draft preference dataset (`train_dpo.jsonl`).
+    pub train_dpo: String,
+}
+
+/// Sanitized dataset preparation manifest (`manifest.json`), storing basenames only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrepareManifest {
+    /// Basenames of ingested `MESH_MOA_CAPTURE_PATH` JSONL files.
+    pub capture_files: Vec<String>,
+    /// Basename of the benchmark task JSONL file.
+    pub tasks_file: String,
+    /// Applied filtering and recovery settings.
+    pub filters: PrepareFilters,
+    /// Resulting line, filter, recovery, and leak-guard counters.
+    pub stats: PrepareStats,
+    /// Basenames of written output JSONL files.
+    pub outputs: PrepareOutputs,
+}
+
+impl PrepareManifest {
+    /// Construct a host-path-free manifest from preparation inputs and counters.
+    #[must_use]
+    pub fn new<P: AsRef<Path>>(
+        capture_paths: &[P],
+        tasks_path: impl AsRef<Path>,
+        options: &PrepareOptions,
+        stats: PrepareStats,
+    ) -> Self {
+        let (require_grade_pass, min_score) = match options.verification {
+            VerificationMode::RequireScore { min_score } => (true, min_score),
+            VerificationMode::Unfiltered => (false, 0),
+        };
+        Self {
+            capture_files: capture_paths
+                .iter()
+                .map(|p| basename_str(p.as_ref()))
+                .collect(),
+            tasks_file: basename_str(tasks_path.as_ref()),
+            filters: PrepareFilters {
+                min_drafts: options.min_drafts,
+                require_grade_pass,
+                min_score,
+                recover_verified_drafts: options.draft_recovery.is_enabled(),
+            },
+            stats,
+            outputs: PrepareOutputs {
+                train_sft: "train_sft.jsonl".to_string(),
+                train_provenance: "train_provenance.jsonl".to_string(),
+                train_dpo: "train_dpo.jsonl".to_string(),
+            },
+        }
+    }
+}
+
+/// Immutable training/export bundle manifest (`#1923` `bundle-manifest.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleManifest {
+    /// Schema revision number (`1`).
+    pub schema_version: u32,
+    /// Base Hugging Face model ID (e.g., `"Qwen/Qwen3-4B"`).
+    pub base_model: String,
+    /// Optional upstream commit hash of `base_model`.
+    pub model_revision: Option<String>,
+    /// SHA-256 of `train_sft.jsonl`.
+    pub train_sft_sha256: Option<String>,
+    /// SHA-256 of `train_dpo.jsonl` when Stage 2 DPO was run.
+    pub train_dpo_sha256: Option<String>,
+    /// Quantization scheme (e.g., `"Q4_K_M"`).
+    pub quant_type: String,
+    /// Basename of the exported GGUF artifact.
+    pub quant_gguf_filename: String,
+    /// Full-file SHA-256 of the exported GGUF artifact.
+    pub quant_gguf_sha256: Option<String>,
+    /// Byte length of the exported GGUF artifact.
+    pub quant_gguf_bytes: Option<u64>,
+    /// Relative filename -> SHA-256 map for `SafeTensors` adapter files.
+    pub adapter_hashes: BTreeMap<String, String>,
+    /// `#2575` Go/No-Go verdict label (`"GO"` or `"NO-GO"`).
+    pub gate_decision: Option<String>,
+}
