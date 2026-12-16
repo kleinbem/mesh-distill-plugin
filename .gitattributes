@@ -1,0 +1,3 @@
+# Exclude frozen Gate 0 benchmark fixtures & task-table generators from GitHub language stats
+# so repository language metrics reflect the Rust plugin/CLI codebase.
+benchmarks/** linguist-generated=true
