@@ -1,0 +1,598 @@
+//! Native Mesh-LLM v3 plugin (`model-trainer.v1`) wiring `local_inference_observation.v1`,
+//! `plugin_status.v1`, config schema, and JSON-schema MCP/plugin operations.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Result;
+use distill_core::{
+    DraftRecovery, JobId, JobSpec, PrepareOptions, VerificationMode, prepare_dataset,
+};
+use distill_verify::{
+    EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go, grade_verdict,
+};
+use mesh_llm_plugin::inference_observation::{InferenceObservationItem, inference_observation};
+use mesh_llm_plugin::plugin_status::plugin_status;
+use mesh_llm_plugin::{
+    OperationRouter, PROTOCOL_VERSION, PluginContext, PluginError, PluginMetadata, PluginRuntime,
+    PluginStartupPolicy, SimplePlugin, capability, config_boolean, config_path, config_schema,
+    config_setting, config_string, host_capabilities, json_schema_operation, operation,
+    plugin_manifest, plugin_server_info_full, proto,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+
+use crate::cli::{DEFAULT_WORKER_PYTHON, PluginArgs};
+use crate::hw_probe::run_preflight;
+use crate::supervisor::{PreemptPolicy, TrainerSupervisor};
+
+/// Crate version exposed in plugin server metadata.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Default plugin identifier registered with `mesh-llm`.
+pub const DEFAULT_PLUGIN_NAME: &str = "mesh-distill";
+
+/// Aborts a spawned background task automatically when dropped.
+struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Handle owning the background `local_inference_observation.v1` subscription task.
+#[derive(Clone, Default)]
+pub struct ObservationHandle(Arc<Mutex<Option<AbortOnDrop>>>);
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ObservationHandle>();
+};
+
+impl fmt::Debug for ObservationHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObservationHandle").finish_non_exhaustive()
+    }
+}
+
+impl ObservationHandle {
+    /// Abort and clear any active background observation task.
+    pub async fn abort(&self) {
+        let _ = self.0.lock().await.take();
+    }
+
+    async fn install(&self, handle: JoinHandle<()>) {
+        *self.0.lock().await = Some(AbortOnDrop(Some(handle)));
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct NegotiatedCaps {
+    inference_observation: bool,
+    plugin_status: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct EmptyArgs {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PrepareOpArgs {
+    capture_paths: Vec<String>,
+    tasks_path: String,
+    out_dir: String,
+    #[serde(default = "default_two")]
+    min_drafts: usize,
+    #[serde(default = "default_hundred")]
+    min_score: u32,
+    #[serde(default)]
+    recover_verified_drafts: bool,
+}
+
+const fn default_two() -> usize {
+    2
+}
+const fn default_hundred() -> u32 {
+    100
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PlanJobOpArgs {
+    base_model: String,
+    train_sft_path: String,
+    #[serde(default)]
+    train_dpo_path: Option<String>,
+    output_dir: String,
+    #[serde(default = "default_seq_len")]
+    max_seq_len: u32,
+    #[serde(default = "default_lora_r")]
+    lora_r: u32,
+    #[serde(default = "default_lora_alpha")]
+    lora_alpha: u32,
+}
+
+const fn default_seq_len() -> u32 {
+    JobSpec::DEFAULT_MAX_SEQ_LEN
+}
+const fn default_lora_r() -> u32 {
+    JobSpec::DEFAULT_LORA_R
+}
+const fn default_lora_alpha() -> u32 {
+    JobSpec::DEFAULT_LORA_ALPHA
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct JobIdOpArgs {
+    job_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CompareOpArgs {
+    base_report_path: String,
+    tuned_report_path: String,
+}
+
+/// Build the Mesh-LLM v3 `PluginManifest` for `mesh-distill`.
+#[must_use]
+pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
+    let schema = config_schema(plugin_name)
+        .setting(
+            config_setting("jobs_dir", config_path())
+                .description("Directory storing durable atomic job state JSON records.")
+                .default_value(&json!(".mesh-distill/jobs")),
+        )
+        .setting(
+            config_setting("worker_python", config_string())
+                .description(
+                    "Python interpreter with peft/trl/bitsandbytes for isolated worker runs.",
+                )
+                .default_value(&json!(DEFAULT_WORKER_PYTHON)),
+        )
+        .setting(
+            config_setting("worker_script", config_path())
+                .description("Path to workers/cuda-qlora/worker.py.")
+                .default_value(&json!("workers/cuda-qlora/worker.py")),
+        )
+        .setting(
+            config_setting("preempt_on_inference", config_boolean())
+                .description(
+                    "Immediately reap active training workers when local host inference starts.",
+                )
+                .default_value(&json!(true)),
+        );
+
+    plugin_manifest()
+        .item(capability("model-trainer.v1"))
+        .item(capability("distiller:moa-v1"))
+        .item(schema)
+        .item(inference_observation().required(false))
+        .item(plugin_status(1).required(false))
+        .item(operation::<EmptyArgs>(
+            "status",
+            "Return mesh-distill supervisor status, active inference count, idle-GPU flag, and preemption counters.",
+        ))
+        .item(operation::<EmptyArgs>(
+            "check",
+            "Probe host RAM, swap, GPU/Jetson unified memory, INA3221 power rail, and distillation toolchains.",
+        ))
+        .item(operation::<PrepareOpArgs>(
+            "prepare",
+            "Ingest #3298 MESH_MOA_CAPTURE_PATH JSONL logs into verified, leak-free SFT and DPO datasets.",
+        ))
+        .item(operation::<PlanJobOpArgs>(
+            "plan_job",
+            "Create a durable restart-safe QLoRA SFT (+ optional #3298 DPO) job record.",
+        ))
+        .item(operation::<EmptyArgs>(
+            "list_jobs",
+            "List all durable distillation jobs sorted by job ID.",
+        ))
+        .item(operation::<JobIdOpArgs>(
+            "run_job",
+            "Admit and launch an isolated GPU trainer subprocess if no local host inference is active.",
+        ))
+        .item(operation::<JobIdOpArgs>(
+            "cancel_job",
+            "Immediately reap any running GPU worker process group for job_id and mark it Cancelled.",
+        ))
+        .item(operation::<CompareOpArgs>(
+            "compare",
+            "Evaluate Base vs. Tuned reports against pre-registered #2575 Go/No-Go gates.",
+        ))
+        .build()
+}
+
+fn spawn_observation_preemptor(
+    mut context: PluginContext<'static>,
+    supervisor: TrainerSupervisor,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut feed = match context.subscribe_inference_observation().await {
+            Ok(feed) => {
+                supervisor.apply_observation_snapshot(feed.snapshot()).await;
+                feed
+            }
+            Err(err) => {
+                tracing::info!("local inference observation not granted: {err}");
+                supervisor
+                    .set_observation_state(format!("not_granted: {err}"))
+                    .await;
+                return;
+            }
+        };
+
+        loop {
+            match feed.next().await {
+                Some(InferenceObservationItem::Batch(batch)) => {
+                    supervisor.apply_observation_batch(batch).await;
+                }
+                Some(InferenceObservationItem::Overflowed) => {
+                    match context.subscribe_inference_observation().await {
+                        Ok(next) => {
+                            supervisor.apply_observation_snapshot(next.snapshot()).await;
+                            feed = next;
+                        }
+                        Err(err) => {
+                            supervisor
+                                .set_observation_state(format!("closed: {err}"))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                None => {
+                    supervisor.set_observation_state("closed").await;
+                    return;
+                }
+            }
+        }
+    })
+}
+
+fn register_status_and_check_ops(
+    router: &mut OperationRouter,
+    plugin_name: &str,
+    supervisor: &TrainerSupervisor,
+    caps: &Arc<Mutex<NegotiatedCaps>>,
+    mesh_llm_bin: String,
+) {
+    let sup = supervisor.clone();
+    let plugin_name = plugin_name.to_string();
+    let caps = caps.clone();
+    router.add_json_default::<EmptyArgs, Value, _>(
+        json_schema_operation::<EmptyArgs>(
+            "status",
+            "Return mesh-distill supervisor status, active inference count, idle-GPU flag, and preemption counters.",
+        ),
+        move |_args, _ctx| {
+            let sup = sup.clone();
+            let plugin_name = plugin_name.clone();
+            let caps = caps.clone();
+            Box::pin(async move {
+                let st = sup.status().await;
+                let jobs_dir = sup.jobs_dir().display().to_string();
+                let negotiated = caps.lock().await.clone();
+                Ok(json!({
+                    "plugin_name": plugin_name,
+                    "version": VERSION,
+                    "jobs_dir": jobs_dir,
+                    "supervisor": st,
+                    "negotiated_capabilities": negotiated,
+                }))
+            })
+        },
+    );
+
+    let check_sup = supervisor.clone();
+    router.add_json_default::<EmptyArgs, Value, _>(
+        json_schema_operation::<EmptyArgs>(
+            "check",
+            "Probe host RAM, swap, GPU/Jetson unified memory, INA3221 power rail, and distillation toolchains.",
+        ),
+        move |_args, _ctx| {
+            let mesh_bin = mesh_llm_bin.clone();
+            let py_bin = check_sup.worker_python().display().to_string();
+            Box::pin(async move {
+                let report = tokio::task::spawn_blocking(move || run_preflight(&mesh_bin, &py_bin))
+                    .await
+                    .map_err(|e| PluginError::internal(format!("preflight join failed: {e}")))?;
+                serde_json::to_value(report).map_err(|e| PluginError::internal(e.to_string()))
+            })
+        },
+    );
+}
+
+fn register_prepare_and_compare_ops(router: &mut OperationRouter) {
+    router.add_json::<PrepareOpArgs, Value, _>(
+        json_schema_operation::<PrepareOpArgs>(
+            "prepare",
+            "Ingest #3298 MESH_MOA_CAPTURE_PATH JSONL logs into verified, leak-free SFT and DPO datasets.",
+        ),
+        move |args, _ctx| {
+            Box::pin(async move {
+                let manifest = tokio::task::spawn_blocking(move || {
+                    let opts = PrepareOptions {
+                        min_drafts: args.min_drafts,
+                        verification: VerificationMode::RequireScore {
+                            min_score: args.min_score,
+                        },
+                        draft_recovery: if args.recover_verified_drafts {
+                            DraftRecovery::RecoverVerified
+                        } else {
+                            DraftRecovery::Disabled
+                        },
+                    };
+                    prepare_dataset(
+                        &args.capture_paths,
+                        args.tasks_path,
+                        args.out_dir,
+                        &opts,
+                        grade_verdict,
+                    )
+                })
+                .await
+                .map_err(|e| PluginError::internal(format!("prepare join error: {e}")))?
+                .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+
+                serde_json::to_value(manifest).map_err(|e| PluginError::internal(e.to_string()))
+            })
+        },
+    );
+
+    router.add_json::<CompareOpArgs, Value, _>(
+        json_schema_operation::<CompareOpArgs>(
+            "compare",
+            "Evaluate Base vs. Tuned reports against pre-registered #2575 Go/No-Go gates.",
+        ),
+        move |args, _ctx| {
+            Box::pin(async move {
+                let base_raw = tokio::fs::read_to_string(&args.base_report_path)
+                    .await
+                    .map_err(|e| PluginError::invalid_params(format!("read base: {e}")))?;
+                let tuned_raw = tokio::fs::read_to_string(&args.tuned_report_path)
+                    .await
+                    .map_err(|e| PluginError::invalid_params(format!("read tuned: {e}")))?;
+                let base: EvalReport = serde_json::from_str(&base_raw)
+                    .map_err(|e| PluginError::invalid_params(format!("parse base: {e}")))?;
+                let tuned: EvalReport = serde_json::from_str(&tuned_raw)
+                    .map_err(|e| PluginError::invalid_params(format!("parse tuned: {e}")))?;
+                let verdict =
+                    evaluate_go_no_go(&base.summary, &tuned.summary, GateThresholds::default());
+                let wlt = compute_win_loss_tie(&base, &tuned, "eval");
+                Ok(json!({
+                    "verdict": verdict,
+                    "eval_win_loss_tie": wlt,
+                }))
+            })
+        },
+    );
+}
+
+fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor) {
+    {
+        let sup = supervisor.clone();
+        router.add_json::<PlanJobOpArgs, Value, _>(
+            json_schema_operation::<PlanJobOpArgs>(
+                "plan_job",
+                "Create a durable restart-safe QLoRA SFT (+ optional #3298 DPO) job record.",
+            ),
+            move |args, _ctx| {
+                let sup = sup.clone();
+                Box::pin(async move {
+                    let mut spec = JobSpec::new(
+                        args.base_model,
+                        PathBuf::from(args.train_sft_path),
+                        PathBuf::from(args.output_dir),
+                    );
+                    spec.train_dpo_path = args.train_dpo_path.map(PathBuf::from);
+                    spec.max_seq_len = args.max_seq_len;
+                    spec.lora_r = args.lora_r;
+                    spec.lora_alpha = args.lora_alpha;
+                    let rec = tokio::task::spawn_blocking(move || sup.open_store()?.plan(spec))
+                        .await
+                        .map_err(|e| PluginError::internal(format!("plan_job join failed: {e}")))?
+                        .map_err(|e| match e {
+                            distill_core::JobError::InvalidSpec(msg) => {
+                                PluginError::invalid_params(msg)
+                            }
+                            other => PluginError::internal(other.to_string()),
+                        })?;
+                    serde_json::to_value(rec).map_err(|e| PluginError::internal(e.to_string()))
+                })
+            },
+        );
+    }
+
+    {
+        let sup = supervisor.clone();
+        router.add_json_default::<EmptyArgs, Value, _>(
+            json_schema_operation::<EmptyArgs>(
+                "list_jobs",
+                "List all durable distillation jobs sorted by job ID.",
+            ),
+            move |_args, _ctx| {
+                let sup = sup.clone();
+                Box::pin(async move {
+                    let jobs = tokio::task::spawn_blocking(move || sup.open_store()?.list())
+                        .await
+                        .map_err(|e| PluginError::internal(format!("list_jobs join failed: {e}")))?
+                        .map_err(|e| PluginError::internal(e.to_string()))?;
+                    Ok(json!({ "jobs": jobs }))
+                })
+            },
+        );
+    }
+
+    register_run_and_cancel_job_ops(router, supervisor);
+}
+
+fn register_run_and_cancel_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor) {
+    {
+        let sup = supervisor.clone();
+        router.add_json::<JobIdOpArgs, Value, _>(
+            json_schema_operation::<JobIdOpArgs>(
+                "run_job",
+                "Admit and launch an isolated GPU trainer subprocess if no local host inference is active.",
+            ),
+            move |args, _ctx| {
+                let sup = sup.clone();
+                Box::pin(async move {
+                    let id = JobId::try_new(args.job_id)
+                        .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                    let rec = sup
+                        .start_job(&id)
+                        .await
+                        .map_err(|e| PluginError::invalid_params(format!("{e:#}")))?;
+                    serde_json::to_value(rec).map_err(|e| PluginError::internal(e.to_string()))
+                })
+            },
+        );
+    }
+
+    router.add_json::<JobIdOpArgs, Value, _>(
+        json_schema_operation::<JobIdOpArgs>(
+            "cancel_job",
+            "Immediately reap any running GPU worker process group for job_id and mark it Cancelled.",
+        ),
+        move |args, _ctx| {
+            let sup = supervisor.clone();
+            Box::pin(async move {
+                let id = JobId::try_new(args.job_id)
+                    .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                let rec = sup
+                    .cancel(&id)
+                    .await
+                    .map_err(|e| PluginError::invalid_params(format!("{e:#}")))?;
+                serde_json::to_value(rec).map_err(|e| PluginError::internal(e.to_string()))
+            })
+        },
+    );
+}
+
+/// Resolve the active plugin name from `MESH_LLM_PLUGIN_NAME`, treating empty or whitespace-only values as unset.
+#[must_use]
+pub fn resolved_plugin_name_from_env() -> String {
+    std::env::var("MESH_LLM_PLUGIN_NAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_PLUGIN_NAME.to_string())
+}
+
+/// Build the `SimplePlugin` instance for `mesh-distill`.
+#[must_use]
+pub fn build_plugin(
+    args: &PluginArgs,
+    supervisor: TrainerSupervisor,
+    obs_handle: &ObservationHandle,
+) -> SimplePlugin {
+    let plugin_name = resolved_plugin_name_from_env();
+    let manifest = build_manifest(&plugin_name);
+    let capabilities = manifest.capabilities.clone();
+    let metadata = PluginMetadata::new(
+        plugin_name.clone(),
+        VERSION,
+        plugin_server_info_full(
+            plugin_name.clone(),
+            VERSION,
+            "Mesh-LLM MoA Distillation & Idle-GPU Trainer Plugin",
+            "Ingests #3298 MoA captures, verifies outputs deterministically, runs bounded QLoRA/DPO in an isolated preemptible worker (0 MB idle VRAM), and gates promotion on #2575 Go/No-Go metrics.",
+            Some(
+                "Configure [[plugin]] name = \"mesh-distill\" with allow_inference_observation = true so active training workers immediately yield the GPU on incoming local inference.",
+            ),
+        ),
+    )
+    .with_startup_policy(PluginStartupPolicy::Any)
+    .with_capabilities(capabilities)
+    .with_manifest(manifest);
+
+    let caps = Arc::new(Mutex::new(NegotiatedCaps::default()));
+    let mut router = OperationRouter::new();
+    register_status_and_check_ops(
+        &mut router,
+        &plugin_name,
+        &supervisor,
+        &caps,
+        args.mesh_llm.clone(),
+    );
+    register_prepare_and_compare_ops(&mut router);
+    register_job_ops(&mut router, supervisor.clone());
+
+    let init_caps = caps;
+    let init_settings_sup = supervisor.clone();
+    let on_init_sup = supervisor;
+    let on_init_obs = obs_handle.clone();
+
+    SimplePlugin::new(metadata)
+        .with_operation_router(router)
+        .on_initialize(move |request, _| {
+            let init_caps = init_caps.clone();
+            let init_settings_sup = init_settings_sup.clone();
+            Box::pin(async move {
+                if request.host_protocol_version != PROTOCOL_VERSION {
+                    return Err(PluginError::startup_disabled(format!(
+                        "incompatible Mesh plugin protocol: host={}, plugin={PROTOCOL_VERSION}",
+                        request.host_protocol_version
+                    )));
+                }
+                init_settings_sup
+                    .apply_settings_json(&request.settings_json)
+                    .await
+                    .map_err(PluginError::startup_disabled)?;
+                let has = |c: &str| request.host_capabilities.iter().any(|hc| hc == c);
+                let mut guard = init_caps.lock().await;
+                guard.inference_observation = has(host_capabilities::LOCAL_INFERENCE_OBSERVATION);
+                guard.plugin_status = has(host_capabilities::PLUGIN_STATUS);
+                Ok(())
+            })
+        })
+        .on_initialized(move |context| {
+            let sup = on_init_sup.clone();
+            let obs = on_init_obs.clone();
+            let owned = context.owned();
+            Box::pin(async move {
+                if owned.host_supports(host_capabilities::LOCAL_INFERENCE_OBSERVATION) {
+                    let handle = spawn_observation_preemptor(owned, sup);
+                    obs.install(handle).await;
+                } else {
+                    sup.set_observation_state("host_unsupported").await;
+                }
+                Ok(())
+            })
+        })
+}
+
+/// Run `mesh-distill` in native Mesh-LLM v3 plugin mode until EOF or termination signal.
+///
+/// # Errors
+///
+/// Returns an error if opening the `JobStore` or running the plugin runtime fails.
+pub async fn run_mesh_plugin(args: PluginArgs) -> Result<()> {
+    let policy = if args.no_preempt {
+        PreemptPolicy::AllowConcurrent
+    } else {
+        PreemptPolicy::PreemptOnInference
+    };
+    let supervisor = TrainerSupervisor::new_deferred(
+        args.jobs_dir.clone(),
+        args.worker_python.clone(),
+        args.worker_script.clone(),
+        policy,
+    );
+    let obs_handle = ObservationHandle::default();
+    let plugin = build_plugin(&args, supervisor.clone(), &obs_handle);
+
+    let res = tokio::select! {
+        r = PluginRuntime::run(plugin) => r,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    };
+
+    supervisor.shutdown().await;
+    obs_handle.abort().await;
+    res
+}
