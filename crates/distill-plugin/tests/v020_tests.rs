@@ -663,6 +663,7 @@ async fn post_train_quantizes_grades_live_endpoint_and_promotes_or_rejects() -> 
     };
     srv_go.abort();
     assert_eq!(settled_go.phase, JobPhase::Succeeded);
+    let settled_go = sup.wait_until_settled(&job_go.id).await?;
     let promoted_gguf = settled_go
         .promoted_gguf_path
         .expect("promoted_gguf_path recorded on Succeeded job");
@@ -867,6 +868,8 @@ async fn cancel_active_worker_schedules_auto_resume_and_abandoned_gate_reconcile
         );
         sleep(Duration::from_millis(30)).await;
     }
+    let settled_a = sup.wait_until_settled(&job_a.id).await?;
+    assert_eq!(settled_a.phase, JobPhase::Succeeded);
 
     // 2. Abandoned EvaluatingGate job whose candidate GGUF is already in active.json reconciles
     //    directly to Succeeded without re-running the worker.

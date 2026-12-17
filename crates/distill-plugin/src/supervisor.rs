@@ -853,11 +853,35 @@ impl TrainerSupervisor {
     async fn wait_for_finalizing(&self, id: &JobId) {
         loop {
             let notified = self.finalizing_notify.notified();
-            {
+            let (waiting_on_self, other_ids): (bool, Vec<JobId>) = {
                 let guard = self.inner.lock().await;
-                if !guard.finalizing.contains(id) {
+                if guard.finalizing.is_empty() {
                     return;
                 }
+                if guard.finalizing.contains(id) {
+                    (true, Vec::new())
+                } else {
+                    (false, guard.finalizing.iter().cloned().collect())
+                }
+            };
+            if waiting_on_self {
+                notified.await;
+                continue;
+            }
+            let Ok(store) = self.open_store() else {
+                return;
+            };
+            let all_settled_on_disk = tokio::task::spawn_blocking(move || {
+                other_ids.into_iter().all(|fid| {
+                    store.load(&fid).is_ok_and(|rec| {
+                        rec.phase.is_terminal() || rec.phase == JobPhase::Preempted
+                    })
+                })
+            })
+            .await
+            .unwrap_or(false);
+            if !all_settled_on_disk {
+                return;
             }
             notified.await;
         }
