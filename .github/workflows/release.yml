@@ -1,0 +1,165 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          - name: macos-aarch64
+            os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - name: windows-aarch64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: zip
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify tag matches Cargo.toml and plugin.toml versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          tag_ver="${GITHUB_REF_NAME#v}"
+          cargo_ver=$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)
+          plugin_ver=$(awk -F'"' '/^version =/{print $2; exit}' plugin.toml)
+          echo "tag=${tag_ver} Cargo.toml=${cargo_ver} plugin.toml=${plugin_ver}"
+          test "$tag_ver" = "$cargo_ver"
+          test "$tag_ver" = "$plugin_ver"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Build release binary
+        run: cargo build --locked --release --bin mesh-distill
+
+      - name: Package and smoke-test Unix plugin archive
+        if: matrix.archive == 'tar.gz'
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          RUNNER_OS_NAME: ${{ runner.os }}
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version =/{print $2; exit}' plugin.toml)
+          stable="mesh-distill-${TARGET_TRIPLE}"
+          versioned="mesh-distill-${version}-${TARGET_TRIPLE}"
+          root="${stable}/mesh-distill"
+          mkdir -p "$root/workers/cuda-qlora" "$root/benchmarks/gate0/src"
+          cp target/release/mesh-distill "$root/mesh-distill"
+          ./target/release/mesh-distill manifest > "$root/plugin-manifest.json"
+          if [ "$RUNNER_OS_NAME" = "macOS" ]; then
+            codesign --force --sign - "$root/mesh-distill"
+            codesign --verify --strict "$root/mesh-distill"
+          fi
+          cp plugin.toml "$root/plugin.toml"
+          cp workers/cuda-qlora/worker.py "$root/workers/cuda-qlora/worker.py"
+          cp -R benchmarks/gate0/src/mesh_moa_distill "$root/benchmarks/gate0/src/"
+          find "$root/benchmarks/gate0/src" -name "__pycache__" -type d -exec rm -rf {} +
+          cp README.md "$root/README.md"
+          cp LICENSE "$root/LICENSE"
+          tar czf "${stable}.tar.gz" -C "$stable" mesh-distill
+          cp "${stable}.tar.gz" "${versioned}.tar.gz"
+          shasum -a 256 "${stable}.tar.gz" > "${stable}.tar.gz.sha256"
+          shasum -a 256 "${versioned}.tar.gz" > "${versioned}.tar.gz.sha256"
+          mkdir -p smoke-extract
+          tar xzf "${stable}.tar.gz" -C smoke-extract
+          test -f smoke-extract/mesh-distill/plugin-manifest.json
+          test -f smoke-extract/mesh-distill/workers/cuda-qlora/worker.py
+          test -f smoke-extract/mesh-distill/benchmarks/gate0/src/mesh_moa_distill/__init__.py
+          ./smoke-extract/mesh-distill/mesh-distill --help
+
+      - name: Package and smoke-test Windows plugin archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          $version = (Select-String -Path plugin.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $stable = "mesh-distill-$env:TARGET_TRIPLE"
+          $versioned = "mesh-distill-$version-$env:TARGET_TRIPLE"
+          $root = "$stable\mesh-distill"
+          New-Item -ItemType Directory -Force -Path "$root\workers\cuda-qlora", "$root\benchmarks\gate0\src" | Out-Null
+          Copy-Item target\release\mesh-distill.exe "$root\mesh-distill.exe"
+          .\target\release\mesh-distill.exe manifest | Out-File -Encoding utf8NoBOM "$root\plugin-manifest.json"
+          Copy-Item plugin.toml "$root\plugin.toml"
+          Copy-Item workers\cuda-qlora\worker.py "$root\workers\cuda-qlora\worker.py"
+          Copy-Item -Recurse benchmarks\gate0\src\mesh_moa_distill "$root\benchmarks\gate0\src\mesh_moa_distill"
+          Get-ChildItem -Path "$root\benchmarks\gate0\src" -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
+          Copy-Item README.md "$root\README.md"
+          Copy-Item LICENSE "$root\LICENSE"
+          Compress-Archive -Path "$root" -DestinationPath "$stable.zip" -Force
+          Copy-Item "$stable.zip" "$versioned.zip" -Force
+          $hash = (Get-FileHash "$stable.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $stable.zip" | Out-File -Encoding ascii "$stable.zip.sha256"
+          "$hash  $versioned.zip" | Out-File -Encoding ascii "$versioned.zip.sha256"
+          Expand-Archive -Path "$stable.zip" -DestinationPath "smoke-extract" -Force
+          if (-not (Test-Path "smoke-extract\mesh-distill\plugin-manifest.json")) { throw "missing plugin-manifest.json" }
+          if (-not (Test-Path "smoke-extract\mesh-distill\workers\cuda-qlora\worker.py")) { throw "missing worker.py" }
+          if (-not (Test-Path "smoke-extract\mesh-distill\benchmarks\gate0\src\mesh_moa_distill\__init__.py")) { throw "missing mesh_moa_distill" }
+          .\smoke-extract\mesh-distill\mesh-distill.exe --help
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mesh-distill-${{ matrix.target }}
+          path: |
+            mesh-distill-*.tar.gz
+            mesh-distill-*.tar.gz.sha256
+            mesh-distill-*.zip
+            mesh-distill-*.zip.sha256
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            artifacts/*.tar.gz \
+            artifacts/*.tar.gz.sha256 \
+            artifacts/*.zip \
+            artifacts/*.zip.sha256 \
+            --generate-notes
