@@ -2,31 +2,38 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use distill_core::{
     JobError, JobId, JobPhase, JobRecord, JobSpec, JobStore, PostTrainPipeline,
-    PostTrainPromoteSpec, PostTrainQuantizeSpec, Split,
+    PostTrainPromoteSpec, PostTrainQuantizeSpec, Split, sha256_file,
 };
 use distill_export::{
-    ArtifactManifest, ExportBackend, ExportError, ExportPlan, build_export_plan,
-    execute_quantize_plan, promote_verified_if_go,
+    ArtifactManifest, ExportBackend, ExportError, ExportPlan, PromotedSlot, build_export_plan,
+    execute_quantize_plan_cancellable, promote_verified_if_go,
 };
 use distill_verify::{EvalReport, GateThresholds, evaluate_go_no_go, validate_matched_cohort};
+use serde::Deserialize;
 
-use crate::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
+use crate::eval_client::{
+    EvalClientError, GradeEndpointOptions, evaluate_verified_candidate_endpoint, write_eval_report,
+};
+
+const DEFAULT_EXPORT_STEP_TIMEOUT: Duration = Duration::from_mins(30);
 
 /// CLI and IPC options configuring post-training GGUF export, Go/No-Go gate evaluation, and slot promotion.
 #[derive(Debug, Clone, Default)]
 pub struct PostTrainOptions {
     /// Whether GGUF conversion and quantization was explicitly requested.
     pub export_gguf: bool,
-    /// Optional `skippy-quantize` executable path override.
+    /// Optional `skippy-quantize` executable path override (CLI only).
     pub skippy_quantize_bin: Option<PathBuf>,
     /// Optional baseline evaluation report JSON enabling post-export Go/No-Go comparison and slot promotion.
     pub promote_base_report: Option<PathBuf>,
     /// Optional pre-computed tuned evaluation report JSON.
     pub promote_tuned_report: Option<PathBuf>,
-    /// Optional live `OpenAI`-compatible `/v1` endpoint URL to grade during promotion.
+    /// Optional live loopback `OpenAI`-compatible `/v1` endpoint URL to grade during promotion.
     pub promote_eval_url: Option<String>,
     /// Optional benchmark `tasks.jsonl` path used with `promote_eval_url`.
     pub promote_tasks: Option<PathBuf>,
@@ -80,32 +87,76 @@ pub fn build_post_train_pipeline(
 /// Terminal disposition produced by [`execute_post_train`].
 #[derive(Debug, Clone)]
 pub(crate) enum PostTrainOutcome {
-    /// GGUF exported, passed Go/No-Go gate, and promoted into `slot_dir/active.json`.
-    Promoted {
+    /// Slot promotion and `JobPhase::Succeeded` were already committed atomically under the `JobStore` lock.
+    AlreadyPersisted,
+    /// Slot promotion succeeded on disk, but persisting `JobPhase::Succeeded` needs retry (`SyncAfterCommit` / I/O).
+    PromotedPending {
         /// Canonical path of the promoted GGUF file.
         gguf_path: PathBuf,
         /// Human-readable transition summary.
         detail: String,
     },
-    /// Training (and optional quantization without promotion) finished cleanly.
+    /// Quantization without promotion finished cleanly.
     Completed {
         /// Human-readable transition summary.
         detail: String,
     },
+    /// Claim was cancelled or superseded by another run; leave existing store record untouched.
+    Superseded,
     /// Candidate GGUF was quantized and evaluated, but failed the `#2575` Go/No-Go gate.
     RejectedByGate {
         /// Gate rejection metrics summary.
         detail: String,
     },
-    /// Quantization, report parsing, cohort check, or I/O failed.
+    /// Quantization, endpoint identity check, report parsing, cohort check, or I/O failed.
     Failed {
         /// Diagnostic failure summary.
         detail: String,
     },
 }
 
-fn resolve_trained_adapter_dir(spec: &JobSpec) -> PathBuf {
-    if spec.train_dpo_path.is_some() {
+#[derive(Debug, Deserialize)]
+struct SelectedAdapterRecord {
+    job_id: String,
+    adapter_dir: String,
+}
+
+/// Unique per-job model slug preventing later exports in the same `output_dir` from overwriting
+/// an active or rollback GGUF file owned by an earlier job.
+#[must_use]
+pub fn candidate_model_slug(job_id: &JobId, base_model: &str) -> String {
+    let base_slug = base_model.rsplit('/').next().unwrap_or("model");
+    format!("{base_slug}-{job_id}")
+}
+
+/// Expected quantized GGUF filename stem for `(job_id, spec)`.
+#[must_use]
+pub fn candidate_quant_stem(job_id: &JobId, spec: &JobSpec) -> String {
+    format!(
+        "{}-MoA-Distill-{}",
+        candidate_model_slug(job_id, &spec.base_model),
+        spec.quant_type
+    )
+}
+
+fn resolve_trained_adapter_dir(job_id: &JobId, spec: &JobSpec) -> PathBuf {
+    let marker_path = spec.output_dir.join("export").join("selected_adapter.json");
+    if let Ok(raw) = fs::read_to_string(&marker_path)
+        && let Ok(parsed) = serde_json::from_str::<SelectedAdapterRecord>(&raw)
+        && parsed.job_id == job_id.as_str()
+        && !parsed.adapter_dir.trim().is_empty()
+    {
+        let recorded = PathBuf::from(parsed.adapter_dir);
+        if recorded.is_dir() {
+            return recorded;
+        }
+    }
+    if spec
+        .train_dpo_path
+        .as_ref()
+        .and_then(|p| fs::metadata(p).ok())
+        .is_some_and(|m| m.len() > 0)
+    {
         let dpo_adapter = spec.output_dir.join("dpo").join("adapter");
         if dpo_adapter.is_dir() {
             return dpo_adapter;
@@ -131,106 +182,222 @@ fn build_quantize_backend(spec: &PostTrainQuantizeSpec) -> ExportBackend {
     }
 }
 
+fn build_job_export_plan(
+    job_id: &JobId,
+    spec: &JobSpec,
+    quant_spec: &PostTrainQuantizeSpec,
+) -> ExportPlan {
+    let adapter_dir = resolve_trained_adapter_dir(job_id, spec);
+    let work_dir = spec.output_dir.join("export");
+    let backend = build_quantize_backend(quant_spec);
+    let slug = candidate_model_slug(job_id, &spec.base_model);
+    build_export_plan(
+        &spec.base_model,
+        None,
+        &adapter_dir,
+        &work_dir,
+        &spec.quant_type,
+        Some(&slug),
+        &backend,
+    )
+}
+
+/// Reconcile an abandoned `ExportingGguf` or `EvaluatingGate` job on startup/resume if its unique
+/// candidate GGUF was already promoted into `slot_dir/active.json` before the previous process exited.
+pub(crate) fn try_reconcile_abandoned_post_train(
+    store: &JobStore,
+    rec: &JobRecord,
+) -> Result<Option<JobRecord>, JobError> {
+    if !matches!(
+        rec.phase,
+        JobPhase::ExportingGguf | JobPhase::EvaluatingGate
+    ) || rec.cancel_requested
+    {
+        return Ok(None);
+    }
+    let Some(post) = &rec.spec.post_train else {
+        return Ok(None);
+    };
+    let (Some(quant_spec), Some(prom_spec)) = (&post.quantize, &post.promote) else {
+        return Ok(None);
+    };
+    let active_json = prom_spec.slot_dir.join("active.json");
+    let Ok(raw_slot) = fs::read_to_string(&active_json) else {
+        return Ok(None);
+    };
+    let Ok(slot) = serde_json::from_str::<PromotedSlot>(&raw_slot) else {
+        return Ok(None);
+    };
+    let plan = build_job_export_plan(&rec.id, &rec.spec, quant_spec);
+    let Ok(expected_canon) = fs::canonicalize(&plan.quant_gguf) else {
+        return Ok(None);
+    };
+    let Ok(active_canon) = fs::canonicalize(&slot.active_gguf) else {
+        return Ok(None);
+    };
+    if active_canon != expected_canon {
+        return Ok(None);
+    }
+    let Ok(actual_sha) = sha256_file(&active_canon) else {
+        return Ok(None);
+    };
+    if !actual_sha.eq_ignore_ascii_case(&slot.active_sha256) {
+        return Ok(None);
+    }
+    store.reconcile_promoted_for_abandoned_gate(
+        &rec.id,
+        slot.active_gguf,
+        format!(
+            "reconciled completed slot promotion into {} after restart",
+            prom_spec.slot_dir.display()
+        ),
+    )
+}
+
 fn load_eval_report_json(path: &Path) -> Result<EvalReport, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed reading report {}: {e}", path.display()))?;
     serde_json::from_str(&raw).map_err(|e| format!("failed parsing report {}: {e}", path.display()))
 }
 
-fn check_claim_still_active(
+fn enter_claimed_phase<'a>(
     store: &JobStore,
     job_id: &JobId,
-    claim_token: Option<&str>,
+    claim_token: Option<&'a str>,
     phase: JobPhase,
     detail: &str,
-) -> Result<Option<JobRecord>, String> {
-    match store.transition_for_claim(job_id, claim_token, phase, Some(detail.to_string())) {
-        Ok(rec) => {
-            if rec.phase == JobPhase::Cancelled {
-                Ok(Some(rec))
-            } else {
-                Ok(None)
-            }
+    cancel_flag: &AtomicBool,
+) -> Result<&'a str, PostTrainOutcome> {
+    let Some(tok) = claim_token else {
+        return Err(PostTrainOutcome::Superseded);
+    };
+    if cancel_flag.load(Ordering::Relaxed) {
+        let _ = store.transition_for_claim(
+            job_id,
+            Some(tok),
+            JobPhase::Cancelled,
+            Some("cancelled by operator".to_string()),
+        );
+        return Err(PostTrainOutcome::Superseded);
+    }
+    match store.transition_for_claim(job_id, Some(tok), phase, Some(detail.to_string())) {
+        Ok(rec)
+            if rec.phase == phase
+                && rec.claim_token.as_deref() == Some(tok)
+                && !rec.cancel_requested =>
+        {
+            Ok(tok)
         }
-        Err(JobError::InvalidTransition { .. }) => Ok(store.load(job_id).ok()),
-        Err(err) => Err(format!("failed persisting phase {phase}: {err}")),
+        Ok(_) | Err(JobError::InvalidTransition { .. }) => Err(PostTrainOutcome::Superseded),
+        Err(err) => Err(PostTrainOutcome::Failed {
+            detail: format!("failed persisting phase {phase}: {err}"),
+        }),
     }
 }
 
 fn run_quantize_stage(
+    job_id: &JobId,
     spec: &JobSpec,
     quant_spec: &PostTrainQuantizeSpec,
-) -> Result<(ExportPlan, ArtifactManifest), String> {
-    let adapter_dir = resolve_trained_adapter_dir(spec);
-    let work_dir = spec.output_dir.join("export");
-    let backend = build_quantize_backend(quant_spec);
-    let plan = build_export_plan(
-        &spec.base_model,
-        None,
-        &adapter_dir,
-        &work_dir,
-        &spec.quant_type,
-        None,
-        &backend,
-    );
-    let manifest =
-        execute_quantize_plan(&plan).map_err(|e| format!("GGUF quantization failed: {e}"))?;
-    Ok((plan, manifest))
+    cancel_flag: &AtomicBool,
+) -> Result<(ExportPlan, ArtifactManifest), PostTrainOutcome> {
+    let plan = build_job_export_plan(job_id, spec, quant_spec);
+    match execute_quantize_plan_cancellable(&plan, DEFAULT_EXPORT_STEP_TIMEOUT, cancel_flag) {
+        Ok(manifest) => Ok((plan, manifest)),
+        Err(ExportError::Cancelled { .. }) => Err(PostTrainOutcome::Superseded),
+        Err(err) => Err(PostTrainOutcome::Failed {
+            detail: format!("GGUF quantization failed: {err}"),
+        }),
+    }
 }
 
 fn obtain_tuned_eval_report(
+    job_id: &JobId,
     spec: &JobSpec,
     prom: &PostTrainPromoteSpec,
     plan: &ExportPlan,
-) -> Result<EvalReport, String> {
+    manifest_sha: &str,
+    cancel_flag: &AtomicBool,
+) -> Result<EvalReport, PostTrainOutcome> {
     if let Some(url) = prom
         .eval_base_url
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
         let Some(tasks_path) = prom.tasks_path.as_deref() else {
-            return Err("post_train.promote.tasks_path is required with eval_base_url".to_string());
+            return Err(PostTrainOutcome::Failed {
+                detail: "post_train.promote.tasks_path is required with eval_base_url".to_string(),
+            });
         };
-        let model_name = prom.eval_model.as_deref().unwrap_or(&spec.base_model);
-        let rep = evaluate_endpoint(&GradeEndpointOptions {
-            base_url: url,
-            model: model_name,
-            model_gguf: Some(&plan.quant_gguf),
-            tasks_path,
-            splits: &[Split::Eval, Split::Control],
-            max_tokens: 1024,
-            timeout_secs: 180,
-            api_key: None,
-        })
-        .map_err(|e| format!("live endpoint evaluation failed: {e}"))?;
-        let report_out = spec.output_dir.join("export").join("eval-tuned.json");
-        write_eval_report(&rep, &report_out)
-            .map_err(|e| format!("failed writing eval-tuned.json: {e}"))?;
+        let stem = candidate_quant_stem(job_id, spec);
+        let model_name = prom.eval_model.as_deref().unwrap_or(&stem);
+        let rep = evaluate_verified_candidate_endpoint(
+            &GradeEndpointOptions {
+                base_url: url,
+                model: model_name,
+                model_gguf: Some(&plan.quant_gguf),
+                tasks_path,
+                splits: &[Split::Eval, Split::Control],
+                max_tokens: 1024,
+                timeout_secs: 180,
+                api_key: None,
+            },
+            &stem,
+            &plan.quant_gguf,
+            manifest_sha,
+            cancel_flag,
+        )
+        .map_err(|err| match err {
+            EvalClientError::Cancelled => PostTrainOutcome::Superseded,
+            other => PostTrainOutcome::Failed {
+                detail: format!("live endpoint evaluation failed: {other}"),
+            },
+        })?;
+        let report_out = spec
+            .output_dir
+            .join("export")
+            .join(format!("eval-tuned-{job_id}.json"));
+        write_eval_report(&rep, &report_out).map_err(|e| PostTrainOutcome::Failed {
+            detail: format!("failed writing {}: {e}", report_out.display()),
+        })?;
         Ok(rep)
     } else if let Some(tuned_path) = prom.tuned_report_path.as_deref() {
-        load_eval_report_json(tuned_path)
+        load_eval_report_json(tuned_path).map_err(|detail| PostTrainOutcome::Failed { detail })
     } else {
-        Err("post_train.promote missing tuned_report_path or eval_base_url".to_string())
+        Err(PostTrainOutcome::Failed {
+            detail: "post_train.promote missing tuned_report_path or eval_base_url".to_string(),
+        })
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal post-train promotion stage binds claim, plan, manifest, and cancellation state"
+)]
 fn run_promote_stage(
     store: &JobStore,
     job_id: &JobId,
-    claim_token: Option<&str>,
+    active_tok: &str,
     spec: &JobSpec,
     prom: &PostTrainPromoteSpec,
     plan: &ExportPlan,
     manifest: &ArtifactManifest,
+    cancel_flag: &AtomicBool,
 ) -> PostTrainOutcome {
+    let Some(manifest_sha) = manifest.quant_gguf_sha256.as_deref() else {
+        return PostTrainOutcome::Failed {
+            detail: "quantized GGUF manifest missing quant_gguf_sha256".to_string(),
+        };
+    };
     let base_rep = match load_eval_report_json(&prom.base_report_path) {
         Ok(r) => r,
         Err(detail) => return PostTrainOutcome::Failed { detail },
     };
-    let tuned_rep = match obtain_tuned_eval_report(spec, prom, plan) {
-        Ok(r) => r,
-        Err(detail) => return PostTrainOutcome::Failed { detail },
-    };
+    let tuned_rep =
+        match obtain_tuned_eval_report(job_id, spec, prom, plan, manifest_sha, cancel_flag) {
+            Ok(r) => r,
+            Err(outcome) => return outcome,
+        };
 
     if let Err(reason) = validate_matched_cohort(&base_rep, &tuned_rep) {
         return PostTrainOutcome::Failed {
@@ -247,27 +414,11 @@ fn run_promote_stage(
             detail: "tuned evaluation report lacks model_sha256 digest binding".to_string(),
         };
     };
-    if let Some(manifest_sha) = manifest.quant_gguf_sha256.as_deref()
-        && manifest_sha != expected_sha
-    {
+    if !manifest_sha.eq_ignore_ascii_case(expected_sha) {
         return PostTrainOutcome::Failed {
             detail: format!(
                 "tuned report model_sha256 ({expected_sha}) does not match quantized GGUF ({manifest_sha})"
             ),
-        };
-    }
-
-    if let Ok(latest) = store.load(job_id)
-        && (latest.phase == JobPhase::Cancelled || latest.cancel_requested)
-    {
-        let _ = store.transition_for_claim(
-            job_id,
-            claim_token,
-            JobPhase::Cancelled,
-            Some("cancelled before slot promotion".to_string()),
-        );
-        return PostTrainOutcome::Completed {
-            detail: "cancelled before slot promotion".to_string(),
         };
     }
 
@@ -276,30 +427,52 @@ fn run_promote_stage(
         &tuned_rep.summary,
         GateThresholds::default(),
     );
-    match promote_verified_if_go(
-        &plan.quant_gguf,
-        &verdict,
-        Some(expected_sha),
-        &prom.slot_dir,
-    ) {
-        Ok(slot) => PostTrainOutcome::Promoted {
-            gguf_path: slot.active_gguf,
-            detail: format!(
-                "passed Go/No-Go gate (reasoning {:+.1}, strict_pass {:+.1} pp) and promoted into {}",
-                verdict.eval_reasoning_delta,
-                verdict.eval_strict_pass_pp_delta,
-                prom.slot_dir.display()
-            ),
-        },
-        Err(ExportError::GateRejected) => PostTrainOutcome::RejectedByGate {
+    let ok_detail = format!(
+        "passed Go/No-Go gate (reasoning {:+.1}, strict_pass {:+.1} pp) and promoted into {}",
+        verdict.eval_reasoning_delta,
+        verdict.eval_strict_pass_pp_delta,
+        prom.slot_dir.display()
+    );
+    let mut committed_slot_path: Option<PathBuf> = None;
+    let commit_res =
+        store.commit_promotion_for_claim(job_id, active_tok, ok_detail.clone(), || {
+            promote_verified_if_go(
+                &plan.quant_gguf,
+                &verdict,
+                Some(expected_sha),
+                &prom.slot_dir,
+            )
+            .map(|slot| {
+                committed_slot_path = Some(slot.active_gguf.clone());
+                slot.active_gguf
+            })
+        });
+    match commit_res {
+        Ok(Ok(_record)) => PostTrainOutcome::AlreadyPersisted,
+        Ok(Err(ExportError::GateRejected)) => PostTrainOutcome::RejectedByGate {
             detail: format!(
                 "rejected by Go/No-Go gate (reasoning {:+.1}, strict_pass {:+.1} pp)",
                 verdict.eval_reasoning_delta, verdict.eval_strict_pass_pp_delta
             ),
         },
-        Err(err) => PostTrainOutcome::Failed {
+        Ok(Err(err)) => PostTrainOutcome::Failed {
             detail: format!("promotion verification failed: {err}"),
         },
+        Err(JobError::InvalidTransition { .. }) => PostTrainOutcome::Superseded,
+        Err(err) => {
+            if err.is_committed() {
+                PostTrainOutcome::AlreadyPersisted
+            } else if let Some(gguf_path) = committed_slot_path {
+                PostTrainOutcome::PromotedPending {
+                    gguf_path,
+                    detail: ok_detail,
+                }
+            } else {
+                PostTrainOutcome::Failed {
+                    detail: format!("failed committing slot promotion to job store: {err}"),
+                }
+            }
+        }
     }
 }
 
@@ -310,6 +483,7 @@ pub(crate) fn execute_post_train<F>(
     claim_token: Option<&str>,
     spec: &JobSpec,
     pipeline: &PostTrainPipeline,
+    cancel_flag: &AtomicBool,
     on_phase_entered: F,
 ) -> PostTrainOutcome
 where
@@ -322,27 +496,23 @@ where
         };
     };
 
-    let enter_res = check_claim_still_active(
+    let enter_res = enter_claimed_phase(
         store,
         job_id,
         claim_token,
         JobPhase::ExportingGguf,
         "converting and quantizing fused SafeTensors to GGUF",
+        cancel_flag,
     );
     on_phase_entered();
-    match enter_res {
-        Ok(Some(_superseded)) => {
-            return PostTrainOutcome::Completed {
-                detail: "superseded during GGUF export".to_string(),
-            };
-        }
-        Ok(None) => {}
-        Err(detail) => return PostTrainOutcome::Failed { detail },
-    }
+    let active_tok = match enter_res {
+        Ok(tok) => tok,
+        Err(outcome) => return outcome,
+    };
 
-    let (plan, manifest) = match run_quantize_stage(spec, quant_spec) {
+    let (plan, manifest) = match run_quantize_stage(job_id, spec, quant_spec, cancel_flag) {
         Ok(pair) => pair,
-        Err(detail) => return PostTrainOutcome::Failed { detail },
+        Err(outcome) => return outcome,
     };
 
     let Some(prom_spec) = &pipeline.promote else {
@@ -351,29 +521,25 @@ where
         };
     };
 
-    match check_claim_still_active(
+    if let Err(outcome) = enter_claimed_phase(
         store,
         job_id,
-        claim_token,
+        Some(active_tok),
         JobPhase::EvaluatingGate,
         "evaluating #2575 Go/No-Go gate on candidate GGUF",
+        cancel_flag,
     ) {
-        Ok(Some(_superseded)) => {
-            return PostTrainOutcome::Completed {
-                detail: "superseded during gate evaluation".to_string(),
-            };
-        }
-        Ok(None) => {}
-        Err(detail) => return PostTrainOutcome::Failed { detail },
+        return outcome;
     }
 
     run_promote_stage(
         store,
         job_id,
-        claim_token,
+        active_tok,
         spec,
         prom_spec,
         &plan,
         &manifest,
+        cancel_flag,
     )
 }

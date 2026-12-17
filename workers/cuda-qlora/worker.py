@@ -207,6 +207,15 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
     )
     if fuse_rc != 0:
         raise RuntimeError(f"fuse_and_export exited with {fuse_rc}")
+    export_dir = out_dir / "export"
+    export_dir.mkdir(parents=True, exist_ok=True)
+    sel_tmp = export_dir / f".selected_adapter.{os.getpid()}.tmp"
+    sel_tmp.write_text(
+        json.dumps({"job_id": job_id, "adapter_dir": str(final_adapter)}, indent=2)
+        + "\n",
+        encoding="utf-8",
+    )
+    sel_tmp.replace(export_dir / "selected_adapter.json")
 
 
 def main() -> int:

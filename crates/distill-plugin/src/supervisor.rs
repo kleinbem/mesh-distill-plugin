@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -133,8 +134,17 @@ enum ObservationFreshness {
 struct RunningWorker {
     job_id: JobId,
     claim_token: Option<String>,
+    spec: JobSpec,
     pid: Option<u32>,
     child: Child,
+}
+
+struct ExitedWorker {
+    job_id: JobId,
+    claim_token: Option<String>,
+    spec: JobSpec,
+    exit_status: std::process::ExitStatus,
+    post_train_cancel: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone)]
@@ -154,8 +164,9 @@ struct SupervisorInner {
     running: Option<RunningWorker>,
     admitting: Option<JobId>,
     finalizing: BTreeSet<JobId>,
-    post_train_active: BTreeSet<JobId>,
+    post_train_cancels: BTreeMap<JobId, Arc<AtomicBool>>,
     pending_completions: BTreeMap<JobId, PendingTransition>,
+    auto_resume_deferred: BTreeMap<JobId, u64>,
     cancel_admitting: bool,
     shutting_down: bool,
     preemptions_total: u64,
@@ -243,8 +254,9 @@ impl TrainerSupervisor {
                 running: None,
                 admitting: None,
                 finalizing: BTreeSet::new(),
-                post_train_active: BTreeSet::new(),
+                post_train_cancels: BTreeMap::new(),
                 pending_completions: BTreeMap::new(),
+                auto_resume_deferred: BTreeMap::new(),
                 cancel_admitting: false,
                 shutting_down: false,
                 preemptions_total: 0,
@@ -453,44 +465,111 @@ impl TrainerSupervisor {
         });
     }
 
+    fn spawn_worker_exit_watcher(sup: Self, job_id: JobId) {
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                sup.reap_finished_if_any().await;
+                let still_running = {
+                    let guard = sup.inner.lock().await;
+                    !guard.shutting_down
+                        && guard.running.as_ref().is_some_and(|w| w.job_id == job_id)
+                };
+                if !still_running {
+                    return;
+                }
+            }
+        });
+    }
+
     async fn try_auto_resume_generation(&self, expected_gen: u64) {
-        let eligible = {
+        let deferred_snapshot = {
             let guard = self.inner.lock().await;
             let observation_ready = guard.freshness != ObservationFreshness::AwaitingSnapshot
                 || guard.preempt_policy == PreemptPolicy::AllowConcurrent;
-            !guard.shutting_down
+            let eligible = !guard.shutting_down
                 && guard.auto_resume_generation == expected_gen
                 && guard.auto_resume_cooldown.is_some()
                 && observation_ready
                 && guard.active_inferences.is_empty()
                 && guard.running.is_none()
                 && guard.admitting.is_none()
-                && guard.finalizing.is_empty()
+                && guard.finalizing.is_empty();
+            if !eligible {
+                return;
+            }
+            guard.auto_resume_deferred.clone()
         };
-        if !eligible {
-            return;
-        }
         let Ok(store) = self.open_store() else {
             return;
         };
-        let Ok(Ok(mut records)) = tokio::task::spawn_blocking(move || store.list()).await else {
+        let store_for_list = store.clone();
+        let Ok(Ok(mut records)) = tokio::task::spawn_blocking(move || store_for_list.list()).await
+        else {
             return;
         };
-        records.retain(|r| r.phase == JobPhase::Preempted);
+        records.retain(|r| {
+            if deferred_snapshot.get(&r.id) == Some(&r.updated_at_unix_secs) {
+                return false;
+            }
+            r.phase == JobPhase::Preempted
+                || (matches!(r.phase, JobPhase::ExportingGguf | JobPhase::EvaluatingGate)
+                    && !r.cancel_requested
+                    && !is_recorded_worker_live(r.worker_pgid, r.worker_start_marker.as_deref()))
+        });
         records.sort_by(|a, b| {
             a.created_at_unix_secs
                 .cmp(&b.created_at_unix_secs)
                 .then_with(|| a.id.cmp(&b.id))
         });
+        let mut active_gen = expected_gen;
         for rec in records {
-            match self.start_job(&rec.id).await {
+            match self.start_job_internal(&rec.id, Some(active_gen)).await {
                 Ok(_) => return,
                 Err(
                     SupervisorError::InvalidStartPhase { .. }
                     | SupervisorError::Job(JobError::NotFound(_)),
                 ) => {}
+                Err(
+                    SupervisorError::WorkerSpawn { .. }
+                    | SupervisorError::Json(_)
+                    | SupervisorError::Job(
+                        JobError::InvalidSpec(_)
+                        | JobError::MismatchedId { .. }
+                        | JobError::RecordJson { .. },
+                    ),
+                ) => {
+                    tracing::warn!("deferring failed auto-resume candidate {}", rec.id);
+                    let id_reload = rec.id.clone();
+                    let st_reload = store.clone();
+                    let stamp = tokio::task::spawn_blocking(move || {
+                        st_reload.load(&id_reload).map(|r| r.updated_at_unix_secs)
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(rec.updated_at_unix_secs);
+                    let next_gen_opt = {
+                        let mut guard = self.inner.lock().await;
+                        guard.auto_resume_deferred.insert(rec.id.clone(), stamp);
+                        let obs_ok = guard.freshness != ObservationFreshness::AwaitingSnapshot
+                            || guard.preempt_policy == PreemptPolicy::AllowConcurrent;
+                        (!guard.shutting_down
+                            && guard.auto_resume_cooldown.is_some()
+                            && obs_ok
+                            && guard.active_inferences.is_empty()
+                            && guard.running.is_none()
+                            && guard.admitting.is_none()
+                            && guard.finalizing.is_empty())
+                        .then_some(guard.auto_resume_generation)
+                    };
+                    let Some(next_gen) = next_gen_opt else {
+                        return;
+                    };
+                    active_gen = next_gen;
+                }
                 Err(err) => {
-                    tracing::debug!("auto-resume skipped {}: {err}", rec.id);
+                    tracing::debug!("auto-resume stopped on {}: {err}", rec.id);
                     return;
                 }
             }
@@ -605,36 +684,67 @@ impl TrainerSupervisor {
         let _ = handle.await;
     }
 
-    fn take_finished_locked(
-        guard: &mut SupervisorInner,
-    ) -> Option<(JobId, Option<String>, std::process::ExitStatus)> {
+    fn take_finished_locked(guard: &mut SupervisorInner) -> Option<ExitedWorker> {
         let finished_status = guard
             .running
             .as_mut()
             .and_then(|w| w.child.try_wait().ok().flatten())?;
         let done = guard.running.take()?;
         guard.finalizing.insert(done.job_id.clone());
-        Some((done.job_id, done.claim_token, finished_status))
+        let post_train_cancel = if finished_status.success() && done.spec.post_train.is_some() {
+            let flag = Arc::new(AtomicBool::new(guard.shutting_down));
+            guard
+                .post_train_cancels
+                .insert(done.job_id.clone(), flag.clone());
+            Some(flag)
+        } else {
+            None
+        };
+        Some(ExitedWorker {
+            job_id: done.job_id,
+            claim_token: done.claim_token,
+            spec: done.spec,
+            exit_status: finished_status,
+            post_train_cancel,
+        })
     }
 
-    async fn finalize_exited_worker(
-        &self,
-        job_id: JobId,
-        claim_token: Option<String>,
-        exit_status: std::process::ExitStatus,
-    ) {
+    async fn finalize_exited_worker(&self, exited: ExitedWorker) {
+        let ExitedWorker {
+            job_id,
+            claim_token,
+            spec,
+            exit_status,
+            post_train_cancel,
+        } = exited;
         if exit_status.success()
-            && let Ok(store) = self.open_store()
+            && let Some(pipeline) = spec.post_train.clone()
         {
-            let id_for_load = job_id.clone();
-            let store_for_load = store.clone();
-            if let Ok(Ok(rec)) =
-                tokio::task::spawn_blocking(move || store_for_load.load(&id_for_load)).await
-                && let Some(pipeline) = rec.spec.post_train.clone()
-            {
-                self.spawn_post_train_finalization(store, job_id, claim_token, rec.spec, pipeline)
+            match self.open_store() {
+                Ok(store) => {
+                    let cancel_flag =
+                        post_train_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                    self.spawn_post_train_finalization(
+                        store,
+                        job_id,
+                        claim_token,
+                        spec,
+                        pipeline,
+                        cancel_flag,
+                    )
                     .await;
-                return;
+                    return;
+                }
+                Err(err) => {
+                    self.run_detached_finalization(
+                        job_id,
+                        claim_token,
+                        JobPhase::Failed,
+                        format!("failed opening job store for post-train pipeline: {err}"),
+                    )
+                    .await;
+                    return;
+                }
             }
         }
         let (phase, detail) = if exit_status.success() {
@@ -659,11 +769,8 @@ impl TrainerSupervisor {
         claim_token: Option<String>,
         spec: JobSpec,
         pipeline: distill_core::PostTrainPipeline,
+        cancel_flag: Arc<AtomicBool>,
     ) {
-        {
-            let mut guard = self.inner.lock().await;
-            guard.post_train_active.insert(job_id.clone());
-        }
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let sup = self.clone();
         tokio::spawn(async move {
@@ -677,6 +784,7 @@ impl TrainerSupervisor {
                     tok_for_block.as_deref(),
                     &spec,
                     &pipeline,
+                    &cancel_flag,
                     move || {
                         if let Some(tx) = tx_opt.take() {
                             let _ = tx.send(());
@@ -685,50 +793,58 @@ impl TrainerSupervisor {
                 )
             })
             .await;
-            let pending = match outcome {
-                Ok(crate::post_train::PostTrainOutcome::Promoted { gguf_path, detail }) => {
-                    PendingTransition {
+            let pending_opt = match outcome {
+                Ok(
+                    crate::post_train::PostTrainOutcome::AlreadyPersisted
+                    | crate::post_train::PostTrainOutcome::Superseded,
+                ) => None,
+                Ok(crate::post_train::PostTrainOutcome::PromotedPending { gguf_path, detail }) => {
+                    Some(PendingTransition {
                         claim_token,
                         phase: JobPhase::Succeeded,
                         detail,
                         promoted_gguf: Some(gguf_path),
                         is_rollback: false,
-                    }
+                    })
                 }
                 Ok(crate::post_train::PostTrainOutcome::Completed { detail }) => {
-                    PendingTransition {
+                    Some(PendingTransition {
                         claim_token,
                         phase: JobPhase::Succeeded,
                         detail,
                         promoted_gguf: None,
                         is_rollback: false,
-                    }
+                    })
                 }
                 Ok(crate::post_train::PostTrainOutcome::RejectedByGate { detail }) => {
-                    PendingTransition {
+                    Some(PendingTransition {
                         claim_token,
                         phase: JobPhase::RejectedByGate,
                         detail,
                         promoted_gguf: None,
                         is_rollback: false,
-                    }
+                    })
                 }
-                Ok(crate::post_train::PostTrainOutcome::Failed { detail }) => PendingTransition {
-                    claim_token,
-                    phase: JobPhase::Failed,
-                    detail,
-                    promoted_gguf: None,
-                    is_rollback: false,
-                },
-                Err(join_err) => PendingTransition {
+                Ok(crate::post_train::PostTrainOutcome::Failed { detail }) => {
+                    Some(PendingTransition {
+                        claim_token,
+                        phase: JobPhase::Failed,
+                        detail,
+                        promoted_gguf: None,
+                        is_rollback: false,
+                    })
+                }
+                Err(join_err) => Some(PendingTransition {
                     claim_token,
                     phase: JobPhase::Failed,
                     detail: format!("post-train task panicked: {join_err}"),
                     promoted_gguf: None,
                     is_rollback: false,
-                },
+                }),
             };
-            sup.persist_pending(job_id.clone(), pending).await;
+            if let Some(pending) = pending_opt {
+                sup.persist_pending(job_id.clone(), pending).await;
+            }
             sup.clear_finalizing(&job_id).await;
         });
         let _ = entered_rx.await;
@@ -751,7 +867,7 @@ impl TrainerSupervisor {
         {
             let mut guard = self.inner.lock().await;
             guard.finalizing.remove(id);
-            guard.post_train_active.remove(id);
+            guard.post_train_cancels.remove(id);
         }
         self.finalizing_notify.notify_waiters();
         self.schedule_auto_resume_if_idle().await;
@@ -773,9 +889,8 @@ impl TrainerSupervisor {
             let mut guard = self.inner.lock().await;
             Self::take_finished_locked(&mut guard)
         };
-        if let Some((job_id, claim_token, exit_status)) = finished {
-            self.finalize_exited_worker(job_id, claim_token, exit_status)
-                .await;
+        if let Some(exited) = finished {
+            self.finalize_exited_worker(exited).await;
         }
     }
 
@@ -928,15 +1043,14 @@ impl TrainerSupervisor {
         self.reap_finished_if_any().await;
         let worker = {
             let mut guard = self.inner.lock().await;
-            if let Some((job_id, claim_token, exit_status)) = Self::take_finished_locked(&mut guard)
-            {
+            if let Some(exited) = Self::take_finished_locked(&mut guard) {
                 drop(guard);
-                self.finalize_exited_worker(job_id, claim_token, exit_status)
-                    .await;
+                self.finalize_exited_worker(exited).await;
                 return None;
             }
             let w = guard.running.take()?;
             guard.preemptions_total += 1;
+            guard.auto_resume_deferred.remove(&w.job_id);
             guard.finalizing.insert(w.job_id.clone());
             w
         };
@@ -972,28 +1086,46 @@ impl TrainerSupervisor {
     /// Returns [`SupervisorError`] if the job does not exist or is already terminal.
     pub async fn cancel(&self, id: &JobId) -> Result<JobRecord, SupervisorError> {
         self.reap_finished_if_any().await;
-        let in_post_train = {
-            let guard = self.inner.lock().await;
-            guard.post_train_active.contains(id)
+        let post_cancel_flag = {
+            let mut guard = self.inner.lock().await;
+            guard.auto_resume_deferred.remove(id);
+            guard.post_train_cancels.get(id).cloned()
         };
-        if in_post_train && let Ok(store) = self.open_store() {
-            let id_req = id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                store.request_cancel(
-                    &id_req,
-                    Some("cancellation requested by operator".to_string()),
-                )
-            })
-            .await;
+        if let Some(flag) = post_cancel_flag {
+            flag.store(true, Ordering::SeqCst);
+            if let Ok(store) = self.open_store() {
+                let id_req = id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    store.request_cancel(
+                        &id_req,
+                        Some("cancellation requested by operator".to_string()),
+                    )
+                })
+                .await;
+            }
         }
         self.wait_for_finalizing(id).await;
         let active_match = {
             let mut guard = self.inner.lock().await;
-            if let Some((fin_id, claim_token, exit_status)) = Self::take_finished_locked(&mut guard)
-            {
+            if let Some(exited) = Self::take_finished_locked(&mut guard) {
+                if exited.job_id == *id
+                    && let Some(flag) = &exited.post_train_cancel
+                {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                let matched_id = exited.job_id == *id;
                 drop(guard);
-                self.finalize_exited_worker(fin_id, claim_token, exit_status)
+                if matched_id && let Ok(store) = self.open_store() {
+                    let id_req = id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        store.request_cancel(
+                            &id_req,
+                            Some("cancellation requested by operator".to_string()),
+                        )
+                    })
                     .await;
+                }
+                self.finalize_exited_worker(exited).await;
                 self.wait_for_finalizing(id).await;
                 None
             } else {
@@ -1001,26 +1133,40 @@ impl TrainerSupervisor {
                     guard.cancel_admitting = true;
                 }
                 if guard.running.as_ref().is_some_and(|w| &w.job_id == id) {
+                    guard.finalizing.insert(id.clone());
                     guard.running.take()
                 } else {
                     None
                 }
             }
         };
+        let had_active = active_match.is_some();
         if let Some(worker) = active_match {
             reap_process_group(worker.pid, worker.child).await;
         }
-        let store = self.open_store()?;
+        let store_res = self.open_store();
+        let store = match store_res {
+            Ok(st) => st,
+            Err(err) => {
+                if had_active {
+                    self.clear_finalizing(id).await;
+                }
+                return Err(SupervisorError::Job(err));
+            }
+        };
         let id_cloned = id.clone();
-        let rec = tokio::task::spawn_blocking(move || {
+        let transition_res = tokio::task::spawn_blocking(move || {
             store.transition(
                 &id_cloned,
                 JobPhase::Cancelled,
                 Some("cancelled by operator".to_string()),
             )
         })
-        .await
-        .map_err(|err| {
+        .await;
+        if had_active {
+            self.clear_finalizing(id).await;
+        }
+        let rec = transition_res.map_err(|err| {
             SupervisorError::Job(JobError::Io {
                 path: id.to_string(),
                 source: std::io::Error::other(err.to_string()),
@@ -1035,6 +1181,9 @@ impl TrainerSupervisor {
             let mut guard = self.inner.lock().await;
             guard.shutting_down = true;
             guard.auto_resume_generation = guard.auto_resume_generation.wrapping_add(1);
+            for flag in guard.post_train_cancels.values() {
+                flag.store(true, Ordering::SeqCst);
+            }
         }
         let _ = self.preempt_active("plugin shutting down").await;
         loop {
@@ -1178,10 +1327,18 @@ impl TrainerSupervisor {
     ///
     /// Returns [`SupervisorError`] if local inference is active, another job is running, or worker spawn fails.
     pub async fn start_job(&self, id: &JobId) -> Result<JobRecord, SupervisorError> {
+        self.start_job_internal(id, None).await
+    }
+
+    async fn start_job_internal(
+        &self,
+        id: &JobId,
+        expected_auto_gen: Option<u64>,
+    ) -> Result<JobRecord, SupervisorError> {
         self.reap_finished_if_any().await;
         self.wait_for_finalizing(id).await;
         self.wait_for_initial_snapshot_if_needed().await?;
-        self.reserve_admission_slot(id).await?;
+        self.reserve_admission_slot(id, expected_auto_gen).await?;
 
         let store = match self.open_store() {
             Ok(st) => st,
@@ -1190,34 +1347,19 @@ impl TrainerSupervisor {
                 return Err(SupervisorError::Job(err));
             }
         };
-        let id_for_claim = id.clone();
-        let store_for_claim = store.clone();
-        let claim_res = tokio::task::spawn_blocking(move || {
-            store_for_claim.claim_for_run_with_liveness(
-                &id_for_claim,
-                Some("claiming job for isolated worker launch".to_string()),
-                is_recorded_worker_live,
-            )
+        let id_for_reconcile = id.clone();
+        let store_for_reconcile = store.clone();
+        if let Ok(Ok(Some(reconciled))) = tokio::task::spawn_blocking(move || {
+            let existing = store_for_reconcile.load(&id_for_reconcile)?;
+            crate::post_train::try_reconcile_abandoned_post_train(&store_for_reconcile, &existing)
         })
-        .await;
-        let (claimed, prev_phase) = match claim_res {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(JobError::NotStartable { id: jid, phase })) => {
-                self.clear_admitting().await;
-                return Err(SupervisorError::InvalidStartPhase { id: jid, phase });
-            }
-            Ok(Err(err)) => {
-                self.clear_admitting().await;
-                return Err(SupervisorError::Job(err));
-            }
-            Err(join_err) => {
-                self.clear_admitting().await;
-                return Err(SupervisorError::Job(JobError::Io {
-                    path: id.to_string(),
-                    source: std::io::Error::other(join_err.to_string()),
-                }));
-            }
-        };
+        .await
+        {
+            self.clear_admitting().await;
+            return Ok(reconciled);
+        }
+
+        let (claimed, prev_phase) = self.claim_startable_job(&store, id).await?;
         let claim_token = claimed.claim_token.clone();
 
         let (pid, child) = match self.spawn_isolated_worker(&claimed).await {
@@ -1282,12 +1424,60 @@ impl TrainerSupervisor {
             .await
     }
 
-    async fn reserve_admission_slot(&self, id: &JobId) -> Result<(), SupervisorError> {
+    async fn claim_startable_job(
+        &self,
+        store: &JobStore,
+        id: &JobId,
+    ) -> Result<(JobRecord, JobPhase), SupervisorError> {
+        let id_for_claim = id.clone();
+        let store_for_claim = store.clone();
+        let claim_res = tokio::task::spawn_blocking(move || {
+            store_for_claim.claim_for_run_with_liveness(
+                &id_for_claim,
+                Some("claiming job for isolated worker launch".to_string()),
+                is_recorded_worker_live,
+            )
+        })
+        .await;
+        match claim_res {
+            Ok(Ok(pair)) => Ok(pair),
+            Ok(Err(JobError::NotStartable { id: jid, phase })) => {
+                self.clear_admitting().await;
+                Err(SupervisorError::InvalidStartPhase { id: jid, phase })
+            }
+            Ok(Err(err)) => {
+                self.clear_admitting().await;
+                Err(SupervisorError::Job(err))
+            }
+            Err(join_err) => {
+                self.clear_admitting().await;
+                Err(SupervisorError::Job(JobError::Io {
+                    path: id.to_string(),
+                    source: std::io::Error::other(join_err.to_string()),
+                }))
+            }
+        }
+    }
+
+    async fn reserve_admission_slot(
+        &self,
+        id: &JobId,
+        expected_auto_gen: Option<u64>,
+    ) -> Result<(), SupervisorError> {
         let mut guard = self.inner.lock().await;
         if guard.shutting_down {
             return Err(SupervisorError::Busy {
                 detail: "supervisor shutting down".to_string(),
             });
+        }
+        if let Some(exp_gen) = expected_auto_gen {
+            if guard.auto_resume_cooldown.is_none() || guard.auto_resume_generation != exp_gen {
+                return Err(SupervisorError::Busy {
+                    detail: "superseded auto-resume generation".to_string(),
+                });
+            }
+        } else {
+            guard.auto_resume_deferred.remove(id);
         }
         if guard.preempt_policy == PreemptPolicy::PreemptOnInference {
             if guard.freshness == ObservationFreshness::AwaitingSnapshot {
@@ -1359,6 +1549,7 @@ impl TrainerSupervisor {
                 guard.running = Some(RunningWorker {
                     job_id: job_id.clone(),
                     claim_token: claim_token.clone(),
+                    spec: updated.spec.clone(),
                     pid,
                     child,
                 });
@@ -1369,6 +1560,7 @@ impl TrainerSupervisor {
         match outcome {
             AdmitOutcome::Published => {
                 self.finalizing_notify.notify_waiters();
+                Self::spawn_worker_exit_watcher(self.clone(), job_id);
                 Ok(updated)
             }
             AdmitOutcome::Cancelled(raced_child) => {

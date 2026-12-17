@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use distill_core::{SchemaError, Split, build_task_messages, load_tasks_with_sha256};
@@ -65,6 +66,15 @@ pub enum EvalClientError {
     ModelChangedDuringEval {
         /// Mutated GGUF path.
         path: String,
+    },
+    /// Evaluation was cancelled by the operator or supervisor shutdown.
+    #[error("live endpoint evaluation cancelled")]
+    Cancelled,
+    /// Serving endpoint could not prove it loaded the candidate GGUF being promoted.
+    #[error("live endpoint identity mismatch: {detail}")]
+    EndpointIdentityMismatch {
+        /// Reason the endpoint failed candidate GGUF verification.
+        detail: String,
     },
 }
 
@@ -131,12 +141,146 @@ fn validate_http_url(url: &str, has_api_key: bool) -> Result<String, EvalClientE
     Ok(trimmed.to_string())
 }
 
+fn build_ureq_agent(timeout_secs: u64) -> ureq::Agent {
+    #[expect(
+        deprecated,
+        reason = "ring avoids aws-lc-sys CMake/NASM build requirements across Windows ARM64 and 5-OS CI"
+    )]
+    let ring_provider = rustls::crypto::ring::default_provider();
+    let tls_cfg = ureq::tls::TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(ring_provider))
+        .build();
+    let agent_cfg = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .max_redirects(0)
+        .tls_config(tls_cfg)
+        .build();
+    agent_cfg.into()
+}
+
+fn verify_candidate_on_models_endpoint(
+    agent: &ureq::Agent,
+    base: &str,
+    api_key: Option<&str>,
+    candidate_stem: &str,
+    candidate_path: &Path,
+    expected_sha256: &str,
+) -> Result<String, EvalClientError> {
+    let models_url = format!("{base}/models");
+    let mut req = agent.get(&models_url);
+    if let Some(key) = api_key {
+        req = req.header("Authorization", &format!("Bearer {key}"));
+    }
+    let mut resp = req.call().map_err(|err| EvalClientError::Http {
+        endpoint: models_url.clone(),
+        task_id: "verify_models".to_string(),
+        source: Box::new(err),
+    })?;
+    let raw_body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| EvalClientError::Http {
+            endpoint: models_url.clone(),
+            task_id: "verify_models".to_string(),
+            source: Box::new(err),
+        })?;
+    let parsed: Value = serde_json::from_str(&raw_body)?;
+    let Some(entries) = parsed.get("data").and_then(Value::as_array) else {
+        return Err(EvalClientError::EndpointIdentityMismatch {
+            detail: format!("{models_url} did not return a `data` models array"),
+        });
+    };
+    let path_str = candidate_path.display().to_string();
+    let file_name = candidate_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(candidate_stem);
+    for entry in entries.iter().filter_map(Value::as_object) {
+        let entry_id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+        let entry_sha = entry
+            .get("model_sha256")
+            .or_else(|| entry.get("sha256"))
+            .and_then(Value::as_str);
+        if let Some(sha) = entry_sha
+            && sha.eq_ignore_ascii_case(expected_sha256)
+            && !entry_id.is_empty()
+        {
+            return Ok(entry_id.to_string());
+        }
+        if entry_id == candidate_stem || entry_id == file_name || entry_id == path_str {
+            if let Some(sha) = entry_sha
+                && !sha.eq_ignore_ascii_case(expected_sha256)
+            {
+                return Err(EvalClientError::EndpointIdentityMismatch {
+                    detail: format!(
+                        "{models_url} reported sha256 {sha} for {entry_id}, expected {expected_sha256}"
+                    ),
+                });
+            }
+            return Ok(entry_id.to_string());
+        }
+    }
+    Err(EvalClientError::EndpointIdentityMismatch {
+        detail: format!(
+            "{models_url} did not advertise candidate GGUF `{candidate_stem}` (sha256 {expected_sha256})"
+        ),
+    })
+}
+
 /// Evaluate all tasks matching `opts.splits` against `opts.base_url` and return an [`EvalReport`].
 ///
 /// # Errors
 ///
 /// Returns [`EvalClientError`] if the URL is invalid, tasks cannot be loaded, or an HTTP call fails.
 pub fn evaluate_endpoint(opts: &GradeEndpointOptions<'_>) -> Result<EvalReport, EvalClientError> {
+    evaluate_endpoint_internal(opts, None, None)
+}
+
+/// Verify via `GET {base_url}/models` and per-response metadata that the live server is serving the
+/// specific candidate GGUF (`candidate_stem` / `expected_sha256`), then grade `opts.splits` with
+/// cooperative cancellation between requests.
+///
+/// # Errors
+///
+/// Returns [`EvalClientError`] if the server does not confirm the candidate GGUF identity, is
+/// cancelled, or fails an evaluation request.
+pub fn evaluate_verified_candidate_endpoint(
+    opts: &GradeEndpointOptions<'_>,
+    candidate_stem: &str,
+    candidate_gguf: &Path,
+    expected_sha256: &str,
+    cancel_flag: &AtomicBool,
+) -> Result<EvalReport, EvalClientError> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(EvalClientError::Cancelled);
+    }
+    let base = validate_http_url(opts.base_url, opts.api_key.is_some())?;
+    let agent = build_ureq_agent(opts.timeout_secs);
+    let verified_model_id = verify_candidate_on_models_endpoint(
+        &agent,
+        &base,
+        opts.api_key,
+        candidate_stem,
+        candidate_gguf,
+        expected_sha256,
+    )?;
+    let pinned_opts = GradeEndpointOptions {
+        model: &verified_model_id,
+        model_gguf: Some(candidate_gguf),
+        ..*opts
+    };
+    evaluate_endpoint_internal(
+        &pinned_opts,
+        Some((&verified_model_id, expected_sha256)),
+        Some(cancel_flag),
+    )
+}
+
+fn evaluate_endpoint_internal(
+    opts: &GradeEndpointOptions<'_>,
+    expected_identity: Option<(&str, &str)>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<EvalReport, EvalClientError> {
     let base = validate_http_url(opts.base_url, opts.api_key.is_some())?;
     let endpoint = format!("{base}/chat/completions");
     let (tasks, tasks_digest) = load_tasks_with_sha256(opts.tasks_path, opts.splits)?;
@@ -157,24 +301,40 @@ pub fn evaluate_endpoint(opts: &GradeEndpointOptions<'_>) -> Result<EvalReport, 
             None => None,
         };
 
-    #[expect(
-        deprecated,
-        reason = "ring avoids aws-lc-sys CMake/NASM build requirements across Windows ARM64 and 5-OS CI"
-    )]
-    let ring_provider = rustls::crypto::ring::default_provider();
-    let tls_cfg = ureq::tls::TlsConfig::builder()
-        .unversioned_rustls_crypto_provider(std::sync::Arc::new(ring_provider))
-        .build();
-    let agent_cfg = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(opts.timeout_secs)))
-        .tls_config(tls_cfg)
-        .build();
-    let agent: ureq::Agent = agent_cfg.into();
+    let agent = build_ureq_agent(opts.timeout_secs);
 
     let mut results = Vec::with_capacity(tasks.len());
     let mut reported_model: Option<String> = None;
     for task in &tasks {
-        let (task_model, graded) = evaluate_single_task(&agent, &endpoint, opts, task)?;
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(EvalClientError::Cancelled);
+        }
+        let (task_model, task_sha, graded) = evaluate_single_task(&agent, &endpoint, opts, task)?;
+        if let Some((exp_model, exp_sha)) = expected_identity {
+            if let Some(actual_sha) = task_sha.as_deref()
+                && !actual_sha.eq_ignore_ascii_case(exp_sha)
+            {
+                return Err(EvalClientError::EndpointIdentityMismatch {
+                    detail: format!(
+                        "completion response for {} reported model_sha256 {actual_sha}, expected {exp_sha}",
+                        task.id
+                    ),
+                });
+            }
+            if let Some(actual_model) = task_model.as_deref()
+                && actual_model != exp_model
+                && task_sha
+                    .as_deref()
+                    .is_none_or(|s| !s.eq_ignore_ascii_case(exp_sha))
+            {
+                return Err(EvalClientError::EndpointIdentityMismatch {
+                    detail: format!(
+                        "completion response for {} answered from model `{actual_model}`, expected `{exp_model}`",
+                        task.id
+                    ),
+                });
+            }
+        }
         if reported_model.is_none() {
             reported_model = task_model;
         }
@@ -214,7 +374,14 @@ fn evaluate_single_task(
     endpoint: &str,
     opts: &GradeEndpointOptions<'_>,
     task: &distill_core::Task,
-) -> Result<(Option<String>, distill_verify::GradedTaskResult), EvalClientError> {
+) -> Result<
+    (
+        Option<String>,
+        Option<String>,
+        distill_verify::GradedTaskResult,
+    ),
+    EvalClientError,
+> {
     let messages = build_task_messages(task);
     let payload = json!({
         "model": opts.model,
@@ -252,6 +419,11 @@ fn evaluate_single_task(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let reported_sha = body
+        .get("model_sha256")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let Some(content) = body
         .get("choices")
         .and_then(Value::as_array)
@@ -268,7 +440,7 @@ fn evaluate_single_task(
     };
     let mut graded = grade_task(task, content);
     graded.elapsed_ms = (elapsed_ms * 10.0).round() / 10.0;
-    Ok((reported_model, graded))
+    Ok((reported_model, reported_sha, graded))
 }
 
 /// Write `report` as pretty JSON to `out_path`.

@@ -628,6 +628,73 @@ pub fn strip_thinking(text: &str) -> String {
     THINK_RE.replace_all(text, "").trim().to_string()
 }
 
+/// Remove `<think>...</think>` reasoning blocks outside JSON string literals while preserving
+/// literal `<think>` / `</think>` substrings inside JSON values.
+///
+/// # Errors
+///
+/// Returns an error message if an unclosed, nested, or unmatched `<think>` / `</think>` delimiter
+/// appears outside a JSON string literal.
+pub fn normalize_outer_thinking(text: &str) -> Result<String, &'static str> {
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0_usize;
+    let mut brace_depth = 0_usize;
+    let mut bracket_depth = 0_usize;
+    let mut in_json_string = false;
+    let mut escaped = false;
+
+    while idx < text.len() {
+        let rest = &text[idx..];
+        let ch = rest.chars().next().unwrap_or('\0');
+        if in_json_string {
+            out.push(ch);
+            idx += ch.len_utf8();
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_json_string = false;
+            }
+            continue;
+        }
+
+        if let Some(after_open) = rest.strip_prefix("<think>") {
+            let Some(end_rel) = after_open.find("</think>") else {
+                return Err("unclosed <think> tag");
+            };
+            if after_open[..end_rel].contains("<think>") {
+                return Err("nested <think> tag");
+            }
+            idx += "<think>".len() + end_rel + "</think>".len();
+            continue;
+        }
+        if rest.starts_with("</think>") {
+            return Err("unmatched </think> tag");
+        }
+
+        match ch {
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '"' if brace_depth > 0 || bracket_depth > 0 => {
+                in_json_string = true;
+            }
+            _ => {}
+        }
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    Ok(out.trim().to_string())
+}
+
+/// Strip outer `<think>...</think>` blocks while preserving literal tags inside JSON strings.
+#[must_use]
+pub fn strip_outer_thinking(text: &str) -> String {
+    normalize_outer_thinking(text).unwrap_or_else(|_| strip_thinking(text))
+}
+
 /// Collapse runs of ASCII/Unicode whitespace into single spaces for deterministic leak checks.
 #[must_use]
 pub fn normalize_prompt(text: &str) -> String {
@@ -663,7 +730,7 @@ pub enum ParseJsonOutcome {
 /// Parse `raw` as a JSON object, distinguishing strict JSON from fence-wrapped JSON.
 #[must_use]
 pub fn parse_strict_json_object(raw: &str) -> ParseJsonOutcome {
-    let cleaned = strip_thinking(raw);
+    let cleaned = strip_outer_thinking(raw);
     if cleaned.is_empty() {
         return ParseJsonOutcome::Invalid {
             reason: "empty output".to_string(),

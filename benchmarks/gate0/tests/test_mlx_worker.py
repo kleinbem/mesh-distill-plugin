@@ -41,6 +41,32 @@ class MlxLoraWorkerTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            capped_cfg = mod.build_mlx_lora_config(
+                base_model="Qwen/Qwen3-4B",
+                data_dir=root / "data",
+                adapter_dir=root / "ad",
+                train_examples=3,
+                valid_examples=1,
+                epochs=3,
+                learning_rate=7e-5,
+                lora_r=16,
+                lora_alpha=32,
+                profile=high,
+            )
+            self.assertEqual(capped_cfg["batch_size"], 1)
+            full_cfg = mod.build_mlx_lora_config(
+                base_model="Qwen/Qwen3-4B",
+                data_dir=root / "data",
+                adapter_dir=root / "ad",
+                train_examples=40,
+                valid_examples=2,
+                epochs=3,
+                learning_rate=7e-5,
+                lora_r=16,
+                lora_alpha=32,
+                profile=high,
+            )
+            self.assertEqual(full_cfg["batch_size"], 2)
             sft_file = root / "train_sft.jsonl"
             dpo_file = root / "train_dpo.jsonl"
             sft_rows = [

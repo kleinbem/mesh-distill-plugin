@@ -3,13 +3,17 @@
 //! Allows `mesh-distill prepare --open-traffic` to verify live `#3298` `MESH_MOA_CAPTURE_PATH`
 //! turns without a pre-authored `tasks.jsonl` suite.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use distill_core::{GradeVerdict, ParseJsonOutcome, parse_strict_json_object, strip_thinking};
+use distill_core::{
+    GradeVerdict, ParseJsonOutcome, normalize_outer_thinking, parse_strict_json_object,
+};
 use regex::Regex;
 use serde_json::{Map, Value};
 
 const MAX_SCHEMA_DEPTH: usize = 32;
+const MAX_SCHEMA_VISITS: usize = 4_096;
 
 /// Tool invocation constraint declared on a captured chat completion request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -40,19 +44,46 @@ pub struct OpenTrafficTurnSpec {
     pub consensus_keys: Option<BTreeSet<String>>,
 }
 
+#[derive(Debug)]
+enum SchemaFail {
+    Mismatch(String),
+    EvalError(String),
+}
+
+impl SchemaFail {
+    fn into_message(self) -> String {
+        match self {
+            Self::Mismatch(msg) | Self::EvalError(msg) => msg,
+        }
+    }
+
+    fn prefix(self, ctx: &str) -> Self {
+        match self {
+            Self::Mismatch(msg) => Self::Mismatch(format!("{ctx}: {msg}")),
+            Self::EvalError(msg) => Self::EvalError(format!("{ctx}: {msg}")),
+        }
+    }
+}
+
+struct EvalBudget {
+    visits: usize,
+}
+
 /// Validate a JSON value against a deterministic subset of JSON Schema (Draft 7 / 2020-12).
 ///
 /// Supports boolean schemas, `type` (string or union array), `enum`, `const`, `properties`,
-/// `required`, `additionalProperties`, `minProperties`, `maxProperties`, `items`, `prefixItems`,
-/// `minItems`, `maxItems`, `uniqueItems`, `minLength`, `maxLength`, `pattern`, numeric bounds,
-/// `allOf`, `anyOf`, `oneOf`, `not`, and local `#/$defs/...` or `#/definitions/...` `$ref`s.
+/// `required`, `additionalProperties`, `minProperties`, `maxProperties`, `items` (single schema or
+/// Draft 7 tuple array with `additionalItems`), `prefixItems`, `minItems`, `maxItems`,
+/// `uniqueItems`, `minLength`, `maxLength`, `pattern`, exact integer and float bounds, `allOf`,
+/// `anyOf`, `oneOf`, `not`, and local `#/$defs/...` or `#/definitions/...` `$ref`s.
 ///
 /// # Errors
 ///
 /// Returns a human-readable validation failure description when `instance` violates `schema`
-/// or when `$ref` recursion exceeds `32` levels.
+/// or when `$ref` recursion / node evaluation exceeds safety bounds.
 pub fn validate_json_schema(instance: &Value, schema: &Value) -> Result<(), String> {
-    validate_schema_node(instance, schema, schema, 0)
+    let mut budget = EvalBudget { visits: 0 };
+    validate_schema_node(instance, schema, schema, 0, &mut budget).map_err(SchemaFail::into_message)
 }
 
 fn validate_schema_node(
@@ -60,23 +91,42 @@ fn validate_schema_node(
     schema: &Value,
     root: &Value,
     depth: usize,
-) -> Result<(), String> {
+    budget: &mut EvalBudget,
+) -> Result<(), SchemaFail> {
     if depth > MAX_SCHEMA_DEPTH {
-        return Err("JSON Schema recursion depth exceeded 32".to_string());
+        return Err(SchemaFail::EvalError(
+            "JSON Schema recursion depth exceeded 32".to_string(),
+        ));
+    }
+    budget.visits += 1;
+    if budget.visits > MAX_SCHEMA_VISITS {
+        return Err(SchemaFail::EvalError(format!(
+            "JSON Schema evaluation budget exceeded {MAX_SCHEMA_VISITS} nodes"
+        )));
     }
     match schema {
         Value::Bool(true) => return Ok(()),
-        Value::Bool(false) => return Err("rejected by `false` JSON Schema".to_string()),
+        Value::Bool(false) => {
+            return Err(SchemaFail::Mismatch(
+                "rejected by `false` JSON Schema".to_string(),
+            ));
+        }
         Value::Object(_) => {}
-        _ => return Err("JSON Schema node must be a boolean or object".to_string()),
+        _ => {
+            return Err(SchemaFail::EvalError(
+                "JSON Schema node must be a boolean or object".to_string(),
+            ));
+        }
     }
     let Some(schema_obj) = schema.as_object() else {
-        return Err("JSON Schema node must be an object".to_string());
+        return Err(SchemaFail::EvalError(
+            "JSON Schema node must be an object".to_string(),
+        ));
     };
 
     if let Some(ref_str) = schema_obj.get("$ref").and_then(Value::as_str) {
         let target = resolve_local_ref(ref_str, root)?;
-        validate_schema_node(instance, target, root, depth + 1)?;
+        validate_schema_node(instance, target, root, depth + 1, budget)?;
     }
     if let Some(type_val) = schema_obj.get("type") {
         validate_type_keyword(instance, type_val)?;
@@ -84,50 +134,65 @@ fn validate_schema_node(
     if let Some(const_val) = schema_obj.get("const")
         && instance != const_val
     {
-        return Err(format!("value did not match `const` {const_val}"));
+        return Err(SchemaFail::Mismatch(format!(
+            "value did not match `const` {const_val}"
+        )));
     }
     if let Some(enum_arr) = schema_obj.get("enum").and_then(Value::as_array)
         && !enum_arr.iter().any(|candidate| candidate == instance)
     {
-        return Err("value did not match any `enum` variant".to_string());
+        return Err(SchemaFail::Mismatch(
+            "value did not match any `enum` variant".to_string(),
+        ));
     }
 
     validate_scalar_keywords(instance, schema_obj)?;
     if let Some(map) = instance.as_object() {
-        validate_object_keywords(map, schema_obj, root, depth)?;
+        validate_object_keywords(map, schema_obj, root, depth, budget)?;
     }
     if let Some(arr) = instance.as_array() {
-        validate_array_keywords(arr, schema_obj, root, depth)?;
+        validate_array_keywords(arr, schema_obj, root, depth, budget)?;
     }
-    validate_combinators(instance, schema_obj, root, depth)
+    validate_combinators(instance, schema_obj, root, depth, budget)
 }
 
-fn resolve_local_ref<'a>(ref_str: &str, root: &'a Value) -> Result<&'a Value, String> {
+fn resolve_local_ref<'a>(ref_str: &str, root: &'a Value) -> Result<&'a Value, SchemaFail> {
     if ref_str == "#" {
         return Ok(root);
     }
     let Some(pointer) = ref_str.strip_prefix("#/") else {
-        return Err(format!("unsupported external JSON Schema $ref: {ref_str}"));
+        return Err(SchemaFail::EvalError(format!(
+            "unsupported external JSON Schema $ref: {ref_str}"
+        )));
     };
     let mut current = root;
     for raw_seg in pointer.split('/') {
         let seg = raw_seg.replace("~1", "/").replace("~0", "~");
         let Some(next) = current.as_object().and_then(|o| o.get(&seg)) else {
-            return Err(format!("unresolved JSON Schema $ref: {ref_str}"));
+            return Err(SchemaFail::EvalError(format!(
+                "unresolved JSON Schema $ref: {ref_str}"
+            )));
         };
         current = next;
     }
     Ok(current)
 }
 
-fn validate_type_keyword(instance: &Value, type_val: &Value) -> Result<(), String> {
+fn validate_type_keyword(instance: &Value, type_val: &Value) -> Result<(), SchemaFail> {
     if let Some(single) = type_val.as_str() {
         if matches_primitive_type(instance, single) {
             return Ok(());
         }
-        return Err(format!("expected JSON type `{single}`"));
+        return Err(SchemaFail::Mismatch(format!(
+            "expected JSON type `{single}`"
+        )));
     }
     if let Some(union_types) = type_val.as_array() {
+        if union_types.is_empty() || union_types.iter().any(|v| !v.is_string()) {
+            return Err(SchemaFail::EvalError(
+                "invalid `type` union in JSON Schema".to_string(),
+            ));
+        }
         let matched = union_types
             .iter()
             .filter_map(Value::as_str)
@@ -135,9 +200,13 @@ fn validate_type_keyword(instance: &Value, type_val: &Value) -> Result<(), Strin
         if matched {
             return Ok(());
         }
-        return Err(format!("value did not match type union {type_val}"));
+        return Err(SchemaFail::Mismatch(format!(
+            "value did not match type union {type_val}"
+        )));
     }
-    Err("invalid `type` keyword in JSON Schema".to_string())
+    Err(SchemaFail::EvalError(
+        "invalid `type` keyword in JSON Schema".to_string(),
+    ))
 }
 
 fn matches_primitive_type(instance: &Value, kind: &str) -> bool {
@@ -159,10 +228,26 @@ fn matches_primitive_type(instance: &Value, kind: &str) -> bool {
     }
 }
 
+fn as_exact_i128(val: &Value) -> Option<i128> {
+    if let Some(i) = val.as_i64() {
+        return Some(i128::from(i));
+    }
+    val.as_u64().map(i128::from)
+}
+
+fn compare_json_numbers(lhs: &Value, rhs: &Value) -> Option<Ordering> {
+    if let (Some(li), Some(ri)) = (as_exact_i128(lhs), as_exact_i128(rhs)) {
+        return Some(li.cmp(&ri));
+    }
+    let lf = lhs.as_f64().filter(|f| f.is_finite())?;
+    let rf = rhs.as_f64().filter(|f| f.is_finite())?;
+    lf.partial_cmp(&rf)
+}
+
 fn validate_scalar_keywords(
     instance: &Value,
     schema_obj: &Map<String, Value>,
-) -> Result<(), String> {
+) -> Result<(), SchemaFail> {
     if let Some(s) = instance.as_str() {
         let char_len = s.chars().count();
         if let Some(min_len) = schema_obj
@@ -171,7 +256,9 @@ fn validate_scalar_keywords(
             .and_then(|v| usize::try_from(v).ok())
             && char_len < min_len
         {
-            return Err(format!("string length {char_len} < minLength {min_len}"));
+            return Err(SchemaFail::Mismatch(format!(
+                "string length {char_len} < minLength {min_len}"
+            )));
         }
         if let Some(max_len) = schema_obj
             .get("maxLength")
@@ -179,35 +266,54 @@ fn validate_scalar_keywords(
             .and_then(|v| usize::try_from(v).ok())
             && char_len > max_len
         {
-            return Err(format!("string length {char_len} > maxLength {max_len}"));
+            return Err(SchemaFail::Mismatch(format!(
+                "string length {char_len} > maxLength {max_len}"
+            )));
         }
         if let Some(pat) = schema_obj.get("pattern").and_then(Value::as_str) {
-            let re = Regex::new(pat).map_err(|e| format!("invalid schema regex `{pat}`: {e}"))?;
+            let re = Regex::new(pat)
+                .map_err(|e| SchemaFail::EvalError(format!("invalid schema regex `{pat}`: {e}")))?;
             if !re.is_match(s) {
-                return Err(format!("string did not match pattern `{pat}`"));
+                return Err(SchemaFail::Mismatch(format!(
+                    "string did not match pattern `{pat}`"
+                )));
             }
         }
     }
-    if let Some(num) = instance.as_f64() {
-        if let Some(min) = schema_obj.get("minimum").and_then(Value::as_f64)
-            && num < min
+    if instance.is_number() {
+        if let Some(min_val) = schema_obj.get("minimum")
+            && compare_json_numbers(instance, min_val) == Some(Ordering::Less)
         {
-            return Err(format!("number {num} < minimum {min}"));
+            return Err(SchemaFail::Mismatch(format!(
+                "number {instance} < minimum {min_val}"
+            )));
         }
-        if let Some(max) = schema_obj.get("maximum").and_then(Value::as_f64)
-            && num > max
+        if let Some(max_val) = schema_obj.get("maximum")
+            && compare_json_numbers(instance, max_val) == Some(Ordering::Greater)
         {
-            return Err(format!("number {num} > maximum {max}"));
+            return Err(SchemaFail::Mismatch(format!(
+                "number {instance} > maximum {max_val}"
+            )));
         }
-        if let Some(ex_min) = schema_obj.get("exclusiveMinimum").and_then(Value::as_f64)
-            && num <= ex_min
+        if let Some(ex_min) = schema_obj.get("exclusiveMinimum")
+            && matches!(
+                compare_json_numbers(instance, ex_min),
+                Some(Ordering::Less | Ordering::Equal)
+            )
         {
-            return Err(format!("number {num} <= exclusiveMinimum {ex_min}"));
+            return Err(SchemaFail::Mismatch(format!(
+                "number {instance} <= exclusiveMinimum {ex_min}"
+            )));
         }
-        if let Some(ex_max) = schema_obj.get("exclusiveMaximum").and_then(Value::as_f64)
-            && num >= ex_max
+        if let Some(ex_max) = schema_obj.get("exclusiveMaximum")
+            && matches!(
+                compare_json_numbers(instance, ex_max),
+                Some(Ordering::Greater | Ordering::Equal)
+            )
         {
-            return Err(format!("number {num} >= exclusiveMaximum {ex_max}"));
+            return Err(SchemaFail::Mismatch(format!(
+                "number {instance} >= exclusiveMaximum {ex_max}"
+            )));
         }
     }
     Ok(())
@@ -218,11 +324,14 @@ fn validate_object_keywords(
     schema_obj: &Map<String, Value>,
     root: &Value,
     depth: usize,
-) -> Result<(), String> {
+    budget: &mut EvalBudget,
+) -> Result<(), SchemaFail> {
     if let Some(req_arr) = schema_obj.get("required").and_then(Value::as_array) {
         for req_key in req_arr.iter().filter_map(Value::as_str) {
             if !map.contains_key(req_key) {
-                return Err(format!("missing required property `{req_key}`"));
+                return Err(SchemaFail::Mismatch(format!(
+                    "missing required property `{req_key}`"
+                )));
             }
         }
     }
@@ -232,7 +341,10 @@ fn validate_object_keywords(
         .and_then(|v| usize::try_from(v).ok())
         && map.len() < min_p
     {
-        return Err(format!("object has {} < {min_p} properties", map.len()));
+        return Err(SchemaFail::Mismatch(format!(
+            "object has {} < {min_p} properties",
+            map.len()
+        )));
     }
     if let Some(max_p) = schema_obj
         .get("maxProperties")
@@ -240,24 +352,29 @@ fn validate_object_keywords(
         .and_then(|v| usize::try_from(v).ok())
         && map.len() > max_p
     {
-        return Err(format!("object has {} > {max_p} properties", map.len()));
+        return Err(SchemaFail::Mismatch(format!(
+            "object has {} > {max_p} properties",
+            map.len()
+        )));
     }
 
     let props = schema_obj.get("properties").and_then(Value::as_object);
     let additional = schema_obj.get("additionalProperties");
     for (k, v) in map {
         if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
-            validate_schema_node(v, prop_schema, root, depth + 1)
-                .map_err(|e| format!("property `{k}`: {e}"))?;
+            validate_schema_node(v, prop_schema, root, depth + 1, budget)
+                .map_err(|e| e.prefix(&format!("property `{k}`")))?;
         } else if let Some(add_schema) = additional {
             match add_schema {
                 Value::Bool(true) => {}
                 Value::Bool(false) => {
-                    return Err(format!("unexpected additional property `{k}`"));
+                    return Err(SchemaFail::Mismatch(format!(
+                        "unexpected additional property `{k}`"
+                    )));
                 }
                 other => {
-                    validate_schema_node(v, other, root, depth + 1)
-                        .map_err(|e| format!("additionalProperty `{k}`: {e}"))?;
+                    validate_schema_node(v, other, root, depth + 1, budget)
+                        .map_err(|e| e.prefix(&format!("additionalProperty `{k}`")))?;
                 }
             }
         }
@@ -270,14 +387,18 @@ fn validate_array_keywords(
     schema_obj: &Map<String, Value>,
     root: &Value,
     depth: usize,
-) -> Result<(), String> {
+    budget: &mut EvalBudget,
+) -> Result<(), SchemaFail> {
     if let Some(min_i) = schema_obj
         .get("minItems")
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
         && arr.len() < min_i
     {
-        return Err(format!("array length {} < minItems {min_i}", arr.len()));
+        return Err(SchemaFail::Mismatch(format!(
+            "array length {} < minItems {min_i}",
+            arr.len()
+        )));
     }
     if let Some(max_i) = schema_obj
         .get("maxItems")
@@ -285,29 +406,84 @@ fn validate_array_keywords(
         .and_then(|v| usize::try_from(v).ok())
         && arr.len() > max_i
     {
-        return Err(format!("array length {} > maxItems {max_i}", arr.len()));
+        return Err(SchemaFail::Mismatch(format!(
+            "array length {} > maxItems {max_i}",
+            arr.len()
+        )));
     }
     if schema_obj.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
         for (i, item) in arr.iter().enumerate() {
             if arr[i + 1..].contains(item) {
-                return Err("array violated `uniqueItems`".to_string());
+                return Err(SchemaFail::Mismatch(
+                    "array violated `uniqueItems`".to_string(),
+                ));
             }
         }
     }
+    validate_array_items(arr, schema_obj, root, depth, budget)
+}
+
+fn validate_array_items(
+    arr: &[Value],
+    schema_obj: &Map<String, Value>,
+    root: &Value,
+    depth: usize,
+    budget: &mut EvalBudget,
+) -> Result<(), SchemaFail> {
+    if let Some(tuple_schemas) = schema_obj.get("items").and_then(Value::as_array) {
+        for (idx, (item, sub)) in arr.iter().zip(tuple_schemas.iter()).enumerate() {
+            validate_schema_node(item, sub, root, depth + 1, budget)
+                .map_err(|e| e.prefix(&format!("item[{idx}]")))?;
+        }
+        if arr.len() > tuple_schemas.len()
+            && let Some(add_items) = schema_obj.get("additionalItems")
+        {
+            match add_items {
+                Value::Bool(true) => {}
+                Value::Bool(false) => {
+                    return Err(SchemaFail::Mismatch(format!(
+                        "tuple length {} exceeds Draft 7 `items` length {}",
+                        arr.len(),
+                        tuple_schemas.len()
+                    )));
+                }
+                other => {
+                    for (offset, item) in arr.iter().skip(tuple_schemas.len()).enumerate() {
+                        let idx = tuple_schemas.len() + offset;
+                        validate_schema_node(item, other, root, depth + 1, budget)
+                            .map_err(|e| e.prefix(&format!("item[{idx}]")))?;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let prefix_len = if let Some(prefix) = schema_obj.get("prefixItems").and_then(Value::as_array) {
         for (idx, (item, sub)) in arr.iter().zip(prefix.iter()).enumerate() {
-            validate_schema_node(item, sub, root, depth + 1)
-                .map_err(|e| format!("item[{idx}]: {e}"))?;
+            validate_schema_node(item, sub, root, depth + 1, budget)
+                .map_err(|e| e.prefix(&format!("item[{idx}]")))?;
         }
         prefix.len()
     } else {
         0
     };
     if let Some(items_schema) = schema_obj.get("items") {
-        for (offset, item) in arr.iter().skip(prefix_len).enumerate() {
-            let idx = prefix_len + offset;
-            validate_schema_node(item, items_schema, root, depth + 1)
-                .map_err(|e| format!("item[{idx}]: {e}"))?;
+        match items_schema {
+            Value::Bool(false) if arr.len() > prefix_len => {
+                return Err(SchemaFail::Mismatch(format!(
+                    "array length {} exceeds `prefixItems` length {prefix_len}",
+                    arr.len()
+                )));
+            }
+            Value::Bool(_) => {}
+            other => {
+                for (offset, item) in arr.iter().skip(prefix_len).enumerate() {
+                    let idx = prefix_len + offset;
+                    validate_schema_node(item, other, root, depth + 1, budget)
+                        .map_err(|e| e.prefix(&format!("item[{idx}]")))?;
+                }
+            }
         }
     }
     Ok(())
@@ -318,32 +494,56 @@ fn validate_combinators(
     schema_obj: &Map<String, Value>,
     root: &Value,
     depth: usize,
-) -> Result<(), String> {
+    budget: &mut EvalBudget,
+) -> Result<(), SchemaFail> {
     if let Some(all_of) = schema_obj.get("allOf").and_then(Value::as_array) {
         for sub in all_of {
-            validate_schema_node(instance, sub, root, depth + 1)?;
+            validate_schema_node(instance, sub, root, depth + 1, budget)?;
         }
     }
-    if let Some(any_of) = schema_obj.get("anyOf").and_then(Value::as_array)
-        && !any_of
-            .iter()
-            .any(|sub| validate_schema_node(instance, sub, root, depth + 1).is_ok())
-    {
-        return Err("value did not match any `anyOf` branch".to_string());
+    if let Some(any_of) = schema_obj.get("anyOf").and_then(Value::as_array) {
+        let mut matched = false;
+        for sub in any_of {
+            match validate_schema_node(instance, sub, root, depth + 1, budget) {
+                Ok(()) => {
+                    matched = true;
+                    break;
+                }
+                Err(SchemaFail::Mismatch(_)) => {}
+                Err(err @ SchemaFail::EvalError(_)) => return Err(err),
+            }
+        }
+        if !matched {
+            return Err(SchemaFail::Mismatch(
+                "value did not match any `anyOf` branch".to_string(),
+            ));
+        }
     }
     if let Some(one_of) = schema_obj.get("oneOf").and_then(Value::as_array) {
-        let matches = one_of
-            .iter()
-            .filter(|sub| validate_schema_node(instance, sub, root, depth + 1).is_ok())
-            .count();
+        let mut matches = 0_usize;
+        for sub in one_of {
+            match validate_schema_node(instance, sub, root, depth + 1, budget) {
+                Ok(()) => matches += 1,
+                Err(SchemaFail::Mismatch(_)) => {}
+                Err(err @ SchemaFail::EvalError(_)) => return Err(err),
+            }
+        }
         if matches != 1 {
-            return Err(format!("expected 1 `oneOf` match, got {matches}"));
+            return Err(SchemaFail::Mismatch(format!(
+                "expected 1 `oneOf` match, got {matches}"
+            )));
         }
     }
-    if let Some(not_schema) = schema_obj.get("not")
-        && validate_schema_node(instance, not_schema, root, depth + 1).is_ok()
-    {
-        return Err("value matched forbidden `not` schema".to_string());
+    if let Some(not_schema) = schema_obj.get("not") {
+        match validate_schema_node(instance, not_schema, root, depth + 1, budget) {
+            Ok(()) => {
+                return Err(SchemaFail::Mismatch(
+                    "value matched forbidden `not` schema".to_string(),
+                ));
+            }
+            Err(SchemaFail::Mismatch(_)) => {}
+            Err(err @ SchemaFail::EvalError(_)) => return Err(err),
+        }
     }
     Ok(())
 }
@@ -387,28 +587,44 @@ pub fn format_openai_tool_calls(tool_calls: &[Value]) -> Option<String> {
 ///
 /// Returns an error string if `<tool_call>` tags are unbalanced or contain invalid JSON.
 pub fn extract_tool_calls_from_text(raw: &str) -> Result<Vec<(String, Value)>, String> {
-    let open_count = raw.matches("<tool_call>").count();
-    let close_count = raw.matches("</tool_call>").count();
-    if open_count != close_count {
-        return Err("unbalanced <tool_call> tags".to_string());
-    }
-    if open_count > 0 {
-        let mut calls = Vec::with_capacity(open_count);
-        let mut rest = raw;
-        while let Some(start) = rest.find("<tool_call>") {
-            let after_open = &rest[start + "<tool_call>".len()..];
-            let Some(end) = after_open.find("</tool_call>") else {
+    extract_tool_calls_with_mode(raw, true)
+}
+
+fn extract_tool_calls_with_mode(
+    raw: &str,
+    allow_shorthand_object: bool,
+) -> Result<Vec<(String, Value)>, String> {
+    if let Some(first_open) = raw.find("<tool_call>") {
+        if raw[..first_open].contains("</tool_call>") {
+            return Err("unmatched </tool_call> before <tool_call>".to_string());
+        }
+        let mut calls = Vec::new();
+        let mut cur = &raw[first_open..];
+        while !cur.trim().is_empty() {
+            let trimmed = cur.trim_start();
+            let Some(after_open) = trimmed.strip_prefix("<tool_call>") else {
+                return Err("unexpected content after </tool_call> block".to_string());
+            };
+            let json_start = after_open.trim_start();
+            let mut stream = serde_json::Deserializer::from_str(json_start).into_iter::<Value>();
+            let Some(parsed_res) = stream.next() else {
+                return Err("empty <tool_call> block".to_string());
+            };
+            let parsed = parsed_res.map_err(|e| format!("invalid JSON inside <tool_call>: {e}"))?;
+            let consumed = stream.byte_offset();
+            let after_json = json_start[consumed..].trim_start();
+            let Some(rem) = after_json.strip_prefix("</tool_call>") else {
                 return Err("unclosed <tool_call> block".to_string());
             };
-            let body = after_open[..end].trim();
-            let parsed: Value = serde_json::from_str(body)
-                .map_err(|e| format!("invalid JSON inside <tool_call>: {e}"))?;
             calls.push(parse_single_tool_call_value(&parsed)?);
-            rest = &after_open[end + "</tool_call>".len()..];
+            cur = rem;
         }
         return Ok(calls);
     }
 
+    if raw.contains("</tool_call>") {
+        return Err("unmatched </tool_call> tag".to_string());
+    }
     let trimmed = raw.trim();
     if let Ok(val) = serde_json::from_str::<Value>(trimmed)
         && let Some(obj) = val.as_object()
@@ -416,7 +632,7 @@ pub fn extract_tool_calls_from_text(raw: &str) -> Result<Vec<(String, Value)>, S
         if let Some(arr) = obj.get("tool_calls").and_then(Value::as_array) {
             return arr.iter().map(parse_single_tool_call_value).collect();
         }
-        if obj.contains_key("name") && obj.contains_key("arguments") {
+        if allow_shorthand_object && obj.contains_key("name") && obj.contains_key("arguments") {
             return Ok(vec![parse_single_tool_call_value(&val)?]);
         }
     }
@@ -434,7 +650,8 @@ fn parse_single_tool_call_value(val: &Value) -> Result<(String, Value), String> 
     let Some(name) = func
         .get("name")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     else {
         return Err("tool call missing non-empty `name`".to_string());
     };
@@ -553,14 +770,17 @@ fn infer_draft_json_consensus(rec: &Map<String, Value>) -> Option<BTreeSet<Strin
         if matches!(draft.get("truncated"), Some(Value::Bool(true))) {
             continue;
         }
-        let Some(text) = draft.get("text").and_then(Value::as_str) else {
+        let Some(raw_text) = draft.get("text").and_then(Value::as_str) else {
             continue;
         };
-        if text.trim().is_empty() {
+        let Ok(text) = normalize_outer_thinking(raw_text) else {
+            continue;
+        };
+        if text.is_empty() {
             continue;
         }
         non_truncated += 1;
-        let obj_opt = match parse_strict_json_object(text) {
+        let obj_opt = match parse_strict_json_object(&text) {
             ParseJsonOutcome::StrictObject(m) => Some(m),
             ParseJsonOutcome::WrappedObject { object, .. } => Some(object),
             ParseJsonOutcome::Invalid { .. } => None,
@@ -585,10 +805,9 @@ fn infer_draft_json_consensus(rec: &Map<String, Value>) -> Option<BTreeSet<Strin
 /// [`OpenTrafficTurnSpec`].
 #[must_use]
 pub fn grade_open_traffic_candidate(spec: &OpenTrafficTurnSpec, raw_text: &str) -> GradeVerdict {
-    if has_unbalanced_think_tags(raw_text) {
+    let Ok(cleaned) = normalize_outer_thinking(raw_text) else {
         return GradeVerdict::default();
-    }
-    let cleaned = strip_thinking(raw_text);
+    };
     if cleaned.is_empty() {
         return GradeVerdict::default();
     }
@@ -610,18 +829,16 @@ pub fn grade_open_traffic_candidate(spec: &OpenTrafficTurnSpec, raw_text: &str) 
     grade_prose_candidate(&cleaned)
 }
 
-fn has_unbalanced_think_tags(raw: &str) -> bool {
-    let opens = raw.matches("<think>").count();
-    let closes = raw.matches("</think>").count();
-    if opens != closes {
-        return true;
-    }
-    let stripped = strip_thinking(raw);
-    stripped.contains("<think>") || stripped.contains("</think>")
-}
-
 fn grade_tool_candidate(spec: &OpenTrafficTurnSpec, cleaned: &str) -> Option<GradeVerdict> {
-    let Ok(calls) = extract_tool_calls_from_text(cleaned) else {
+    let explicit_json_response = spec.response_schema.is_some()
+        || (spec.require_json_object && spec.consensus_keys.is_none());
+    let allow_shorthand = !explicit_json_response
+        || matches!(
+            spec.tool_choice,
+            ToolChoicePolicy::Required | ToolChoicePolicy::Function(_)
+        );
+
+    let Ok(calls) = extract_tool_calls_with_mode(cleaned, allow_shorthand) else {
         return Some(GradeVerdict {
             score: 20,
             style_score: 20,
@@ -645,30 +862,30 @@ fn grade_tool_candidate(spec: &OpenTrafficTurnSpec, cleaned: &str) -> Option<Gra
         };
     }
 
+    if let ToolChoicePolicy::Function(expected) = &spec.tool_choice
+        && calls.iter().any(|(name, _)| name != expected)
+    {
+        return Some(GradeVerdict {
+            score: 40,
+            style_score: 40,
+            ..GradeVerdict::default()
+        });
+    }
+
     if spec.tools.is_empty() {
-        // Spontaneous `<tool_call>` with well-formed JSON object arguments when request tools were not logged.
         let all_obj = calls.iter().all(|(_, args)| args.is_object());
-        let rea = if all_obj { 60 } else { 0 };
+        let rea = if all_obj { 30 } else { 0 };
         return Some(GradeVerdict {
             score: 40 + rea,
             style_score: 40,
             reasoning_score: rea,
-            strict_pass: all_obj,
-            schema_exact: all_obj,
+            strict_pass: false,
+            schema_exact: false,
             grounding_violation: false,
         });
     }
 
     for (name, args) in &calls {
-        if let ToolChoicePolicy::Function(expected) = &spec.tool_choice
-            && name != expected
-        {
-            return Some(GradeVerdict {
-                score: 40,
-                style_score: 40,
-                ..GradeVerdict::default()
-            });
-        }
         let Some(param_schema) = spec.tools.get(name) else {
             return Some(GradeVerdict {
                 score: 40,
@@ -742,13 +959,6 @@ fn grade_json_object_candidate(
         ParseJsonOutcome::WrappedObject { object, .. } => (20_u32, object),
         ParseJsonOutcome::Invalid { .. } => return GradeVerdict::default(),
     };
-    if obj.is_empty() {
-        return GradeVerdict {
-            score: style,
-            style_score: style,
-            ..GradeVerdict::default()
-        };
-    }
     let keys_ok = consensus_keys.is_none_or(|req| req.iter().all(|k| obj.contains_key(k)));
     let rea = if keys_ok { 60 } else { 20 };
     let score = style + rea;

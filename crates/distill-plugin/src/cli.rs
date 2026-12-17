@@ -116,9 +116,9 @@ pub enum Command {
         /// One or more `#3298` `moa-turns.jsonl` capture files.
         #[arg(long = "capture", required = true, num_args = 1..)]
         captures: Vec<PathBuf>,
-        /// Benchmark task JSONL suite used for rubric verification and leak blocking.
-        #[arg(long, default_value = "benchmarks/gate0/prompts/fleet_sql_tasks.jsonl")]
-        tasks: PathBuf,
+        /// Benchmark task JSONL suite used for rubric verification and leak blocking (defaults to `benchmarks/gate0/prompts/fleet_sql_tasks.jsonl` when `--open-traffic` is omitted).
+        #[arg(long)]
+        tasks: Option<PathBuf>,
         /// Destination directory for `train_sft.jsonl`, `train_dpo.jsonl`, and `manifest.json`.
         #[arg(long, default_value = "data/prepared")]
         out_dir: PathBuf,

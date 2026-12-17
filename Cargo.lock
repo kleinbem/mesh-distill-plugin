@@ -277,6 +277,7 @@ version = "0.2.0"
 dependencies = [
  "distill-core",
  "distill-verify",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

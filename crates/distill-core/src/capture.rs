@@ -12,7 +12,8 @@ use thiserror::Error;
 use crate::manifest::PrepareManifest;
 use crate::schema::{
     ChatMessage, ParseJsonOutcome, SchemaError, Task, TaskSpec, index_tasks_by_prompt, load_tasks,
-    normalize_prompt, parse_strict_json_object, strip_thinking,
+    normalize_outer_thinking, normalize_prompt, parse_strict_json_object, strip_outer_thinking,
+    strip_thinking,
 };
 
 /// Errors produced during `#3298` capture dataset preparation.
@@ -788,19 +789,7 @@ fn write_prepared_outputs(
     Ok(())
 }
 
-fn extract_final_assistant_text(final_obj: &Map<String, Value>) -> Option<String> {
-    if let Some(content) = final_obj
-        .get("content")
-        .and_then(Value::as_str)
-        .map(strip_thinking)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(content);
-    }
-    let tool_calls = final_obj.get("tool_calls").and_then(Value::as_array)?;
-    if tool_calls.is_empty() {
-        return None;
-    }
+fn format_final_tool_calls(tool_calls: &[Value]) -> Option<String> {
     let mut blocks = Vec::with_capacity(tool_calls.len());
     for tc in tool_calls {
         let obj = tc.as_object()?;
@@ -828,6 +817,29 @@ fn extract_final_assistant_text(final_obj: &Map<String, Value>) -> Option<String
     Some(blocks.join("\n"))
 }
 
+fn extract_final_assistant_text(final_obj: &Map<String, Value>) -> Option<String> {
+    let cleaned_content = match final_obj.get("content") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let stripped = normalize_outer_thinking(raw).ok()?;
+            (!stripped.is_empty()).then_some(stripped)
+        }
+        Some(_) => return None,
+    };
+    let formatted_calls = match final_obj.get("tool_calls") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) if arr.is_empty() => None,
+        Some(Value::Array(arr)) => Some(format_final_tool_calls(arr)?),
+        Some(_) => return None,
+    };
+    match (cleaned_content, formatted_calls) {
+        (Some(text), Some(calls)) => Some(format!("{text}\n{calls}")),
+        (Some(text), None) => Some(text),
+        (None, Some(calls)) => Some(calls),
+        (None, None) => None,
+    }
+}
+
 fn is_final_truncated(rec: &Map<String, Value>, final_obj: &Map<String, Value>) -> bool {
     let top_len = rec.get("finish_reason").and_then(Value::as_str) == Some("length");
     let msg_len = final_obj.get("finish_reason").and_then(Value::as_str) == Some("length");
@@ -842,7 +854,14 @@ fn canonicalize_open_candidate<F>(
 where
     F: FnMut(&Map<String, Value>, &str) -> GradeVerdict,
 {
-    let cleaned = strip_thinking(raw_text);
+    let Ok(cleaned) = normalize_outer_thinking(raw_text) else {
+        let zero = GradeVerdict::default();
+        return GradeCandidate {
+            text: raw_text.trim().to_string(),
+            verdict: zero,
+            original_verdict: zero,
+        };
+    };
     let verdict = evaluate_fn(rec, &cleaned);
     if verdict.strict_pass || verdict.grounding_violation {
         return GradeCandidate {
@@ -933,16 +952,15 @@ where
         if is_draft_truncated(draft_obj) {
             continue;
         }
-        let draft_text = strip_thinking(
-            draft_obj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        );
+        let draft_raw = draft_obj
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let draft_text = strip_outer_thinking(draft_raw);
         if draft_text.is_empty() || draft_text == chosen_text {
             continue;
         }
-        let cand = canonicalize_open_candidate(rec, &draft_text, evaluate_fn);
+        let cand = canonicalize_open_candidate(rec, draft_raw, evaluate_fn);
         if cand.text == chosen_text {
             continue;
         }
@@ -1097,11 +1115,16 @@ impl PrepAccumulator {
             return;
         };
 
-        let synthetic_id = format!(
-            "open-{}",
-            &crate::manifest::sha256_bytes(norm.as_bytes())[..12]
-        );
         let prompt_messages = parse_prompt_messages(raw_messages);
+        let contract_bytes = serde_json::to_vec(&serde_json::json!({
+            "messages": &prompt_messages,
+            "tools": rec.get("tools").unwrap_or(&Value::Null),
+            "tool_choice": rec.get("tool_choice").unwrap_or(&Value::Null),
+            "response_format": rec.get("response_format").unwrap_or(&Value::Null),
+        }))
+        .unwrap_or_else(|_| norm.as_bytes().to_vec());
+        let dedup_key = crate::manifest::sha256_bytes(&contract_bytes);
+        let synthetic_id = format!("open-{}", &dedup_key[..12]);
         let mut sft_messages = prompt_messages.clone();
         let min_score_for_dpo = match options.verification {
             VerificationMode::RequireScore { min_score } => min_score,
@@ -1137,7 +1160,7 @@ impl PrepAccumulator {
         );
         new_meta.task_id = Some(synthetic_id);
         new_meta.split = Some("open_traffic".to_string());
-        self.store_or_upgrade(norm, new_sft, new_meta, dpo_pair, stats);
+        self.store_or_upgrade(dedup_key, new_sft, new_meta, dpo_pair, stats);
     }
 }
 

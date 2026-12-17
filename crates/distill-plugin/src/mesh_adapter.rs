@@ -148,8 +148,6 @@ struct PlanJobOpArgs {
     #[serde(default)]
     export_gguf: bool,
     #[serde(default)]
-    skippy_quantize_bin: Option<String>,
-    #[serde(default)]
     promote_base_report_path: Option<String>,
     #[serde(default)]
     promote_tuned_report_path: Option<String>,
@@ -432,8 +430,7 @@ fn register_prepare_op(router: &mut OperationRouter) {
                 let tasks_path = args
                     .tasks_path
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .map(PathBuf::from);
                 let holdout_path = match args.holdout_tasks_path.as_deref() {
                     Some(raw) if raw.trim().is_empty() => {
@@ -563,7 +560,7 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
                     spec.lora_alpha = args.lora_alpha;
                     spec.post_train = build_post_train_pipeline(PostTrainOptions {
                         export_gguf: args.export_gguf,
-                        skippy_quantize_bin: args.skippy_quantize_bin.map(PathBuf::from),
+                        skippy_quantize_bin: None,
                         promote_base_report: args.promote_base_report_path.map(PathBuf::from),
                         promote_tuned_report: args.promote_tuned_report_path.map(PathBuf::from),
                         promote_eval_url: args.promote_eval_base_url,

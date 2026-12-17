@@ -126,7 +126,7 @@ def select_mlx_profile(
     }
 
 
-def stage_mlx_chat_dataset(sft_jsonl: Path, data_dir: Path) -> int:
+def stage_mlx_chat_dataset(sft_jsonl: Path, data_dir: Path) -> tuple[int, int]:
     """Split `train_sft.jsonl` (`{"messages": ...}`) into MLX `train.jsonl` + `valid.jsonl`."""
     rows: list[str] = []
     with sft_jsonl.open("r", encoding="utf-8") as fh:
@@ -160,10 +160,10 @@ def stage_mlx_chat_dataset(sft_jsonl: Path, data_dir: Path) -> int:
     (data_dir / "valid.jsonl").write_text(
         "\n".join(valid_rows) + "\n", encoding="utf-8"
     )
-    return len(train_rows)
+    return len(train_rows), len(valid_rows)
 
 
-def stage_dpo_chosen_dataset(dpo_jsonl: Path, data_dir: Path) -> int:
+def stage_dpo_chosen_dataset(dpo_jsonl: Path, data_dir: Path) -> tuple[int, int]:
     """Stage verified `#3298` DPO winners as low-LR adapter continuation rows for `mlx_lm`."""
     rows: list[str] = []
     with dpo_jsonl.open("r", encoding="utf-8") as fh:
@@ -184,7 +184,7 @@ def stage_dpo_chosen_dataset(dpo_jsonl: Path, data_dir: Path) -> int:
                 msgs = [*prompt_msgs, {"role": "assistant", "content": chosen}]
                 rows.append(json.dumps({"messages": msgs}, ensure_ascii=False))
     if not rows:
-        return 0
+        return 0, 0
 
     data_dir.mkdir(parents=True, exist_ok=True)
     valid_rows = [rows[-1]] if len(rows) <= 2 else rows[-max(1, len(rows) // 20) :]
@@ -195,7 +195,7 @@ def stage_dpo_chosen_dataset(dpo_jsonl: Path, data_dir: Path) -> int:
     (data_dir / "valid.jsonl").write_text(
         "\n".join(valid_rows) + "\n", encoding="utf-8"
     )
-    return len(train_rows)
+    return len(train_rows), len(valid_rows)
 
 
 def build_mlx_lora_config(
@@ -204,6 +204,7 @@ def build_mlx_lora_config(
     data_dir: Path,
     adapter_dir: Path,
     train_examples: int,
+    valid_examples: int | None = None,
     epochs: int,
     learning_rate: float,
     lora_r: int,
@@ -212,7 +213,10 @@ def build_mlx_lora_config(
     resume_adapter_file: Path | None = None,
 ) -> dict[str, Any]:
     """Build a YAML-1.2-compatible JSON config dictionary for `mlx_lm` LoRA training."""
-    batch_size = int(profile["batch_size"])
+    val_count = train_examples if valid_examples is None else valid_examples
+    smaller_split = max(1, min(train_examples, val_count))
+    batch_size = max(1, min(int(profile["batch_size"]), smaller_split))
+    val_batches = min(4, max(1, val_count // batch_size))
     iters = max(4, math.ceil((train_examples * max(1, epochs)) / max(1, batch_size)))
     scale = round(float(lora_alpha) / float(max(1, lora_r)), 4)
     cfg: dict[str, Any] = {
@@ -224,7 +228,7 @@ def build_mlx_lora_config(
         "num_layers": int(profile["num_layers"]),
         "batch_size": batch_size,
         "iters": iters,
-        "val_batches": 4,
+        "val_batches": val_batches,
         "learning_rate": float(learning_rate),
         "steps_per_report": 5,
         "steps_per_eval": max(10, iters),
@@ -312,13 +316,14 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
         if sft_adapter.exists():
             shutil.rmtree(sft_adapter)
         sft_data_dir = sft_dir / "mlx_data"
-        train_count = stage_mlx_chat_dataset(sft_path, sft_data_dir)
+        train_count, valid_count = stage_mlx_chat_dataset(sft_path, sft_data_dir)
         sft_adapter.mkdir(parents=True, exist_ok=True)
         cfg = build_mlx_lora_config(
             base_model=base_model,
             data_dir=sft_data_dir,
             adapter_dir=sft_adapter,
             train_examples=train_count,
+            valid_examples=valid_count,
             epochs=int(spec["sft_epochs"]),
             learning_rate=float(spec["learning_rate"]),
             lora_r=int(spec["lora_r"]),
@@ -366,7 +371,9 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                 if dpo_adapter.exists():
                     shutil.rmtree(dpo_adapter)
                 dpo_data_dir = dpo_dir / "mlx_data"
-                pair_count = stage_dpo_chosen_dataset(dpo_path, dpo_data_dir)
+                pair_count, dpo_val_count = stage_dpo_chosen_dataset(
+                    dpo_path, dpo_data_dir
+                )
                 if pair_count > 0:
                     dpo_adapter.mkdir(parents=True, exist_ok=True)
                     resume_weights = adapter_resume_path(sft_adapter)
@@ -375,6 +382,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                         data_dir=dpo_data_dir,
                         adapter_dir=dpo_adapter,
                         train_examples=pair_count,
+                        valid_examples=dpo_val_count,
                         epochs=int(spec["dpo_epochs"]),
                         learning_rate=float(spec["dpo_learning_rate"]),
                         lora_r=int(spec["lora_r"]),
@@ -410,6 +418,15 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
     fuse_rc = run_mlx_fuse(base_model, final_adapter, fused_dir)
     if fuse_rc != 0:
         raise RuntimeError(f"mlx_lm fuse exited with {fuse_rc}")
+    export_dir = out_dir / "export"
+    export_dir.mkdir(parents=True, exist_ok=True)
+    sel_tmp = export_dir / f".selected_adapter.{os.getpid()}.tmp"
+    sel_tmp.write_text(
+        json.dumps({"job_id": job_id, "adapter_dir": str(final_adapter)}, indent=2)
+        + "\n",
+        encoding="utf-8",
+    )
+    sel_tmp.replace(export_dir / "selected_adapter.json")
 
 
 def adapter_resume_path(adapter_dir: Path) -> Path | None:

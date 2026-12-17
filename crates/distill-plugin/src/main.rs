@@ -279,13 +279,15 @@ fn cmd_promote(
     Ok(())
 }
 
+const DEFAULT_TASKS_PATH: &str = "benchmarks/gate0/prompts/fleet_sql_tasks.jsonl";
+
 #[expect(
     clippy::too_many_arguments,
     reason = "CLI subcommand handler directly receives parsed options from clap"
 )]
 fn cmd_prepare(
     captures: &[std::path::PathBuf],
-    tasks: &Path,
+    tasks: Option<&Path>,
     out_dir: &Path,
     min_drafts: usize,
     min_score: u32,
@@ -294,6 +296,11 @@ fn cmd_prepare(
     open_traffic: bool,
     holdout_tasks: Option<&Path>,
 ) -> Result<()> {
+    if open_traffic && tasks.is_some() {
+        bail!(
+            "--tasks cannot be combined with --open-traffic; pass --holdout-tasks to block held-out evaluation prompts"
+        );
+    }
     if !open_traffic && holdout_tasks.is_some() {
         bail!("--holdout-tasks requires --open-traffic");
     }
@@ -316,7 +323,8 @@ fn cmd_prepare(
             grade_open_traffic_candidate(&spec, raw)
         })?
     } else {
-        prepare_dataset(captures, tasks, out_dir, &opts, grade_verdict)?
+        let resolved_tasks = tasks.unwrap_or_else(|| Path::new(DEFAULT_TASKS_PATH));
+        prepare_dataset(captures, resolved_tasks, out_dir, &opts, grade_verdict)?
     };
     println!("{}", serde_json::to_string_pretty(&manifest.stats)?);
     Ok(())
@@ -399,7 +407,7 @@ fn main() -> Result<()> {
             holdout_tasks,
         }) => cmd_prepare(
             &captures,
-            &tasks,
+            tasks.as_deref(),
             &out_dir,
             min_drafts,
             min_score,

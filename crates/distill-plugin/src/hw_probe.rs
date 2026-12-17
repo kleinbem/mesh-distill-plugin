@@ -296,7 +296,7 @@ pub fn run_preflight(mesh_llm_bin: &str, worker_python: &str) -> PreflightReport
     if gpus.is_empty() {
         gpus = probe_apple_silicon_gpus(mem_total_mib);
     }
-    let mlx_lm_found = run_probe_stdout(worker_python, &["-c", "import mlx_lm; print('ok')"])
+    let mlx_lm_found = run_probe_stdout(worker_python, &["-I", "-c", "import mlx_lm; print('ok')"])
         .is_some_and(|out| out.trim() == "ok");
 
     PreflightReport {

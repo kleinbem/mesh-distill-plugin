@@ -3,8 +3,12 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use distill_core::{hash_directory, sha256_file};
 use distill_verify::{Decision, GoNoGoVerdict};
@@ -72,6 +76,20 @@ pub enum ExportError {
     /// Base and tuned evaluation reports did not cover the same benchmark task cohort or content.
     #[error("evaluation report cohort mismatch: {0}")]
     CohortMismatch(String),
+    /// Export or quantization subprocess was cancelled by the operator or supervisor shutdown.
+    #[error("export command `{program}` cancelled")]
+    Cancelled {
+        /// Cancelled binary path or name.
+        program: String,
+    },
+    /// Export or quantization subprocess exceeded its step deadline.
+    #[error("export command `{program}` timed out after {timeout:?}")]
+    TimedOut {
+        /// Timed-out binary path or name.
+        program: String,
+        /// Configured step deadline.
+        timeout: Duration,
+    },
 }
 
 /// Parsed 24-byte GGUF binary header summary (`"GGUF"` magic + version + counts).
@@ -658,17 +676,80 @@ pub fn build_export_plan(
     }
 }
 
-fn run_argv(argv: &[String]) -> Result<(), ExportError> {
+fn terminate_export_child(mut child: std::process::Child) {
+    let pid = child.id();
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(pid)
+        && pgid > 1
+    {
+        // SAFETY: `child` was spawned with `process_group(0)`, so `-pgid` signals its dedicated group.
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_argv_bounded(
+    argv: &[String],
+    timeout: Duration,
+    cancel_flag: &AtomicBool,
+) -> Result<(), ExportError> {
     let Some((program, cmd_args)) = argv.split_first() else {
         return Ok(());
     };
-    let status = Command::new(program)
-        .args(cmd_args)
-        .status()
-        .map_err(|source| ExportError::Io {
-            path: program.clone(),
-            source,
-        })?;
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(ExportError::Cancelled {
+            program: program.clone(),
+        });
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(cmd_args).stdin(Stdio::null());
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|source| ExportError::Io {
+        path: program.clone(),
+        source,
+    })?;
+    let start = Instant::now();
+    let status = loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            terminate_export_child(child);
+            return Err(ExportError::Cancelled {
+                program: program.clone(),
+            });
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() >= timeout => {
+                terminate_export_child(child);
+                return Err(ExportError::TimedOut {
+                    program: program.clone(),
+                    timeout,
+                });
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(source) => {
+                terminate_export_child(child);
+                return Err(ExportError::Io {
+                    path: program.clone(),
+                    source,
+                });
+            }
+        }
+    };
     if !status.success() {
         return Err(ExportError::CommandFailed {
             program: program.clone(),
@@ -743,6 +824,21 @@ fn rewrite_arg_paths(argv: &[String], replacements: &[(&Path, &Path)]) -> Vec<St
 ///
 /// Returns [`ExportError`] if conversion/quantization fails or manifest writing fails.
 pub fn execute_quantize_plan(plan: &ExportPlan) -> Result<ArtifactManifest, ExportError> {
+    let never_cancel = AtomicBool::new(false);
+    execute_quantize_plan_cancellable(plan, Duration::from_secs(3600), &never_cancel)
+}
+
+/// Run the BF16 conversion + quantization steps in `plan` with per-step process-group timeout and
+/// cooperative cancellation, cleaning up staged files on interruption.
+///
+/// # Errors
+///
+/// Returns [`ExportError`] if conversion/quantization fails, times out, is cancelled, or manifest writing fails.
+pub fn execute_quantize_plan_cancellable(
+    plan: &ExportPlan,
+    step_timeout: Duration,
+    cancel_flag: &AtomicBool,
+) -> Result<ArtifactManifest, ExportError> {
     reject_symlinks_in_dir(&plan.adapter_dir)?;
     reject_symlinks_in_dir(&plan.fused_safetensors_dir)?;
     if let Some(parent) = plan.bf16_gguf.parent() {
@@ -775,9 +871,9 @@ pub fn execute_quantize_plan(plan: &ExportPlan) -> Result<ArtifactManifest, Expo
     let staged_convert = rewrite_arg_paths(&plan.convert_cmd, &replacements);
     let staged_quantize = rewrite_arg_paths(&plan.quantize_cmd, &replacements);
 
-    if let Err(err) = run_argv(&staged_convert)
+    if let Err(err) = run_argv_bounded(&staged_convert, step_timeout, cancel_flag)
         .and_then(|()| verify_gguf_header(&staged_bf16).map(|_| ()))
-        .and_then(|()| run_argv(&staged_quantize))
+        .and_then(|()| run_argv_bounded(&staged_quantize, step_timeout, cancel_flag))
         .and_then(|()| verify_gguf_header(&staged_quant).map(|_| ()))
     {
         cleanup_staged();

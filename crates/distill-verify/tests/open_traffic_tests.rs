@@ -70,6 +70,27 @@ fn json_schema_validator_handles_refs_combinators_tuples_patterns_and_recursion_
     let cyclic = json!({ "$ref": "#" });
     let err = validate_json_schema(&json!(1), &cyclic).expect_err("cyclic $ref must fail safely");
     assert!(err.contains("recursion depth"));
+    for wrapped_cyclic in [
+        json!({ "not": { "$ref": "#" } }),
+        json!({ "anyOf": [{ "$ref": "#" }, { "type": "integer" }] }),
+        json!({ "oneOf": [{ "$ref": "#" }, { "type": "integer" }] }),
+    ] {
+        assert!(
+            validate_json_schema(&json!(1), &wrapped_cyclic).is_err(),
+            "combinator must propagate schema eval error: {wrapped_cyclic}"
+        );
+    }
+
+    let draft7_tuple = json!({
+        "type": "array",
+        "items": [{ "type": "string" }, { "type": "integer", "maximum": 9_007_199_254_740_992_i64 }],
+        "additionalItems": false
+    });
+    assert!(validate_json_schema(&json!(["ok", 9_007_199_254_740_992_i64]), &draft7_tuple).is_ok());
+    assert!(
+        validate_json_schema(&json!(["ok", 9_007_199_254_740_993_i64]), &draft7_tuple).is_err()
+    );
+    assert!(validate_json_schema(&json!(["ok", 1, "extra"]), &draft7_tuple).is_err());
 }
 
 #[test]
@@ -144,6 +165,74 @@ fn open_traffic_grades_openai_tool_calls_response_schemas_and_draft_consensus() 
         grade_open_traffic_candidate(&c_spec, "<think>unclosed thought").score,
         0
     );
+    assert_open_traffic_edge_contracts(&tool_turn);
+}
+
+fn assert_open_traffic_edge_contracts(tool_turn: &Value) {
+    let explicit_obj_turn = json!({ "response_format": { "type": "json_object" } });
+    let explicit_obj_spec =
+        infer_open_traffic_spec(explicit_obj_turn.as_object().expect("json_object map"));
+    assert_eq!(
+        grade_open_traffic_candidate(&explicit_obj_spec, "{}").score,
+        100
+    );
+
+    let literal_close_in_arg =
+        "<tool_call>{\"name\":\"echo\",\"arguments\":{\"xml\":\"</tool_call>\"}}</tool_call>";
+    assert_eq!(
+        extract_tool_calls_from_text(literal_close_in_arg)
+            .expect("delimiter inside JSON string")
+            .len(),
+        1
+    );
+
+    let schema_with_name_args = json!({
+        "tools": tool_turn["tools"],
+        "tool_choice": "auto",
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "schema": {
+                    "type": "object",
+                    "required": ["name", "arguments"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "arguments": { "type": "array" }
+                    }
+                }
+            }
+        }
+    });
+    let name_args_spec =
+        infer_open_traffic_spec(schema_with_name_args.as_object().expect("name_args map"));
+    assert_eq!(
+        grade_open_traffic_candidate(
+            &name_args_spec,
+            "<think>plan</think>{\"name\":\"<think>Ada</think>\",\"arguments\":[]}"
+        )
+        .score,
+        100
+    );
+
+    let pinned_no_tools = json!({
+        "tool_choice": { "type": "function", "function": { "name": "lookup_weather" } }
+    });
+    let pinned_spec =
+        infer_open_traffic_spec(pinned_no_tools.as_object().expect("pinned_no_tools"));
+    assert_eq!(
+        grade_open_traffic_candidate(
+            &pinned_spec,
+            "<tool_call>{\"name\":\"wrong_fn\",\"arguments\":{\"city\":\"Dublin\"}}</tool_call>"
+        )
+        .score,
+        40
+    );
+    let unverified_match = grade_open_traffic_candidate(
+        &pinned_spec,
+        "<tool_call>{\"name\":\"lookup_weather\",\"arguments\":{\"city\":\"Dublin\"}}</tool_call>",
+    );
+    assert_eq!(unverified_match.score, 70);
+    assert!(!unverified_match.strict_pass);
 }
 
 fn sample_open_traffic_rows() -> Vec<Value> {
@@ -170,7 +259,7 @@ fn sample_open_traffic_rows() -> Vec<Value> {
             ],
             "final": {
                 "role": "assistant",
-                "content": null,
+                "content": "<think>checking systemd</think>Restarting the unit now.",
                 "tool_calls": [{
                     "type": "function",
                     "function": { "name": "restart_unit", "arguments": "{\"unit\":\"mesh-llm.service\"}" }
@@ -185,18 +274,36 @@ fn sample_open_traffic_rows() -> Vec<Value> {
                 "json_schema": {
                     "schema": {
                         "type": "object",
-                        "required": ["verdict"],
+                        "required": ["verdict", "note"],
                         "additionalProperties": false,
-                        "properties": { "verdict": { "enum": ["GO", "NO-GO"] } }
+                        "properties": {
+                            "verdict": { "enum": ["GO", "NO-GO"] },
+                            "note": { "type": "string" }
+                        }
                     }
                 }
             },
-            "messages": [{"role": "user", "content": "Return the gate verdict"}],
+            "messages": [
+                {"role": "system", "content": "Context A"},
+                {"role": "user", "content": "Return the gate verdict"}
+            ],
             "drafts": [
-                {"model": "w-good", "truncated": false, "text": "```json\n{\"verdict\":\"GO\"}\n```"},
-                {"model": "w-bad", "truncated": false, "text": "{\"verdict\":\"MAYBE\"}"}
+                {"model": "w-good", "truncated": false, "text": "<think>drafting</think>```json\n{\"verdict\":\"GO\",\"note\":\"<think>literal</think>\"}\n```"},
+                {"model": "w-bad", "truncated": false, "text": "{\"verdict\":\"MAYBE\",\"note\":\"x\"}"}
             ],
             "final": {"role": "assistant", "content": "{\"verdict\":\"GO\""}
+        }),
+        json!({
+            "synthesized": true,
+            "messages": [
+                {"role": "system", "content": "Context B"},
+                {"role": "user", "content": "Return the gate verdict"}
+            ],
+            "drafts": [
+                {"model": "w1", "text": "Gate passed cleanly."},
+                {"model": "w2", "text": "```broken fence"}
+            ],
+            "final": {"role": "assistant", "content": "Gate passed cleanly."}
         }),
         json!({
             "synthesized": true,
@@ -246,9 +353,9 @@ fn prepare_open_traffic_dataset_rescues_verified_drafts_mines_dpo_and_blocks_hol
     )
     .expect("prepare open traffic");
 
-    assert_eq!(manifest.stats.kept_examples, 2);
+    assert_eq!(manifest.stats.kept_examples, 3);
     assert_eq!(manifest.stats.kept_recovered_drafts, 1);
-    assert_eq!(manifest.stats.kept_dpo_pairs, 2);
+    assert_eq!(manifest.stats.kept_dpo_pairs, 3);
     assert_eq!(manifest.stats.skipped_eval_or_control_leak, 1);
 
     let sft_lines = fs::read_to_string(out_dir.join("train_sft.jsonl")).expect("read sft");
@@ -256,14 +363,13 @@ fn prepare_open_traffic_dataset_rescues_verified_drafts_mines_dpo_and_blocks_hol
         .lines()
         .map(|l| serde_json::from_str(l).expect("parse sft"))
         .collect();
-    assert!(
-        parsed_sft[0]["messages"][1]["content"]
-            .as_str()
-            .expect("tool content")
-            .contains("<tool_call>")
-    );
+    let first_assistant = parsed_sft[0]["messages"][1]["content"]
+        .as_str()
+        .expect("tool content");
+    assert!(first_assistant.contains("Restarting the unit now."));
+    assert!(first_assistant.contains("<tool_call>"));
     assert_eq!(
-        parsed_sft[1]["messages"][1]["content"],
-        "{\"verdict\":\"GO\"}"
+        parsed_sft[1]["messages"][2]["content"],
+        "{\"verdict\":\"GO\",\"note\":\"<think>literal</think>\"}"
     );
 }

@@ -12,12 +12,12 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use distill_core::{JobPhase, JobSpec, JobStore, Split};
+use distill_core::{JobId, JobPhase, JobSpec, JobStore, Split, sha256_file};
 use distill_export::PromotedSlot;
 use mesh_distill::cli::{DEFAULT_WORKER_PYTHON, DEFAULT_WORKER_SCRIPT};
 use mesh_distill::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
 use mesh_distill::mesh_adapter::build_manifest;
-use mesh_distill::post_train::{PostTrainOptions, build_post_train_pipeline};
+use mesh_distill::post_train::{PostTrainOptions, build_post_train_pipeline, candidate_quant_stem};
 use mesh_distill::supervisor::{PreemptPolicy, TrainerSupervisor};
 use mesh_llm_plugin::{
     LocalStream, PROTOCOL_VERSION, bind_side_stream, host_capabilities, proto, read_envelope,
@@ -81,6 +81,7 @@ static PYTHON_BIN: LazyLock<PathBuf> = LazyLock::new(|| {
         let exts: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &[""] };
         for base in candidates {
             for dir in &dirs {
+                // Windows Store App Execution Aliases under WindowsApps exit non-zero or launch the Store UI (python/cpython#85501).
                 if cfg!(windows)
                     && dir
                         .to_string_lossy()
@@ -290,7 +291,10 @@ async fn read_full_http_request(stream: &mut tokio::net::TcpStream) -> Option<St
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-async fn spawn_mock_eval_server(pass_eval: bool) -> (String, tokio::task::JoinHandle<()>) {
+async fn spawn_mock_eval_server(
+    pass_eval: bool,
+    served_model_id: String,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind eval server");
@@ -303,21 +307,30 @@ async fn spawn_mock_eval_server(pass_eval: bool) -> (String, tokio::task::JoinHa
             let Some(req_text) = read_full_http_request(&mut stream).await else {
                 continue;
             };
-            let is_control = req_text.contains("Raft log replication");
-            let content = if is_control {
-                "Raft replicates an ordered log across a quorum of nodes."
-            } else if pass_eval {
-                "{\"kind\":\"sql\",\"solution\":\"SELECT ok FROM nodes;\",\"why\":\"Select ok column from nodes.\"}"
+            let body = if req_text.starts_with("GET /v1/models ") {
+                serde_json::to_string(&json!({
+                    "object": "list",
+                    "data": [{ "id": served_model_id, "object": "model" }]
+                }))
+                .expect("serialize mock models list")
             } else {
-                "{\"kind\":\"sql\",\"solution\":\"SELECT 99 AS ok;\",\"why\":\"Hardcoded wrong query.\"}"
+                let is_control = req_text.contains("Raft log replication");
+                let content = if is_control {
+                    "Raft replicates an ordered log across a quorum of nodes."
+                } else if pass_eval {
+                    "{\"kind\":\"sql\",\"solution\":\"SELECT ok FROM nodes;\",\"why\":\"Select ok column from nodes.\"}"
+                } else {
+                    "{\"kind\":\"sql\",\"solution\":\"SELECT 99 AS ok;\",\"why\":\"Hardcoded wrong query.\"}"
+                };
+                serde_json::to_string(&json!({
+                    "model": served_model_id,
+                    "choices": [{
+                        "message": { "role": "assistant", "content": content },
+                        "finish_reason": "stop"
+                    }]
+                }))
+                .expect("serialize mock completion")
             };
-            let body = serde_json::to_string(&json!({
-                "choices": [{
-                    "message": { "role": "assistant", "content": content },
-                    "finish_reason": "stop"
-                }]
-            }))
-            .expect("serialize mock completion");
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -582,9 +595,9 @@ async fn post_train_quantizes_grades_live_endpoint_and_promotes_or_rejects() -> 
     let mock_quantize = write_mock_skippy_quantize(dir.path());
     let (worker_script, tasks_path) = write_export_worker_and_tasks(dir.path())?;
 
-    let (fail_url, fail_srv) = spawn_mock_eval_server(false).await;
+    let (base_url, base_srv) = spawn_mock_eval_server(false, "Qwen/Qwen3-4B".to_string()).await;
     let base_report_path = dir.path().join("base-report.json");
-    write_baseline_eval_report(&fail_url, &tasks_path, &base_report_path).await?;
+    write_baseline_eval_report(&base_url, &tasks_path, &base_report_path).await?;
 
     let sup = TrainerSupervisor::new(
         store.clone(),
@@ -593,59 +606,97 @@ async fn post_train_quantizes_grades_live_endpoint_and_promotes_or_rejects() -> 
         PreemptPolicy::AllowConcurrent,
     );
 
-    let reject_slot = dir.path().join("slot-reject");
-    let mut reject_spec = JobSpec::new(
+    // 1. Endpoint serving wrong/stale model ID must be rejected as Failed (not promoted!).
+    let promote_slot = dir.path().join("slot-shared");
+    let shared_out = dir.path().join("out-shared");
+    let mut stale_spec = JobSpec::new(
         "Qwen/Qwen3-4B".to_string(),
         dir.path().join("sft.jsonl"),
-        dir.path().join("out-reject"),
+        shared_out.clone(),
     );
-    reject_spec.post_train = build_post_train_pipeline(PostTrainOptions {
+    stale_spec.post_train = build_post_train_pipeline(PostTrainOptions {
         export_gguf: true,
         skippy_quantize_bin: Some(mock_quantize.clone()),
         promote_base_report: Some(base_report_path.clone()),
         promote_tuned_report: None,
-        promote_eval_url: Some(fail_url),
+        promote_eval_url: Some(base_url),
         promote_tasks: Some(tasks_path.clone()),
-        promote_slot_dir: Some(reject_slot.clone()),
+        promote_slot_dir: Some(promote_slot.clone()),
     })?;
-    let reject_job = store.plan(reject_spec)?;
+    let stale_job = store.plan(stale_spec)?;
+    sup.start_job(&stale_job.id).await?;
+    let settled_stale = sup.wait_until_settled(&stale_job.id).await?;
+    base_srv.abort();
+    assert_eq!(settled_stale.phase, JobPhase::Failed);
+    assert!(!promote_slot.join("active.json").exists());
+
+    // 2. Endpoint confirming candidate GGUF stem + passing GO -> Succeeded + active.json!
+    let go_id = JobId::try_new("job-go-live")?;
+    let mut spec_go = JobSpec::new(
+        "Qwen/Qwen3-4B".to_string(),
+        dir.path().join("sft.jsonl"),
+        shared_out.clone(),
+    );
+    let (url_go, srv_go) =
+        spawn_mock_eval_server(true, candidate_quant_stem(&go_id, &spec_go)).await;
+    spec_go.post_train = build_post_train_pipeline(PostTrainOptions {
+        export_gguf: true,
+        skippy_quantize_bin: Some(mock_quantize.clone()),
+        promote_base_report: Some(base_report_path.clone()),
+        promote_tuned_report: None,
+        promote_eval_url: Some(url_go),
+        promote_tasks: Some(tasks_path.clone()),
+        promote_slot_dir: Some(promote_slot.clone()),
+    })?;
+    let job_go = store.plan_with_id(go_id, spec_go)?;
+    sup.start_job(&job_go.id).await?;
+
+    // Quiet-host check: poll store.load directly without calling sup.status() or wait_until_settled!
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let settled_go = loop {
+        let rec = store.load(&job_go.id)?;
+        if rec.phase.is_terminal() {
+            break rec;
+        }
+        assert!(Instant::now() < deadline, "quiet-host post_train timed out");
+        sleep(Duration::from_millis(50)).await;
+    };
+    srv_go.abort();
+    assert_eq!(settled_go.phase, JobPhase::Succeeded);
+    let promoted_gguf = settled_go
+        .promoted_gguf_path
+        .expect("promoted_gguf_path recorded on Succeeded job");
+    let approved_sha = sha256_file(&promoted_gguf)?;
+
+    // 3. Second job in the SAME shared_out dir returning NO-GO must NOT overwrite job_go's GGUF!
+    let reject_id = JobId::try_new("job-reject-live")?;
+    let (fail_url, fail_srv) =
+        spawn_mock_eval_server(false, candidate_quant_stem(&reject_id, &job_go.spec)).await;
+    let mut reject_spec = JobSpec::new(
+        "Qwen/Qwen3-4B".to_string(),
+        dir.path().join("sft.jsonl"),
+        shared_out,
+    );
+    reject_spec.post_train = build_post_train_pipeline(PostTrainOptions {
+        export_gguf: true,
+        skippy_quantize_bin: Some(mock_quantize),
+        promote_base_report: Some(base_report_path),
+        promote_tuned_report: None,
+        promote_eval_url: Some(fail_url),
+        promote_tasks: Some(tasks_path),
+        promote_slot_dir: Some(promote_slot.clone()),
+    })?;
+    let reject_job = store.plan_with_id(reject_id, reject_spec)?;
     sup.start_job(&reject_job.id).await?;
     let settled_reject = sup.wait_until_settled(&reject_job.id).await?;
     fail_srv.abort();
 
     assert_eq!(settled_reject.phase, JobPhase::RejectedByGate);
     assert!(settled_reject.promoted_gguf_path.is_none());
-    assert!(!reject_slot.join("active.json").exists());
-
-    let (pass_url, pass_srv) = spawn_mock_eval_server(true).await;
-    let promote_slot = dir.path().join("slot-go");
-    let mut go_spec = JobSpec::new(
-        "Qwen/Qwen3-4B".to_string(),
-        dir.path().join("sft.jsonl"),
-        dir.path().join("out-go"),
-    );
-    go_spec.post_train = build_post_train_pipeline(PostTrainOptions {
-        export_gguf: true,
-        skippy_quantize_bin: Some(mock_quantize),
-        promote_base_report: Some(base_report_path),
-        promote_tuned_report: None,
-        promote_eval_url: Some(pass_url),
-        promote_tasks: Some(tasks_path),
-        promote_slot_dir: Some(promote_slot.clone()),
-    })?;
-    let go_job = store.plan(go_spec)?;
-    sup.start_job(&go_job.id).await?;
-    let settled_go = sup.wait_until_settled(&go_job.id).await?;
-    pass_srv.abort();
-
-    assert_eq!(settled_go.phase, JobPhase::Succeeded);
-    let promoted_gguf = settled_go
-        .promoted_gguf_path
-        .expect("promoted_gguf_path recorded on Succeeded job");
-    assert!(promoted_gguf.is_file());
-    let slot_raw = fs::read_to_string(promote_slot.join("active.json"))?;
-    let slot: PromotedSlot = serde_json::from_str(&slot_raw)?;
+    let slot: PromotedSlot =
+        serde_json::from_str(&fs::read_to_string(promote_slot.join("active.json"))?)?;
     assert_eq!(slot.active_gguf, promoted_gguf);
+    assert_eq!(sha256_file(&slot.active_gguf)?, approved_sha);
     Ok(())
 }
 
@@ -669,6 +720,23 @@ async fn open_traffic_prepare_works_over_cli_and_mesh_plugin_ipc() -> Result<()>
     assert!(status.success(), "CLI prepare --open-traffic failed");
     assert!(cli_out.join("train_sft.jsonl").is_file());
     assert!(cli_out.join("train_dpo.jsonl").is_file());
+
+    let bad_cli = std::process::Command::new(env!("CARGO_BIN_EXE_mesh-distill"))
+        .args([
+            "prepare",
+            "--open-traffic",
+            "--tasks",
+            "ignored.jsonl",
+            "--capture",
+        ])
+        .arg(&capture_path)
+        .arg("--out-dir")
+        .arg(dir.path().join("cli-rejected"))
+        .output()?;
+    assert!(
+        !bad_cli.status.success(),
+        "--open-traffic with --tasks must fail"
+    );
 
     let ipc_id = Uuid::new_v4().simple().to_string()[..8].to_string();
     let ipc_listener = bind_side_stream("v2", &ipc_id).await?;
@@ -729,5 +797,119 @@ async fn open_traffic_prepare_works_over_cli_and_mesh_plugin_ipc() -> Result<()>
 
     drop(stream);
     let _ = timeout(Duration::from_secs(5), child.wait()).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_active_worker_schedules_auto_resume_and_abandoned_gate_reconciles() -> Result<()> {
+    let dir = tempdir()?;
+    let store = JobStore::open(dir.path().join("jobs"))?;
+    let ready_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let worker_script = write_resumable_worker(dir.path(), ready_listener.local_addr()?.port())?;
+
+    let sup = TrainerSupervisor::new(
+        store.clone(),
+        PYTHON_BIN.clone(),
+        worker_script,
+        PreemptPolicy::PreemptOnInference,
+    );
+    sup.apply_observation_snapshot(&proto::InferenceObservationSnapshot {
+        host_generation: 1,
+        next_sequence: 1,
+        taken_at_unix_ns: 1,
+        ready_models: vec![],
+        active: vec![],
+    })
+    .await;
+
+    // 1. Preempt job_a on inference, then start job_b while auto-resume is disabled; enable
+    //    auto-resume while job_b is active, cancel job_b, and verify job_a auto-resumes!
+    let out_a = dir.path().join("out-a");
+    let job_a = store.plan(JobSpec::new(
+        "Qwen/Qwen3-4B".to_string(),
+        dir.path().join("sft.jsonl"),
+        out_a.clone(),
+    ))?;
+    sup.start_job(&job_a.id).await?;
+    let (mut conn_a, _) = timeout(Duration::from_secs(5), ready_listener.accept()).await??;
+    let mut byte = [0_u8; 1];
+    conn_a.read_exact(&mut byte).await?;
+    sup.apply_observation_batch(obs_batch(
+        2,
+        vec![obs_event(2, 201, true), obs_event(3, 201, false)],
+    ))
+    .await;
+    assert_eq!(store.load(&job_a.id)?.phase, JobPhase::Preempted);
+
+    let out_b = dir.path().join("out-b");
+    let job_b = store.plan(JobSpec::new(
+        "Qwen/Qwen3-4B".to_string(),
+        dir.path().join("sft.jsonl"),
+        out_b,
+    ))?;
+    sup.start_job(&job_b.id).await?;
+    let (mut conn_b, _) = timeout(Duration::from_secs(5), ready_listener.accept()).await??;
+    conn_b.read_exact(&mut byte).await?;
+
+    sup.set_auto_resume_cooldown(Some(Duration::from_millis(120)))
+        .await;
+    let cancelled_b = sup.cancel(&job_b.id).await?;
+    assert_eq!(cancelled_b.phase, JobPhase::Cancelled);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if store.load(&job_a.id)?.phase == JobPhase::Succeeded {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "job_a did not auto-resume after cancel"
+        );
+        sleep(Duration::from_millis(30)).await;
+    }
+
+    // 2. Abandoned EvaluatingGate job whose candidate GGUF is already in active.json reconciles
+    //    directly to Succeeded without re-running the worker.
+    let rec_id = JobId::try_new("job-reconcile-gate")?;
+    let rec_out = dir.path().join("out-reconcile");
+    let slot_dir = dir.path().join("slot-reconcile");
+    fs::create_dir_all(&slot_dir)?;
+    let mut rec_spec = JobSpec::new(
+        "Qwen/Qwen3-4B".to_string(),
+        dir.path().join("sft.jsonl"),
+        rec_out.clone(),
+    );
+    rec_spec.post_train = build_post_train_pipeline(PostTrainOptions {
+        export_gguf: true,
+        skippy_quantize_bin: None,
+        promote_base_report: Some(dir.path().join("base.json")),
+        promote_tuned_report: Some(dir.path().join("tuned.json")),
+        promote_eval_url: None,
+        promote_tasks: None,
+        promote_slot_dir: Some(slot_dir.clone()),
+    })?;
+    store.plan_with_id(rec_id.clone(), rec_spec.clone())?;
+    let (claimed, _) = store.claim_for_run_with_liveness(&rec_id, None, |_pid, _marker| false)?;
+    let tok = claimed.claim_token.expect("claim token");
+    store.transition_for_claim(&rec_id, Some(&tok), JobPhase::EvaluatingGate, None)?;
+
+    let gguf_dir = rec_out.join("export").join("gguf");
+    fs::create_dir_all(&gguf_dir)?;
+    let gguf_path = gguf_dir.join(format!("{}.gguf", candidate_quant_stem(&rec_id, &rec_spec)));
+    fs::write(&gguf_path, b"GGUF-reconciled")?;
+    let sha = sha256_file(&gguf_path)?;
+    fs::write(
+        slot_dir.join("active.json"),
+        serde_json::to_string_pretty(&PromotedSlot {
+            active_gguf: gguf_path.clone(),
+            active_sha256: sha,
+            previous_gguf: None,
+        })?,
+    )?;
+
+    let reconciled = sup.start_job(&rec_id).await?;
+    assert_eq!(reconciled.phase, JobPhase::Succeeded);
+    assert_eq!(reconciled.promoted_gguf_path.as_ref(), Some(&gguf_path));
+    assert!(!rec_out.join("attempt1.marker").exists());
     Ok(())
 }
