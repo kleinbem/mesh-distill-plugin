@@ -10,7 +10,7 @@ members = [
 exclude = ["workers", "benchmarks"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -67,6 +67,7 @@ libc = "0.2"
 mesh-llm-plugin = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "ad237997506ee31297749f656483ab0c14fd093f" }
 regex = "1"
 rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -77,5 +78,5 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-ureq = { version = "3", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 uuid = { version = "1", features = ["v4"] }

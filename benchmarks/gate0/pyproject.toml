@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mesh-moa-distill"
-version = "0.1.0"
+version = "0.1.1"
 description = "Bounded local MoA distillation PoC consuming MESH_MOA_CAPTURE_PATH JSONL logs"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,7 +16,7 @@ train = [
     "torch>=2.4",
     "transformers>=4.51",
     "peft>=0.15",
-    "trl>=0.16",
+    "trl>=0.20",
     "datasets>=3.0",
     "bitsandbytes>=0.45",
     "accelerate>=1.5",

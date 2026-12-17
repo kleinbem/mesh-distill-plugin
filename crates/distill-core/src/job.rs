@@ -119,6 +119,14 @@ pub enum JobError {
         /// Requested destination phase.
         to: JobPhase,
     },
+    /// Attempted to claim a job for execution from a non-startable phase (e.g. already `RunningSft` or terminal).
+    #[error("job {id} cannot be claimed for execution from phase {phase}")]
+    NotStartable {
+        /// Target job ID.
+        id: JobId,
+        /// Current persisted phase.
+        phase: JobPhase,
+    },
     /// Job specification contained invalid or non-finite hyperparameters.
     #[error("invalid job specification: {0}")]
     InvalidSpec(String),
@@ -349,6 +357,9 @@ pub struct JobRecord {
     pub last_detail: Option<String>,
     /// Path to promoted GGUF once `EvaluatingGate` succeeds.
     pub promoted_gguf_path: Option<PathBuf>,
+    /// Active isolated worker process-group ID while `phase` is `RunningSft` or `RunningDpo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_pgid: Option<u32>,
     /// Immutable training and export hyperparameters.
     pub spec: JobSpec,
 }
@@ -374,10 +385,7 @@ impl JobStore {
     /// Returns [`JobError::Io`] if `root` cannot be created.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, JobError> {
         let root = root.into();
-        fs::create_dir_all(&root).map_err(|source| JobError::Io {
-            path: root.display().to_string(),
-            source,
-        })?;
+        create_dir_all_and_sync(&root)?;
         Ok(Self {
             root,
             write_lock: Arc::new(Mutex::new(())),
@@ -394,6 +402,29 @@ impl JobStore {
         self.root.join(format!("{}.json", id.as_str()))
     }
 
+    fn acquire_locks(&self) -> Result<(std::sync::MutexGuard<'_, ()>, File), JobError> {
+        let mem_guard = self
+            .write_lock
+            .lock()
+            .expect("job store write lock poisoned");
+        let lock_path = self.root.join(".store.lock");
+        let lock_file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|source| JobError::Io {
+                path: lock_path.display().to_string(),
+                source,
+            })?;
+        lock_file.lock().map_err(|source| JobError::Io {
+            path: lock_path.display().to_string(),
+            source,
+        })?;
+        Ok((mem_guard, lock_file))
+    }
+
     /// Create and persist a new job in [`JobPhase::Planned`].
     ///
     /// # Errors
@@ -404,23 +435,34 @@ impl JobStore {
     ///
     /// Panics if the internal write mutex was poisoned by a panic in another thread.
     pub fn plan(&self, spec: JobSpec) -> Result<JobRecord, JobError> {
+        self.plan_with_id(JobId::generate(), spec)
+    }
+
+    /// Create or idempotently persist a planned job with an explicit [`JobId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError`] if validation or persistence fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
+    pub fn plan_with_id(&self, id: JobId, spec: JobSpec) -> Result<JobRecord, JobError> {
         spec.validate()?;
-        let _guard = self
-            .write_lock
-            .lock()
-            .expect("job store write lock poisoned");
+        let _locks = self.acquire_locks()?;
         let now = now_unix_secs();
         let record = JobRecord {
-            id: JobId::generate(),
+            id,
             phase: JobPhase::Planned,
             created_at_unix_secs: now,
             updated_at_unix_secs: now,
             preempt_count: 0,
             last_detail: None,
             promoted_gguf_path: None,
+            worker_pgid: None,
             spec,
         };
-        self.save_atomic(&record)?;
+        self.write_record_atomic(&record)?;
         Ok(record)
     }
 
@@ -522,10 +564,7 @@ impl JobStore {
         next: JobPhase,
         detail: Option<String>,
     ) -> Result<JobRecord, JobError> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .expect("job store write lock poisoned");
+        let _locks = self.acquire_locks()?;
         let mut record = self.load(id)?;
         if record.phase.is_terminal() && record.phase != next {
             return Err(JobError::InvalidTransition {
@@ -540,10 +579,93 @@ impl JobStore {
         if next == JobPhase::Preempted && record.phase != JobPhase::Preempted {
             record.preempt_count = record.preempt_count.saturating_add(1);
         }
+        if !matches!(next, JobPhase::RunningSft | JobPhase::RunningDpo) {
+            record.worker_pgid = None;
+        }
         record.phase = next;
         record.updated_at_unix_secs = now_unix_secs();
         record.last_detail = detail;
         self.write_record_atomic(&record)?;
+        Ok(record)
+    }
+
+    /// Exclusively claim a `Planned` or `Preempted` job across processes and persist `RunningSft`
+    /// before launching its isolated worker. Returns `(updated_record, previous_phase)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError::NotStartable`] if the job is already running or terminal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
+    pub fn claim_for_run(
+        &self,
+        id: &JobId,
+        detail: Option<String>,
+    ) -> Result<(JobRecord, JobPhase), JobError> {
+        let _locks = self.acquire_locks()?;
+        let mut record = self.load(id)?;
+        let prev = record.phase;
+        if !matches!(prev, JobPhase::Planned | JobPhase::Preempted) {
+            return Err(JobError::NotStartable {
+                id: id.clone(),
+                phase: prev,
+            });
+        }
+        record.spec.validate()?;
+        record.phase = JobPhase::RunningSft;
+        record.worker_pgid = None;
+        record.updated_at_unix_secs = now_unix_secs();
+        record.last_detail = detail;
+        self.write_record_atomic(&record)?;
+        Ok((record, prev))
+    }
+
+    /// Record the spawned worker process-group ID on an active `RunningSft` job.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError`] if loading or persisting fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
+    pub fn set_worker_pgid(&self, id: &JobId, pgid: Option<u32>) -> Result<JobRecord, JobError> {
+        let _locks = self.acquire_locks()?;
+        let mut record = self.load(id)?;
+        if matches!(record.phase, JobPhase::RunningSft | JobPhase::RunningDpo) {
+            record.worker_pgid = pgid;
+            record.updated_at_unix_secs = now_unix_secs();
+            self.write_record_atomic(&record)?;
+        }
+        Ok(record)
+    }
+
+    /// Roll back an unclaimed/failed spawn from `RunningSft` to `restore_phase` without bumping `preempt_count`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError`] if loading or persisting fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
+    pub fn rollback_claim(
+        &self,
+        id: &JobId,
+        restore_phase: JobPhase,
+        detail: Option<String>,
+    ) -> Result<JobRecord, JobError> {
+        let _locks = self.acquire_locks()?;
+        let mut record = self.load(id)?;
+        if record.phase == JobPhase::RunningSft {
+            record.phase = restore_phase;
+            record.worker_pgid = None;
+            record.updated_at_unix_secs = now_unix_secs();
+            record.last_detail = detail;
+            self.write_record_atomic(&record)?;
+        }
         Ok(record)
     }
 
@@ -552,8 +674,13 @@ impl JobStore {
     /// # Errors
     ///
     /// Returns [`JobError`] if validation, serialization, sync, or rename fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
     pub fn save_atomic(&self, record: &JobRecord) -> Result<(), JobError> {
         record.spec.validate()?;
+        let _locks = self.acquire_locks()?;
         self.write_record_atomic(record)
     }
 
@@ -564,6 +691,12 @@ impl JobStore {
             .join(format!(".{}.{}.tmp", record.id.as_str(), Uuid::new_v4()));
         let mut payload = serde_json::to_vec_pretty(record)?;
         payload.push(b'\n');
+
+        #[cfg(unix)]
+        let dir_handle = File::open(&self.root).map_err(|source| JobError::Io {
+            path: self.root.display().to_string(),
+            source,
+        })?;
 
         let write_and_sync = || -> Result<(), std::io::Error> {
             let mut file = File::create(&tmp)?;
@@ -587,11 +720,52 @@ impl JobStore {
             }
         })?;
         #[cfg(unix)]
-        if let Ok(dir) = File::open(&self.root) {
-            let _ = dir.sync_all();
-        }
+        dir_handle.sync_all().map_err(|source| JobError::Io {
+            path: self.root.display().to_string(),
+            source,
+        })?;
         Ok(())
     }
+}
+
+fn create_dir_all_and_sync(root: &Path) -> Result<(), JobError> {
+    let mut missing = Vec::new();
+    let mut cursor: Option<&Path> = Some(root);
+    while let Some(p) = cursor {
+        if p.as_os_str().is_empty() || p.exists() {
+            break;
+        }
+        missing.push(p.to_path_buf());
+        cursor = p.parent();
+    }
+    fs::create_dir_all(root).map_err(|source| JobError::Io {
+        path: root.display().to_string(),
+        source,
+    })?;
+    #[cfg(unix)]
+    if !missing.is_empty() {
+        // Sync the pre-existing parent first, then each newly created directory from top to bottom.
+        if let Some(top_created) = missing.last() {
+            let parent = top_created
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        for dir_path in missing.iter().rev() {
+            let dir = File::open(dir_path).map_err(|source| JobError::Io {
+                path: dir_path.display().to_string(),
+                source,
+            })?;
+            dir.sync_all().map_err(|source| JobError::Io {
+                path: dir_path.display().to_string(),
+                source,
+            })?;
+        }
+    }
+    Ok(())
 }
 
 const _: () = {

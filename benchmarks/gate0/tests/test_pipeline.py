@@ -1067,13 +1067,12 @@ class ExecutionVerifiedV2Tests(unittest.TestCase):
         )
         self.assertFalse(forged["strict_pass"])
 
-        from subprocess import CompletedProcess
         from unittest import mock
 
         with mock.patch.object(
-            exec_grader.subprocess,
-            "run",
-            return_value=CompletedProcess(args=[], returncode=0, stdout="[1, 2]", stderr=""),
+            exec_grader,
+            "_run_bounded_subprocess",
+            return_value=(0, "[1, 2]", "", None),
         ):
             non_obj = exec_grader.grade_exec_response(
                 py_task,
@@ -1437,6 +1436,210 @@ class ExecutionVerifiedV2Tests(unittest.TestCase):
             self.assertEqual(dpo_row["task_id"], "t-dpo")
             self.assertEqual(dpo_row["rejected_model"], "complete-14b")
             self.assertEqual(dpo_row["rejected_score"], 60)
+
+    def test_v011_steward_regressions(self) -> None:
+        from unittest import mock
+
+        from mesh_moa_distill import (
+            exec_grader,
+            export_hf,
+            fuse_and_export,
+            grade,
+            train_dpo,
+            train_lora,
+        )
+
+        # 1. `_pretrained_dtype_kwarg` supports both transformers 4.57+ `dtype=` and older `torch_dtype=`.
+        class _NewLoader:
+            @classmethod
+            def from_pretrained(cls, _m: str, *, dtype: Any = None) -> Any:
+                return dtype
+
+        class _OldLoader:
+            @classmethod
+            def from_pretrained(cls, _m: str, *, torch_dtype: Any = None) -> Any:
+                return torch_dtype
+
+        self.assertEqual(train_lora._pretrained_dtype_kwarg(_NewLoader, "bf16"), {"dtype": "bf16"})
+        self.assertEqual(
+            train_lora._pretrained_dtype_kwarg(_OldLoader, "bf16"), {"torch_dtype": "bf16"}
+        )
+        self.assertEqual(train_dpo._pretrained_dtype_kwarg(_NewLoader, "bf16"), {"dtype": "bf16"})
+
+        # 2. Hidden-only crash (`public_cases=[]`) and >256 KiB runaway stdout must both fail safely.
+        hidden_div_zero = exec_grader.grade_exec_response(
+            {
+                "id": "hid-only-crash",
+                "split": "eval",
+                "task_type": "exec",
+                "exec_kind": "python",
+                "schema_mode": "plan_first",
+                "prompt": "Crash on hidden",
+                "public_cases": [],
+                "hidden_cases": [{"input": 0, "expected": 0}],
+            },
+            json.dumps(
+                {
+                    "kind": "python",
+                    "plan": "divide",
+                    "solution": "def solve(x):\n    return 1 // x",
+                }
+            ),
+        )
+        self.assertFalse(hidden_div_zero["checks"]["safe_and_valid"])
+        self.assertEqual(hidden_div_zero["reasoning_score"], 0)
+
+        spam_stdout = exec_grader.grade_exec_response(
+            {
+                "id": "py-spam",
+                "split": "eval",
+                "task_type": "exec",
+                "exec_kind": "python",
+                "schema_mode": "plan_first",
+                "prompt": "Flood stdout",
+                "public_cases": [{"input": 1, "expected": 1}],
+                "hidden_cases": [],
+            },
+            json.dumps(
+                {
+                    "kind": "python",
+                    "plan": "flood",
+                    "solution": "def solve(x):\n    print('A' * 400000)\n    return x",
+                }
+            ),
+        )
+        self.assertFalse(spam_stdout["strict_pass"])
+        self.assertTrue(any("exceeded" in r for r in spam_stdout["reasons"]), spam_stdout)
+
+        # 3. `grade`: non-object HTTP JSON raises ValueError; `request_errors` blocks GO; mismatched cohorts raise.
+        class _FakeHttpResp:
+            def __enter__(self) -> _FakeHttpResp:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b"[1, 2, 3]"
+
+        with (
+            mock.patch("urllib.request.urlopen", return_value=_FakeHttpResp()),
+            self.assertRaisesRegex(ValueError, "must be a JSON object"),
+        ):
+            grade.chat_completion(
+                base_url="http://127.0.0.1:9338/v1",
+                model="m",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+
+        errored_base = {
+            "eval": {
+                "count": 40,
+                "request_errors": 5,
+                "strict_pass_pct": 10.0,
+                "mean_style_score": 20.0,
+                "mean_reasoning_score": 10.0,
+                "grounding_violation_pct": 0.0,
+                "escalation_rate_pct": 50.0,
+            },
+            "control": {"count": 10, "request_errors": 0, "strict_pass_pct": 100.0},
+        }
+        clean_tuned = {
+            "eval": {
+                "count": 40,
+                "request_errors": 0,
+                "strict_pass_pct": 70.0,
+                "mean_style_score": 40.0,
+                "mean_reasoning_score": 55.0,
+                "grounding_violation_pct": 0.0,
+                "escalation_rate_pct": 5.0,
+            },
+            "control": {"count": 10, "request_errors": 0, "strict_pass_pct": 100.0},
+        }
+        err_verdict = grade.evaluate_go_no_go(errored_base, clean_tuned)
+        self.assertEqual(err_verdict["decision"], "NO-GO")
+        self.assertFalse(err_verdict["gates"]["reasoning_gain"])
+
+        with self.assertRaises(ValueError):
+            grade.validate_matched_cohorts(
+                {"tasks_sha256": "aaa", "summary": clean_tuned},
+                {"tasks_sha256": "bbb", "summary": clean_tuned},
+            )
+
+        # 4. `export_hf` loopback query scrub, overlapping adapter_dir guard, and rerun stale cleanup,
+        #    plus `fuse_and_export.run_export(..., run_quantize=False)` nulling stale GGUF hashes.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_p = root / "base.json"
+            tuned_p = root / "tuned.json"
+            base_p.write_text(
+                json.dumps(
+                    {
+                        "model": "base",
+                        "base_url": "http://127.0.0.1:9338/v1?token=secret-loopback#frag",
+                        "summary": clean_tuned,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tuned_p.write_text(
+                json.dumps(
+                    {
+                        "model": "tuned",
+                        "base_url": "http://127.0.0.1:9338/v1",
+                        "summary": clean_tuned,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ad_dir = root / "adapter_in"
+            ad_dir.mkdir()
+            (ad_dir / "adapter_model.safetensors").write_bytes(b"weights")
+            out_model = root / "hf-model"
+            out_model.mkdir(parents=True)
+            (out_model / "dpo_config.json").write_text("old", encoding="utf-8")
+
+            export_hf.stage_model_repo(
+                base_report=base_p,
+                tuned_report=tuned_p,
+                adapter_dir=ad_dir,
+                out_dir=out_model,
+                repo_id="kleinbem/test-m",
+                base_model="Qwen/Qwen3-4B",
+            )
+            self.assertFalse((out_model / "dpo_config.json").exists())
+            scrubbed = (out_model / "eval-base.json").read_text(encoding="utf-8")
+            self.assertNotIn("secret-loopback", scrubbed)
+            self.assertNotIn("9338", scrubbed)
+
+            with self.assertRaises(ValueError):
+                export_hf.stage_model_repo(
+                    base_report=base_p,
+                    tuned_report=tuned_p,
+                    adapter_dir=out_model / "adapter",
+                    out_dir=out_model,
+                    repo_id="kleinbem/test-m",
+                    base_model="Qwen/Qwen3-4B",
+                )
+            self.assertTrue((out_model / "adapter" / "adapter_model.safetensors").is_file())
+
+            work_dir = root / "fuse-work"
+            (work_dir / "fused-safetensors").mkdir(parents=True)
+            (work_dir / "fused-safetensors" / "model.safetensors").write_bytes(b"fused")
+            plan = fuse_and_export.build_export_plan(
+                base_model="Qwen/Qwen3-4B",
+                model_revision=None,
+                adapter_dir=ad_dir,
+                work_dir=work_dir,
+            )
+            Path(plan["bf16_gguf"]).parent.mkdir(parents=True, exist_ok=True)
+            Path(plan["bf16_gguf"]).write_bytes(b"stale-bf16")
+            Path(plan["quant_gguf"]).write_bytes(b"stale-quant")
+            with mock.patch.object(fuse_and_export, "fuse_lora_to_safetensors") as mock_fuse:
+                mock_fuse.return_value = work_dir / "fused-safetensors"
+                manifest = fuse_and_export.run_export(plan, run_quantize=False)
+            self.assertIsNone(manifest["hashes"]["bf16_gguf"])
+            self.assertIsNone(manifest["hashes"]["quant_gguf"])
 
 
 if __name__ == "__main__":

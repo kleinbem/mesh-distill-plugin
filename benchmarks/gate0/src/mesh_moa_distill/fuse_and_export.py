@@ -11,10 +11,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+
+from .train_lora import _pretrained_dtype_kwarg
 
 
 def sha256_file(path: Path) -> str:
@@ -123,8 +126,8 @@ def fuse_lora_to_safetensors(
     base = AutoModelForCausalLM.from_pretrained(
         base_model,
         revision=model_revision,
-        dtype=dtype,
         device_map="cpu",
+        **_pretrained_dtype_kwarg(AutoModelForCausalLM, dtype),
     )
     peft_model = PeftModel.from_pretrained(base, str(adapter_dir))
     merged = peft_model.merge_and_unload()
@@ -189,12 +192,17 @@ def run_export(plan: dict[str, Any], *, run_quantize: bool = True) -> dict[str, 
         "hashes": {
             "adapter": hash_directory(adapter_dir),
             "fused_safetensors": hash_directory(fused_dir),
-            "bf16_gguf": sha256_file(bf16_gguf) if bf16_gguf.is_file() else None,
-            "quant_gguf": sha256_file(quant_gguf) if quant_gguf.is_file() else None,
+            "bf16_gguf": sha256_file(bf16_gguf) if (run_quantize and bf16_gguf.is_file()) else None,
+            "quant_gguf": sha256_file(quant_gguf)
+            if (run_quantize and quant_gguf.is_file())
+            else None,
         },
     }
-    manifest_path = Path(plan["fused_safetensors_dir"]).parent / "artifact-manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    manifest_dir = Path(plan["fused_safetensors_dir"]).parent
+    manifest_path = manifest_dir / "artifact-manifest.json"
+    tmp_manifest = manifest_dir / f".artifact-manifest.{os.getpid()}.tmp"
+    tmp_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    tmp_manifest.replace(manifest_path)
     return manifest
 
 

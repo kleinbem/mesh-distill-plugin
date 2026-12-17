@@ -69,6 +69,9 @@ pub enum ExportError {
         /// SHA-256 digest of the candidate file supplied to promotion.
         actual: String,
     },
+    /// Base and tuned evaluation reports did not cover the same benchmark task cohort or content.
+    #[error("evaluation report cohort mismatch: {0}")]
+    CohortMismatch(String),
 }
 
 /// Parsed 24-byte GGUF binary header summary (`"GGUF"` magic + version + counts).

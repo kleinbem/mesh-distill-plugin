@@ -297,7 +297,7 @@ fn stage_model_repo_scrubs_urls_and_excludes_pickle_files() {
         &tuned_rep,
         serde_json::to_string(&json!({
             "model": "Qwen3-4B-Distill",
-            "base_url": "http://127.0.0.1:9338/v1",
+            "base_url": "http://127.0.0.1:9338/v1?token=secret-query#frag",
             "tasks_file": "/secret/tasks.jsonl",
             "summary": {"eval": {"count": 1, "strict_pass_pct": 100.0, "mean_reasoning_score": 60.0}, "control": {"count": 1, "strict_pass_pct": 100.0}},
             "results": []
@@ -336,6 +336,72 @@ fn stage_model_repo_scrubs_urls_and_excludes_pickle_files() {
     assert!(!model_out.join("adapter/pytorch_model.bin").exists());
     let clean_base = fs::read_to_string(model_out.join("eval-base.json")).unwrap();
     assert!(!clean_base.contains("192.168.1.50") && !clean_base.contains("/home/secret"));
+    let clean_tuned = fs::read_to_string(model_out.join("eval-tuned.json")).unwrap();
+    assert!(
+        !clean_tuned.contains("secret-query") && !clean_tuned.contains("9338"),
+        "loopback port/query/fragment must be scrubbed: {clean_tuned}"
+    );
+    assert_overlapping_adapter_and_cohort_guards(dir.path(), &model_out);
+}
+
+fn assert_overlapping_adapter_and_cohort_guards(root: &Path, model_out: &Path) {
+    // Overlapping adapter_dir == out_dir/adapter must fail before remove_dir_all deletes inputs.
+    let overlap_res = stage_model_repo(&ModelStageSpec {
+        base_report: root.join("base.json"),
+        tuned_report: root.join("tuned.json"),
+        teacher_report: None,
+        run_config_path: None,
+        dpo_config_path: None,
+        adapter_dir: Some(model_out.join("adapter")),
+        quant_gguf_name: "model-Q4_K_M.gguf".to_string(),
+        quant_gguf_sha256: None,
+        quant_gguf_bytes: None,
+        export_method: None,
+        out_dir: model_out.to_path_buf(),
+        repo_id: "kleinbem/test-model".to_string(),
+        base_model: "Qwen/Qwen3-4B".to_string(),
+        dataset_repo_id: "kleinbem/test-ds".to_string(),
+        source_repo_url: "https://example.invalid/repo".to_string(),
+    });
+    assert!(overlap_res.is_err());
+    assert!(
+        model_out
+            .join("adapter/adapter_model.safetensors")
+            .is_file(),
+        "overlapping adapter_dir guard must preserve existing adapter weights"
+    );
+
+    // Mismatched task cohorts between base and tuned reports must fail with CohortMismatch.
+    let bad_tuned = root.join("tuned_mismatch.json");
+    fs::write(
+        &bad_tuned,
+        serde_json::to_string(&json!({
+            "model": "Qwen3-4B-Distill",
+            "tasks_sha256": "deadbeef",
+            "summary": {"eval": {"count": 2, "strict_pass_pct": 100.0}, "control": {"count": 1, "strict_pass_pct": 100.0}},
+            "results": []
+        }))
+        .expect("serialize mismatched tuned report"),
+    )
+    .expect("write mismatched tuned report");
+    let cohort_err = stage_model_repo(&ModelStageSpec {
+        base_report: root.join("base.json"),
+        tuned_report: bad_tuned,
+        teacher_report: None,
+        run_config_path: None,
+        dpo_config_path: None,
+        adapter_dir: None,
+        quant_gguf_name: "model-Q4_K_M.gguf".to_string(),
+        quant_gguf_sha256: None,
+        quant_gguf_bytes: None,
+        export_method: None,
+        out_dir: root.join("hf-model-mismatch"),
+        repo_id: "kleinbem/test-model".to_string(),
+        base_model: "Qwen/Qwen3-4B".to_string(),
+        dataset_repo_id: "kleinbem/test-ds".to_string(),
+        source_repo_url: "https://example.invalid/repo".to_string(),
+    });
+    assert!(matches!(cohort_err, Err(ExportError::CohortMismatch(_))));
 }
 
 fn push_gguf_str(out: &mut Vec<u8>, s: &str) {

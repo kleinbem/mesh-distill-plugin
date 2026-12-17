@@ -4,12 +4,22 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import math
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+
+def _pretrained_dtype_kwarg(model_cls: Any, dtype: Any) -> dict[str, Any]:
+    """Select `dtype` vs `torch_dtype` according to the installed `transformers` signature."""
+    try:
+        params = inspect.signature(model_cls.from_pretrained).parameters
+    except (TypeError, ValueError):
+        return {"torch_dtype": dtype}
+    return {"dtype": dtype} if "dtype" in params else {"torch_dtype": dtype}
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,7 +255,7 @@ def run_training(config: dict[str, Any]) -> dict[str, Any]:
     model_kwargs: dict[str, Any] = {
         "revision": revision,
         "quantization_config": quant_config,
-        "dtype": compute_dtype,
+        **_pretrained_dtype_kwarg(AutoModelForCausalLM, compute_dtype),
         "device_map": "auto",
     }
     if config.get("attn_implementation"):

@@ -15,7 +15,9 @@ use mesh_distill::eval_client::{
 use mesh_distill::mesh_adapter::{
     DEFAULT_PLUGIN_NAME, ObservationHandle, build_manifest, build_plugin,
 };
-use mesh_distill::supervisor::{PreemptPolicy, SupervisorError, TrainerSupervisor};
+use mesh_distill::supervisor::{
+    PreemptPolicy, SupervisorError, TrainerSupervisor, resolve_worker_script_path_from,
+};
 use mesh_llm_plugin::{
     LocalStream, PROTOCOL_VERSION, Plugin, STARTUP_DISABLED_ERROR_CODE, bind_side_stream,
     host_capabilities, proto, read_envelope, write_envelope,
@@ -38,7 +40,7 @@ fn probe_python3(candidate: &Path) -> bool {
     else {
         return false;
     };
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -68,12 +70,24 @@ fn probe_python3(candidate: &Path) -> bool {
 }
 
 static PYTHON_BIN: LazyLock<PathBuf> = LazyLock::new(|| {
-    let candidates: &[&str] = &["python3", "python"];
+    let candidates: &[&str] = if cfg!(windows) {
+        &["python", "python3"]
+    } else {
+        &["python3", "python"]
+    };
     if let Some(path_os) = std::env::var_os("PATH") {
         let dirs: Vec<PathBuf> = std::env::split_paths(&path_os).collect();
         let exts: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &[""] };
         for base in candidates {
             for dir in &dirs {
+                if cfg!(windows)
+                    && dir
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains("windowsapps")
+                {
+                    continue;
+                }
                 for ext in exts {
                     let full = dir.join(format!("{base}{ext}"));
                     if full.is_file() && probe_python3(&full) {
@@ -600,6 +614,40 @@ fn short_ipc_id() -> String {
     format!("{:016x}", Uuid::new_v4().as_u128() & 0xffff_ffff_ffff_ffff)
 }
 
+async fn verify_ipc_health_check_and_bounds(stream: &mut LocalStream) -> Result<()> {
+    let health = exchange_ipc(
+        stream,
+        3,
+        proto::envelope::Payload::HealthRequest(proto::HealthRequest {}),
+    )
+    .await?;
+    let proto::envelope::Payload::HealthResponse(health_resp) = health else {
+        bail!("expected HealthResponse, got {health:?}");
+    };
+    assert_eq!(
+        health_resp.status,
+        proto::health_response::Status::Ok as i32
+    );
+
+    let check = call_ipc_op(stream, 4, "check", json!({})).await?;
+    assert_eq!(check["os"], std::env::consts::OS);
+    assert!(check["worker_python_version"].as_str().is_some());
+
+    let bad_score = call_ipc_op(
+        stream,
+        41,
+        "prepare",
+        json!({
+            "captures": ["x.jsonl"],
+            "tasks_path": "t.jsonl",
+            "out_dir": "out",
+            "min_score": 101,
+        }),
+    )
+    .await;
+    assert!(bad_score.is_err(), "min_score > 100 must be rejected");
+    Ok(())
+}
 async fn wait_for_ipc_preemption(stream: &mut LocalStream) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -645,23 +693,7 @@ async fn executable_ipc_handshake_operations_observation_preemption_and_zero_std
         settings_jobs_dir.display().to_string()
     );
 
-    let health = exchange_ipc(
-        &mut stream,
-        3,
-        proto::envelope::Payload::HealthRequest(proto::HealthRequest {}),
-    )
-    .await?;
-    let proto::envelope::Payload::HealthResponse(health_resp) = health else {
-        bail!("expected HealthResponse, got {health:?}");
-    };
-    assert_eq!(
-        health_resp.status,
-        proto::health_response::Status::Ok as i32
-    );
-
-    let check = call_ipc_op(&mut stream, 4, "check", json!({})).await?;
-    assert_eq!(check["os"], std::env::consts::OS);
-    assert!(check["worker_python_version"].as_str().is_some());
+    verify_ipc_health_check_and_bounds(&mut stream).await?;
 
     let planned = call_ipc_op(
         &mut stream,
@@ -818,6 +850,40 @@ async fn executable_ipc_incompatible_protocol_returns_startup_disabled() -> Resu
     Ok(())
 }
 
+fn read_full_http_request(stream: &mut std::net::TcpStream) {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).expect("read http chunk");
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]);
+    let content_len = headers
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_len {
+        let n = stream.read(&mut chunk).expect("read http body");
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
 #[test]
 fn eval_client_grades_local_http_endpoint_and_blocks_cleartext_remote_api_keys() {
     let dir = tempdir().unwrap();
@@ -843,26 +909,35 @@ fn eval_client_grades_local_http_endpoint_and_blocks_cleartext_remote_api_keys()
         Err(EvalClientError::InsecureApiKeyUrl(_))
     ));
 
+    let gguf_path = dir.path().join("cand.gguf");
+    write_minimal_cli_gguf(&gguf_path);
+    let gguf_for_mutate = gguf_path.clone();
+
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
-        use std::io::{Read, Write};
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut req_buf = [0_u8; 4096];
-        let _ = stream.read(&mut req_buf).unwrap();
-        let body = r#"{"model":"Qwen3-4B-Mock","choices":[{"message":{"role":"assistant","content":"Dublin is the capital."}}]}"#;
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(resp.as_bytes()).unwrap();
+        use std::io::Write;
+        for req_idx in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_full_http_request(&mut stream);
+            if req_idx == 1 {
+                fs::write(&gguf_for_mutate, b"mutated-mid-eval").unwrap();
+            }
+            let body = r#"{"model":"Qwen3-4B-Mock","choices":[{"message":{"role":"assistant","content":"Dublin is the capital."}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
     });
 
     let base_url = format!("http://127.0.0.1:{port}/v1");
     let report = evaluate_endpoint(&GradeEndpointOptions {
         base_url: &base_url,
         model: "Qwen3-4B",
-        model_gguf: None,
+        model_gguf: Some(&gguf_path),
         tasks_path: &tasks_path,
         splits: &[],
         max_tokens: 64,
@@ -870,7 +945,24 @@ fn eval_client_grades_local_http_endpoint_and_blocks_cleartext_remote_api_keys()
         api_key: Some("loopback-allowed"),
     })
     .unwrap();
+    assert!(report.tasks_sha256.is_some());
+    assert!(report.model_sha256.is_some());
+
+    let mutated = evaluate_endpoint(&GradeEndpointOptions {
+        base_url: &base_url,
+        model: "Qwen3-4B",
+        model_gguf: Some(&gguf_path),
+        tasks_path: &tasks_path,
+        splits: &[],
+        max_tokens: 64,
+        timeout_secs: 5,
+        api_key: None,
+    });
     server.join().unwrap();
+    assert!(matches!(
+        mutated,
+        Err(EvalClientError::ModelChangedDuringEval { .. })
+    ));
 
     assert_eq!(report.model, "Qwen3-4B-Mock");
     assert_eq!(report.summary["control"].strict_pass, 1);
@@ -879,30 +971,28 @@ fn eval_client_grades_local_http_endpoint_and_blocks_cleartext_remote_api_keys()
     assert!(out_report.is_file());
 
     let jobs_dir = dir.path().join("cli-jobs");
-    let plan_out = std::process::Command::new(env!("CARGO_BIN_EXE_mesh-distill"))
-        .arg("--jobs-dir")
-        .arg(&jobs_dir)
-        .args([
+    let jobs_s = jobs_dir.to_str().unwrap();
+    let plan_out = run_cli(
+        &[
+            "--jobs-dir",
+            jobs_s,
             "job",
             "plan",
             "--train-sft",
             "sft.jsonl",
             "--output-dir",
             "out",
-        ])
-        .output()
-        .unwrap();
+        ],
+        &[],
+    );
     assert!(plan_out.status.success());
     let planned_json: Value = serde_json::from_slice(&plan_out.stdout).unwrap();
     let job_id = planned_json["id"].as_str().unwrap();
-
-    let cancel_out = std::process::Command::new(env!("CARGO_BIN_EXE_mesh-distill"))
-        .arg("--jobs-dir")
-        .arg(&jobs_dir)
-        .args(["job", "cancel", job_id])
-        .output()
-        .unwrap();
-    assert!(cancel_out.status.success());
+    assert!(
+        run_cli(&["--jobs-dir", jobs_s, "job", "cancel", job_id], &[])
+            .status
+            .success()
+    );
 }
 
 fn run_cli(args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
@@ -1029,6 +1119,7 @@ fn cli_print_package_manifest_check_verify_prepare_and_export_plan() {
 fn sample_eval_report_json(pass_pct: f64, rea: f64, sha: Option<&str>) -> Value {
     json!({
         "model": "Qwen3-4B",
+        "tasks_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
         "model_sha256": sha,
         "summary": {
             "eval": {"count": 10, "strict_pass": 5, "strict_pass_pct": pass_pct, "mean_score": 70.0, "mean_style_score": 40.0, "mean_reasoning_score": rea, "grounding_violation_pct": 0.0, "escalation_rate_pct": 20.0, "latency_p50_ms": 100.0, "latency_p95_ms": 200.0},
@@ -1103,6 +1194,18 @@ fn cli_compare_promote_and_rollback() {
         .success()
     };
     assert!(!promote(g1_s, &unverified_s));
+    let mut wrong_suite = sample_eval_report_json(50.0, 30.0, Some(&g1_sha));
+    wrong_suite["tasks_sha256"] =
+        json!("2222222222222222222222222222222222222222222222222222222222222222");
+    let wrong_suite_path = dir.path().join("wrong_suite.json");
+    fs::write(&wrong_suite_path, wrong_suite.to_string()).unwrap();
+    let wrong_suite_s = wrong_suite_path.to_str().unwrap();
+    assert!(
+        !run_cli(&["compare", &base_s, wrong_suite_s], &[])
+            .status
+            .success()
+    );
+    assert!(!promote(g1_s, wrong_suite_s));
     assert!(promote(g1_s, &first_s));
     assert!(promote(g2_s, &second_s));
     assert!(
@@ -1175,4 +1278,104 @@ fn cli_job_lifecycle_and_stage_hf() {
         .status
         .success()
     );
+}
+
+#[tokio::test]
+async fn supervisor_observation_freshness_same_batch_preempt_and_script_resolution() -> Result<()> {
+    let dir = tempdir()?;
+    let fake_exe_dir = dir.path().join("bin-archive");
+    let archived_worker = fake_exe_dir.join("workers/cuda-qlora/worker.py");
+    fs::create_dir_all(archived_worker.parent().unwrap())?;
+    fs::write(&archived_worker, "pass\n")?;
+    assert_eq!(
+        resolve_worker_script_path_from(
+            Path::new("workers/cuda-qlora/worker.py"),
+            Some(&fake_exe_dir),
+        ),
+        archived_worker
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let dash_worker = dir.path().join("-dash-worker.py");
+    fs::write(
+        &dash_worker,
+        format!(
+            "import socket, sys, time\n\
+             sys.stdin.readline()\n\
+             s = socket.create_connection(('127.0.0.1', {port}))\n\
+             s.sendall(b'R')\n\
+             time.sleep(30)\n"
+        ),
+    )?;
+
+    let store = JobStore::open(dir.path().join("jobs"))?;
+    let sup = TrainerSupervisor::new(
+        store.clone(),
+        PYTHON_BIN.clone(),
+        dash_worker.clone(),
+        PreemptPolicy::PreemptOnInference,
+    );
+    let spaced = dir.path().join(" trailing space ").display().to_string();
+    sup.apply_settings_json(&json!({ "worker_script": spaced }).to_string())
+        .await
+        .expect("preserve non-blank path spaces");
+    assert_eq!(sup.worker_script().to_string_lossy(), spaced);
+    sup.apply_settings_json(
+        &json!({ "worker_script": dash_worker.display().to_string() }).to_string(),
+    )
+    .await
+    .expect("restore dash worker");
+
+    let planned = store.plan(JobSpec::new(
+        "Qwen/Qwen3-4B".into(),
+        dir.path().join("sft.jsonl"),
+        dir.path().join("out"),
+    ))?;
+
+    sup.require_live_observation().await;
+    let unavail = sup.start_job(&planned.id).await.unwrap_err();
+    assert!(matches!(
+        unavail,
+        SupervisorError::ObservationUnavailable { .. }
+    ));
+
+    sup.apply_observation_snapshot(&proto::InferenceObservationSnapshot {
+        host_generation: 1,
+        next_sequence: 1,
+        taken_at_unix_ns: 1,
+        ready_models: Vec::new(),
+        active: Vec::new(),
+    })
+    .await;
+
+    sup.start_job(&planned.id).await?;
+    let (mut conn, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
+    let mut ready = [0_u8; 1];
+    timeout(Duration::from_secs(5), conn.read_exact(&mut ready)).await??;
+    assert_eq!(&ready, b"R");
+
+    // Same-batch Started + Ended must still preempt the running worker while ending at count == 0.
+    let same_batch = proto::InferenceObservationBatch {
+        host_generation: 1,
+        watermark_unix_ns: 2,
+        loss: None,
+        resync: None,
+        events: vec![
+            make_obs_batch(1, 501, true).events.remove(0),
+            make_obs_batch(2, 501, false).events.remove(0),
+        ],
+    };
+    sup.apply_observation_batch(same_batch).await;
+    let st = sup.status().await;
+    assert_eq!(st.active_inference_count, 0);
+    assert_eq!(st.preemptions_total, 1);
+    assert_eq!(store.load(&planned.id)?.phase, JobPhase::Preempted);
+
+    sup.mark_observation_unavailable("closed").await;
+    assert!(matches!(
+        sup.start_job(&planned.id).await,
+        Err(SupervisorError::ObservationUnavailable { .. })
+    ));
+    Ok(())
 }

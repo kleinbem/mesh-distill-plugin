@@ -28,6 +28,9 @@ pub struct Cli {
 /// Default Python interpreter name for isolated GPU worker subprocesses.
 pub const DEFAULT_WORKER_PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
 
+/// Default relative path to the packaged GPU worker script inside a release archive or repo checkout.
+pub const DEFAULT_WORKER_SCRIPT: &str = "workers/cuda-qlora/worker.py";
+
 /// Shared daemon/plugin configuration options.
 #[derive(Debug, Clone, Args)]
 pub struct PluginArgs {
@@ -49,12 +52,12 @@ pub struct PluginArgs {
     )]
     pub worker_python: PathBuf,
 
-    /// Path to the isolated GPU worker script (`workers/cuda-qlora/worker.py`).
+    /// Path to the isolated GPU worker script (`workers/cuda-qlora/worker.py`, resolved next to the plugin binary when installed).
     #[arg(
         long,
         global = true,
         env = "MESH_DISTILL_WORKER_SCRIPT",
-        default_value = "workers/cuda-qlora/worker.py"
+        default_value = DEFAULT_WORKER_SCRIPT
     )]
     pub worker_script: PathBuf,
 

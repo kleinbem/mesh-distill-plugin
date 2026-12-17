@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
 import sys
 import time
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -278,6 +280,7 @@ def summarize_results(results: list[dict[str, Any]]) -> dict[str, Any]:
         mean_reasoning = sum(r.get("reasoning_score", 0) for r in rows) / total if total else 0.0
         grounding_violations = sum(1 for r in rows if r.get("grounding_violation"))
         escalations = sum(1 for r in rows if r.get("should_escalate"))
+        request_errors = sum(1 for r in rows if r.get("request_error"))
         latencies = [float(r["elapsed_ms"]) for r in rows if float(r.get("elapsed_ms", 0.0)) > 0]
 
         check_rates: dict[str, float] = {}
@@ -297,6 +300,7 @@ def summarize_results(results: list[dict[str, Any]]) -> dict[str, Any]:
             if total
             else 0.0,
             "escalation_rate_pct": round(100.0 * escalations / total, 1) if total else 0.0,
+            "request_errors": request_errors,
             "latency_p50_ms": _percentile(latencies, 50.0),
             "latency_p95_ms": _percentile(latencies, 95.0),
             "check_rates_pct": check_rates,
@@ -332,14 +336,24 @@ def evaluate_go_no_go(
         a_eval.get("escalation_rate_pct", 0.0) - b_eval.get("escalation_rate_pct", 0.0), 1
     )
 
-    has_eval = int(b_eval.get("count", 0)) > 0 and int(a_eval.get("count", 0)) > 0
+    has_eval = (
+        int(b_eval.get("count", 0)) > 0
+        and int(a_eval.get("count", 0)) > 0
+        and int(b_eval.get("request_errors", 0)) == 0
+        and int(a_eval.get("request_errors", 0)) == 0
+    )
+    has_ctrl = (
+        int(b_ctrl.get("count", 0)) > 0
+        and int(a_ctrl.get("count", 0)) > 0
+        and int(b_ctrl.get("request_errors", 0)) == 0
+        and int(a_ctrl.get("request_errors", 0)) == 0
+    )
     gates = {
         "reasoning_gain": has_eval
         and reasoning_delta >= GO_NO_GO_THRESHOLDS["min_eval_reasoning_delta"],
         "strict_pass_gain": has_eval
         and strict_pass_delta >= GO_NO_GO_THRESHOLDS["min_eval_strict_pass_pp_delta"],
-        "no_control_regression": int(b_ctrl.get("count", 0)) > 0
-        and int(a_ctrl.get("count", 0)) > 0
+        "no_control_regression": has_ctrl
         and control_delta >= GO_NO_GO_THRESHOLDS["min_control_strict_pass_pp_delta"],
         "no_grounding_regression": has_eval and grounding_delta <= 0.0,
     }
@@ -357,6 +371,34 @@ def evaluate_go_no_go(
         },
         "thresholds": dict(GO_NO_GO_THRESHOLDS),
     }
+
+
+def validate_matched_cohorts(
+    base_report: Mapping[str, Any], after_report: Mapping[str, Any]
+) -> None:
+    """Verify baseline and candidate reports cover the exact same benchmark cohort."""
+    if base_report.get("tasks_sha256") != after_report.get("tasks_sha256"):
+        raise ValueError(
+            "mismatched benchmark tasks_sha256 between baseline and candidate evaluation reports"
+        )
+    b_sum = cast(Mapping[str, Any], base_report.get("summary") or {})
+    a_sum = cast(Mapping[str, Any], after_report.get("summary") or {})
+    for split in ("eval", "control"):
+        b_cnt = int(cast(Mapping[str, Any], b_sum.get(split) or {}).get("count", 0))
+        a_cnt = int(cast(Mapping[str, Any], a_sum.get(split) or {}).get("count", 0))
+        if b_cnt != a_cnt:
+            raise ValueError(
+                f"mismatched `{split}` split count between baseline ({b_cnt}) and candidate ({a_cnt})"
+            )
+    b_res = cast(list[dict[str, Any]], base_report.get("results") or [])
+    a_res = cast(list[dict[str, Any]], after_report.get("results") or [])
+    if b_res or a_res:
+        b_ids = {(str(r.get("task_id")), str(r.get("split"))) for r in b_res}
+        a_ids = {(str(r.get("task_id")), str(r.get("split"))) for r in a_res}
+        if len(b_ids) != len(b_res) or len(a_ids) != len(a_res):
+            raise ValueError("evaluation report contains duplicate (task_id, split) entries")
+        if not b_ids or b_ids != a_ids:
+            raise ValueError("baseline and candidate reports do not cover the same task cohort")
 
 
 def chat_completion(
@@ -386,9 +428,11 @@ def chat_completion(
     )
     t0 = time.monotonic()
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - scheme validated above
-        body = json.loads(resp.read().decode("utf-8"))
+        body: object = json.loads(resp.read().decode("utf-8"))
     elapsed_ms = (time.monotonic() - t0) * 1000.0
-    choices_raw = body.get("choices")
+    if not isinstance(body, dict):
+        raise ValueError("chat completion response must be a JSON object")
+    choices_raw = cast(dict[str, object], body).get("choices")
     raw_content: object = None
     if isinstance(choices_raw, list) and choices_raw:
         c0 = cast(list[object], choices_raw)[0]
@@ -405,6 +449,7 @@ def format_comparison(base_path: Path, after_path: Path, teacher_path: Path | No
     base = json.loads(base_path.read_text(encoding="utf-8"))
     after = json.loads(after_path.read_text(encoding="utf-8"))
     teacher = json.loads(teacher_path.read_text(encoding="utf-8")) if teacher_path else None
+    validate_matched_cohorts(base, after)
 
     verdict = evaluate_go_no_go(base["summary"], after["summary"])
     lines = [
@@ -522,10 +567,12 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
 
+    tasks_sha256 = hashlib.sha256(args.tasks.read_bytes()).hexdigest()
     report = {
         "model": args.model,
         "base_url": args.base_url,
         "tasks_file": str(args.tasks),
+        "tasks_sha256": tasks_sha256,
         "summary": summarize_results(results),
         "results": results,
     }

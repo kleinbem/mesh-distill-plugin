@@ -297,6 +297,31 @@ fn job_store_persists_atomically_and_blocks_terminal_reentry() {
         store.plan(nan_spec),
         Err(JobError::InvalidSpec(_))
     ));
+
+    let claimable = store
+        .plan(JobSpec::new(
+            "Qwen/Qwen3-4B".to_string(),
+            dir.path().join("train_sft.jsonl"),
+            dir.path().join("out2"),
+        ))
+        .unwrap();
+    let (claimed, prev_phase) = store
+        .claim_for_run(&claimable.id, Some("worker claimed".into()))
+        .unwrap();
+    assert_eq!(prev_phase, JobPhase::Planned);
+    assert_eq!(claimed.phase, JobPhase::RunningSft);
+    assert!(matches!(
+        store.claim_for_run(&claimable.id, None),
+        Err(JobError::NotStartable { .. })
+    ));
+    let with_pgid = store.set_worker_pgid(&claimable.id, Some(4242)).unwrap();
+    assert_eq!(with_pgid.worker_pgid, Some(4242));
+    let rolled = store
+        .rollback_claim(&claimable.id, prev_phase, Some("spawn failed".into()))
+        .unwrap();
+    assert_eq!(rolled.phase, JobPhase::Planned);
+    assert_eq!(rolled.preempt_count, 0);
+    assert_eq!(rolled.worker_pgid, None);
 }
 
 #[cfg(unix)]

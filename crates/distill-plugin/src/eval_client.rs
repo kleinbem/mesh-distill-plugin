@@ -60,6 +60,12 @@ pub enum EvalClientError {
         #[source]
         source: std::io::Error,
     },
+    /// Local `--model-gguf` file changed while evaluation requests were in flight.
+    #[error("model GGUF at {path} changed during evaluation; refusing to bind mismatched digest")]
+    ModelChangedDuringEval {
+        /// Mutated GGUF path.
+        path: String,
+    },
 }
 
 /// Options for evaluating an `OpenAI`-compatible `/v1/chat/completions` endpoint.
@@ -139,77 +145,13 @@ pub fn evaluate_endpoint(opts: &GradeEndpointOptions<'_>) -> Result<EvalReport, 
             opts.tasks_path.display().to_string(),
         ));
     }
-
-    let agent_cfg = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(opts.timeout_secs)))
-        .build();
-    let agent: ureq::Agent = agent_cfg.into();
-
-    let mut results = Vec::with_capacity(tasks.len());
-    let mut reported_model: Option<String> = None;
-    for task in &tasks {
-        let messages = build_task_messages(task);
-        let payload = json!({
-            "model": opts.model,
-            "messages": messages,
-            "temperature": 0.0,
-            "max_tokens": opts.max_tokens,
-        });
-
-        let payload_bytes = serde_json::to_vec(&payload)?;
-        let t0 = Instant::now();
-        let mut req = agent
-            .post(&endpoint)
-            .header("Content-Type", "application/json");
-        if let Some(key) = opts.api_key {
-            req = req.header("Authorization", &format!("Bearer {key}"));
-        }
-        let mut resp = req
-            .send(payload_bytes.as_slice())
-            .map_err(|err| EvalClientError::Http {
-                endpoint: endpoint.clone(),
-                task_id: task.id.clone(),
-                source: Box::new(err),
-            })?;
-        let raw_body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|err| EvalClientError::Http {
-                endpoint: endpoint.clone(),
-                task_id: task.id.clone(),
-                source: Box::new(err),
-            })?;
-        let body: Value = serde_json::from_str(&raw_body)?;
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        if reported_model.is_none() {
-            reported_model = body
-                .get("model")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-        }
-        let Some(content) = body
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|c| c.first())
-            .and_then(|c0| c0.get("message"))
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_str)
-        else {
-            return Err(EvalClientError::MalformedResponse {
-                endpoint,
-                task_id: task.id.clone(),
-                detail: "missing string choices[0].message.content".to_string(),
-            });
-        };
-
-        let mut graded = grade_task(task, content);
-        graded.elapsed_ms = (elapsed_ms * 10.0).round() / 10.0;
-        results.push(graded);
-    }
-
-    let model_sha256 =
+    let tasks_sha256 = Some(
+        distill_core::sha256_file(opts.tasks_path).map_err(|source| EvalClientError::Io {
+            path: opts.tasks_path.display().to_string(),
+            source,
+        })?,
+    );
+    let pre_model_sha256 =
         match opts.model_gguf {
             Some(gguf_path) => Some(distill_core::sha256_file(gguf_path).map_err(|source| {
                 EvalClientError::Io {
@@ -219,15 +161,119 @@ pub fn evaluate_endpoint(opts: &GradeEndpointOptions<'_>) -> Result<EvalReport, 
             })?),
             None => None,
         };
+
+    #[expect(
+        deprecated,
+        reason = "ring avoids aws-lc-sys CMake/NASM build requirements across Windows ARM64 and 5-OS CI"
+    )]
+    let ring_provider = rustls::crypto::ring::default_provider();
+    let tls_cfg = ureq::tls::TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(ring_provider))
+        .build();
+    let agent_cfg = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(opts.timeout_secs)))
+        .tls_config(tls_cfg)
+        .build();
+    let agent: ureq::Agent = agent_cfg.into();
+
+    let mut results = Vec::with_capacity(tasks.len());
+    let mut reported_model: Option<String> = None;
+    for task in &tasks {
+        let (task_model, graded) = evaluate_single_task(&agent, &endpoint, opts, task)?;
+        if reported_model.is_none() {
+            reported_model = task_model;
+        }
+        results.push(graded);
+    }
+
+    let model_sha256 = match (opts.model_gguf, pre_model_sha256) {
+        (Some(gguf_path), Some(pre_sha)) => {
+            let post_sha =
+                distill_core::sha256_file(gguf_path).map_err(|source| EvalClientError::Io {
+                    path: gguf_path.display().to_string(),
+                    source,
+                })?;
+            if post_sha != pre_sha {
+                return Err(EvalClientError::ModelChangedDuringEval {
+                    path: gguf_path.display().to_string(),
+                });
+            }
+            Some(post_sha)
+        }
+        _ => None,
+    };
     let summary = summarize_results(&results);
     Ok(EvalReport {
         model: reported_model.unwrap_or_else(|| opts.model.to_string()),
         base_url: Some(base),
         tasks_file: Some(opts.tasks_path.display().to_string()),
+        tasks_sha256,
         model_sha256,
         summary,
         results,
     })
+}
+
+fn evaluate_single_task(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    opts: &GradeEndpointOptions<'_>,
+    task: &distill_core::Task,
+) -> Result<(Option<String>, distill_verify::GradedTaskResult), EvalClientError> {
+    let messages = build_task_messages(task);
+    let payload = json!({
+        "model": opts.model,
+        "messages": messages,
+        "temperature": 0.0,
+        "max_tokens": opts.max_tokens,
+    });
+    let payload_bytes = serde_json::to_vec(&payload)?;
+    let t0 = Instant::now();
+    let mut req = agent
+        .post(endpoint)
+        .header("Content-Type", "application/json");
+    if let Some(key) = opts.api_key {
+        req = req.header("Authorization", &format!("Bearer {key}"));
+    }
+    let mut resp = req
+        .send(payload_bytes.as_slice())
+        .map_err(|err| EvalClientError::Http {
+            endpoint: endpoint.to_string(),
+            task_id: task.id.clone(),
+            source: Box::new(err),
+        })?;
+    let raw_body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| EvalClientError::Http {
+            endpoint: endpoint.to_string(),
+            task_id: task.id.clone(),
+            source: Box::new(err),
+        })?;
+    let body: Value = serde_json::from_str(&raw_body)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let reported_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(content) = body
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+        .and_then(|c0| c0.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+    else {
+        return Err(EvalClientError::MalformedResponse {
+            endpoint: endpoint.to_string(),
+            task_id: task.id.clone(),
+            detail: "missing string choices[0].message.content".to_string(),
+        });
+    };
+    let mut graded = grade_task(task, content);
+    graded.elapsed_ms = (elapsed_ms * 10.0).round() / 10.0;
+    Ok((reported_model, graded))
 }
 
 /// Write `report` as pretty JSON to `out_path`.

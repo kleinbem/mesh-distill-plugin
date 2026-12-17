@@ -603,35 +603,6 @@ fn load_eval_report(path: &Path) -> Result<EvalReport, ExportError> {
     Ok(serde_json::from_str(&raw)?)
 }
 
-fn is_loopback_http_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    let host = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
-        if after_bracket.is_empty()
-            || after_bracket
-                .strip_prefix(':')
-                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-        {
-            "[::1]"
-        } else {
-            return false;
-        }
-    } else if let Some((h, port)) = authority.rsplit_once(':') {
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        h
-    } else {
-        authority
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
-}
-
 fn is_filesystem_model_path(model: &str) -> bool {
     if model.starts_with("local-gguf/") {
         return false;
@@ -659,9 +630,7 @@ fn write_sanitized_eval_report(report: &EvalReport, dest: &Path) -> Result<(), E
     clean.tasks_file = clean
         .tasks_file
         .map(|tf| basename_str_cross_os(&tf).to_string());
-    if let Some(url) = &clean.base_url
-        && !is_loopback_http_url(url)
-    {
+    if clean.base_url.is_some() {
         clean.base_url = Some("http://127.0.0.1/v1".to_string());
     }
     let mut bytes = serde_json::to_vec_pretty(&clean)?;
@@ -754,6 +723,27 @@ fn copy_safe_adapter_files(spec: &ModelStageSpec) -> Result<Vec<&'static str>, E
         && ad_src.is_dir()
     {
         let ad_dst = spec.out_dir.join("adapter");
+        let src_canon = fs::canonicalize(ad_src).map_err(|source| ExportError::Io {
+            path: ad_src.display().to_string(),
+            source,
+        })?;
+        let out_canon = fs::canonicalize(&spec.out_dir).map_err(|source| ExportError::Io {
+            path: spec.out_dir.display().to_string(),
+            source,
+        })?;
+        let dst_canon = out_canon.join("adapter");
+        if src_canon == dst_canon
+            || src_canon.starts_with(&dst_canon)
+            || dst_canon.starts_with(&src_canon)
+        {
+            return Err(ExportError::Io {
+                path: ad_src.display().to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "adapter_dir overlaps staging destination out_dir/adapter",
+                ),
+            });
+        }
         if ad_dst.exists() {
             fs::remove_dir_all(&ad_dst).map_err(|source| ExportError::Io {
                 path: ad_dst.display().to_string(),
@@ -953,6 +943,7 @@ pub fn stage_model_repo(spec: &ModelStageSpec) -> Result<PathBuf, ExportError> {
         .as_deref()
         .map(load_eval_report)
         .transpose()?;
+    distill_verify::validate_matched_cohort(&base, &tuned).map_err(ExportError::CohortMismatch)?;
 
     let verdict = evaluate_go_no_go(&base.summary, &tuned.summary, GateThresholds::default());
     let base_name = spec

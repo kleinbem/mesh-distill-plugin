@@ -87,6 +87,9 @@ pub struct EvalReport {
     /// Source benchmark task JSONL filename or path.
     #[serde(default)]
     pub tasks_file: Option<String>,
+    /// Optional SHA-256 of the benchmark task JSONL content evaluated in this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks_sha256: Option<String>,
     /// Optional whole-file SHA-256 of the evaluated local GGUF artifact (binds promotion to evaluated weights).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_sha256: Option<String>,
@@ -282,6 +285,52 @@ pub struct GoNoGoVerdict {
     pub control_strict_pass_pp_delta: f64,
     /// Individual pass/fail outcomes for each of the four gates.
     pub gates: GateCheckResults,
+}
+
+/// Verify that `base` and `tuned` reports evaluated the exact same benchmark cohort and content.
+///
+/// # Errors
+///
+/// Returns an explanatory message if task IDs, splits, split counts, or `tasks_sha256` differ.
+pub fn validate_matched_cohort(base: &EvalReport, tuned: &EvalReport) -> Result<(), String> {
+    if base.tasks_sha256 != tuned.tasks_sha256 {
+        return Err(format!(
+            "benchmark tasks_sha256 mismatch between base ({:?}) and tuned ({:?})",
+            base.tasks_sha256, tuned.tasks_sha256
+        ));
+    }
+    for split in ["eval", "control"] {
+        let b_cnt = base.summary.get(split).map_or(0, |s| s.count);
+        let t_cnt = tuned.summary.get(split).map_or(0, |s| s.count);
+        if b_cnt != t_cnt {
+            return Err(format!(
+                "split `{split}` count mismatch between base ({b_cnt}) and tuned ({t_cnt})"
+            ));
+        }
+    }
+    if !base.results.is_empty() || !tuned.results.is_empty() {
+        let base_ids: BTreeSet<(&str, &str)> = base
+            .results
+            .iter()
+            .map(|r| (r.task_id.as_str(), r.split.as_str()))
+            .collect();
+        let tuned_ids: BTreeSet<(&str, &str)> = tuned
+            .results
+            .iter()
+            .map(|r| (r.task_id.as_str(), r.split.as_str()))
+            .collect();
+        if base_ids.len() != base.results.len() || tuned_ids.len() != tuned.results.len() {
+            return Err(
+                "evaluation report contains duplicate (task_id, split) entries".to_string(),
+            );
+        }
+        if base_ids.is_empty() || base_ids != tuned_ids {
+            return Err(
+                "base and tuned reports do not cover the same (task_id, split) cohort".to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Evaluate pre-registered `#2575` Go/No-Go promotion gates.

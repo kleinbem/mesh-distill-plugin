@@ -17,7 +17,7 @@ use distill_export::{
 };
 use distill_verify::{
     EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go,
-    format_comparison_markdown, grade_task, grade_verdict,
+    format_comparison_markdown, grade_task, grade_verdict, validate_matched_cohort,
 };
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
@@ -26,7 +26,7 @@ use mesh_distill::cli::{Cli, Command, JobCmd, StageHfCmd};
 use mesh_distill::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
 use mesh_distill::hw_probe::run_preflight;
 use mesh_distill::mesh_adapter::{build_manifest, resolved_plugin_name_from_env, run_mesh_plugin};
-use mesh_distill::supervisor::{PreemptPolicy, TrainerSupervisor};
+use mesh_distill::supervisor::{PreemptPolicy, TrainerSupervisor, terminate_recorded_worker_group};
 
 fn load_report(path: &Path) -> Result<EvalReport> {
     let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -119,6 +119,8 @@ fn cmd_compare(base: &Path, tuned: &Path, teacher: Option<&Path>, json_out: bool
     let base_rep = load_report(base)?;
     let tuned_rep = load_report(tuned)?;
     let teacher_rep = teacher.map(load_report).transpose()?;
+    validate_matched_cohort(&base_rep, &tuned_rep)
+        .map_err(|reason| anyhow::anyhow!("refusing comparison: {reason}"))?;
 
     if json_out {
         let verdict = evaluate_go_no_go(
@@ -240,30 +242,22 @@ fn cmd_promote(
 ) -> Result<()> {
     let base_rep = load_report(base_report)?;
     let tuned_rep = load_report(tuned_report)?;
-    if !base_rep.results.is_empty() || !tuned_rep.results.is_empty() {
-        let base_ids: std::collections::BTreeSet<(&str, &str)> = base_rep
-            .results
-            .iter()
-            .map(|r| (r.task_id.as_str(), r.split.as_str()))
-            .collect();
-        let tuned_ids: std::collections::BTreeSet<(&str, &str)> = tuned_rep
-            .results
-            .iter()
-            .map(|r| (r.task_id.as_str(), r.split.as_str()))
-            .collect();
-        if base_ids.is_empty() || base_ids != tuned_ids {
+    validate_matched_cohort(&base_rep, &tuned_rep)
+        .map_err(|reason| anyhow::anyhow!("refusing promotion: {reason}"))?;
+    if !allow_unverified_digest {
+        if tuned_rep.tasks_sha256.is_none() {
             bail!(
-                "refusing promotion: base ({}) and tuned ({}) reports do not cover the same evaluated task set",
+                "refusing promotion: reports ({} / {}) lack `tasks_sha256` benchmark fingerprint; re-run `mesh-distill grade` or pass `--allow-unverified-digest`",
                 base_report.display(),
                 tuned_report.display()
             );
         }
-    }
-    if !allow_unverified_digest && tuned_rep.model_sha256.is_none() {
-        bail!(
-            "refusing promotion: tuned report ({}) has no `model_sha256` binding; record it via `mesh-distill grade --model-gguf <PATH>` or pass `--allow-unverified-digest`",
-            tuned_report.display()
-        );
+        if tuned_rep.model_sha256.is_none() {
+            bail!(
+                "refusing promotion: tuned report ({}) has no `model_sha256` binding; record it via `mesh-distill grade --model-gguf <PATH>` or pass `--allow-unverified-digest`",
+                tuned_report.display()
+            );
+        }
     }
     let verdict = evaluate_go_no_go(
         &base_rep.summary,
@@ -490,6 +484,12 @@ fn run_job_cli(plugin_args: &mesh_distill::cli::PluginArgs, action: JobCmd) -> R
         }
         JobCmd::Cancel { job_id } => {
             let id = JobId::try_new(job_id)?;
+            let current = store.load(&id)?;
+            if matches!(current.phase, JobPhase::RunningSft | JobPhase::RunningDpo)
+                && let Some(pgid) = current.worker_pgid
+            {
+                terminate_recorded_worker_group(pgid);
+            }
             let rec = store.transition(
                 &id,
                 JobPhase::Cancelled,
@@ -498,41 +498,49 @@ fn run_job_cli(plugin_args: &mesh_distill::cli::PluginArgs, action: JobCmd) -> R
             println!("{}", serde_json::to_string_pretty(&rec)?);
             Ok(())
         }
-        JobCmd::Run { job_id } => {
-            let id = JobId::try_new(job_id)?;
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()?;
-            rt.block_on(async move {
-                let policy = if plugin_args.no_preempt {
-                    PreemptPolicy::AllowConcurrent
-                } else {
-                    PreemptPolicy::PreemptOnInference
-                };
-                let sup = TrainerSupervisor::new(
-                    store.clone(),
-                    plugin_args.worker_python.clone(),
-                    plugin_args.worker_script.clone(),
-                    policy,
-                );
-                let _ = sup.start_job(&id).await?;
-                loop {
-                    let st = sup.status().await;
-                    if st.active_job_id.is_none() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                let final_rec = store.load(&id)?;
-                println!("{}", serde_json::to_string_pretty(&final_rec)?);
-                if final_rec.phase != JobPhase::Succeeded {
-                    bail!("job {} finished in phase {:?}", id, final_rec.phase);
-                }
-                Ok(())
-            })
-        }
+        JobCmd::Run { job_id } => run_standalone_job(&store, plugin_args, &job_id),
     }
+}
+
+fn run_standalone_job(
+    store: &JobStore,
+    plugin_args: &mesh_distill::cli::PluginArgs,
+    job_id: &str,
+) -> Result<()> {
+    let id = JobId::try_new(job_id)?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let store = store.clone();
+    rt.block_on(async move {
+        let policy = if plugin_args.no_preempt {
+            PreemptPolicy::AllowConcurrent
+        } else {
+            PreemptPolicy::PreemptOnInference
+        };
+        let sup = TrainerSupervisor::new(
+            store,
+            plugin_args.worker_python.clone(),
+            plugin_args.worker_script.clone(),
+            policy,
+        );
+        let _ = sup.start_job(&id).await?;
+        let final_rec = tokio::select! {
+            settled = sup.wait_until_settled(&id) => settled?,
+            sig = tokio::signal::ctrl_c() => {
+                sig.context("listen for Ctrl-C during standalone job run")?;
+                let _ = sup.preempt_active("interrupted by Ctrl-C").await;
+                sup.shutdown().await;
+                sup.wait_until_settled(&id).await?
+            }
+        };
+        println!("{}", serde_json::to_string_pretty(&final_rec)?);
+        if final_rec.phase != JobPhase::Succeeded {
+            bail!("job {} finished in phase {:?}", id, final_rec.phase);
+        }
+        Ok(())
+    })
 }
 
 fn run_async_plugin(args: mesh_distill::cli::PluginArgs) -> Result<()> {

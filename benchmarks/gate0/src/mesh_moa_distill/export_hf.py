@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, cast
 
-from .grade import evaluate_go_no_go, format_comparison, load_tasks
+from .grade import evaluate_go_no_go, format_comparison, load_tasks, validate_matched_cohorts
 from .schema import normalize_prompt
 
 SAFE_ADAPTER_FILES = (
@@ -61,6 +62,12 @@ def _check_messages_leakage(jsonl_path: Path, key: str, blocked: set[str]) -> in
                     raise ValueError(
                         f"leakage check failed: eval/control prompt found in {jsonl_path}"
                     )
+            for field in ("chosen", "rejected"):
+                val = row.get(field)
+                if isinstance(val, str) and normalize_prompt(val) in blocked:
+                    raise ValueError(
+                        f"leakage check failed: eval/control content found in {jsonl_path}"
+                    )
             count += 1
     return count
 
@@ -87,36 +94,53 @@ def stage_dataset_repo(
     control_tasks = [t for t in all_tasks if t["split"] == "control"]
     blocked = {normalize_prompt(t["prompt"]) for t in eval_tasks + control_tasks}
 
-    # Verify zero prompt leakage from eval/control into staged training records.
+    # Snapshot training files into a private temp directory, verify zero holdout leakage on those
+    # exact copied bytes, and replace stale optional outputs when publishing into out_dir.
     train_rows: list[dict[str, Any]] = []
-    with provenance_path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            user_msgs = [m["content"] for m in row.get("messages", []) if m.get("role") == "user"]
-            for msg in user_msgs:
-                if normalize_prompt(msg) in blocked:
-                    raise ValueError(
-                        f"leakage check failed: eval/control prompt found in {provenance_path}"
-                    )
-            train_rows.append(row)
+    sft_src = prepared_dir / "train_sft.jsonl"
+    dpo_src = prepared_dir / "train_dpo.jsonl"
+    has_sft = sft_src.is_file()
+    has_dpo = dpo_src.is_file()
+    dpo_count = 0
 
-    sft_path = prepared_dir / "train_sft.jsonl"
-    dpo_path = prepared_dir / "train_dpo.jsonl"
-    if sft_path.is_file():
-        _check_messages_leakage(sft_path, "messages", blocked)
-    dpo_count = (
-        _check_messages_leakage(dpo_path, "prompt_messages", blocked) if dpo_path.is_file() else 0
-    )
-
-    manifest = _sanitize_manifest(json.loads(manifest_path.read_text(encoding="utf-8")))
     out_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(provenance_path, out_dir / "train_captured.jsonl")
-    if sft_path.is_file():
-        shutil.copy2(sft_path, out_dir / "train_sft.jsonl")
-    if dpo_path.is_file():
-        shutil.copy2(dpo_path, out_dir / "train_dpo.jsonl")
+    with tempfile.TemporaryDirectory(dir=out_dir) as stage_tmp_raw:
+        stage_tmp = Path(stage_tmp_raw)
+        prov_copy = stage_tmp / "train_captured.jsonl"
+        shutil.copy2(provenance_path, prov_copy)
+        with prov_copy.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                for m in row.get("messages", []):
+                    if normalize_prompt(str(m.get("content", ""))) in blocked:
+                        raise ValueError(
+                            f"leakage check failed: eval/control prompt found in {provenance_path}"
+                        )
+                train_rows.append(row)
+
+        sft_copy = stage_tmp / "train_sft.jsonl"
+        if has_sft:
+            shutil.copy2(sft_src, sft_copy)
+            _check_messages_leakage(sft_copy, "messages", blocked)
+
+        dpo_copy = stage_tmp / "train_dpo.jsonl"
+        if has_dpo:
+            shutil.copy2(dpo_src, dpo_copy)
+            dpo_count = _check_messages_leakage(dpo_copy, "prompt_messages", blocked)
+
+        manifest = _sanitize_manifest(json.loads(manifest_path.read_text(encoding="utf-8")))
+        prov_copy.replace(out_dir / "train_captured.jsonl")
+        if has_sft:
+            sft_copy.replace(out_dir / "train_sft.jsonl")
+        else:
+            (out_dir / "train_sft.jsonl").unlink(missing_ok=True)
+        if has_dpo:
+            dpo_copy.replace(out_dir / "train_dpo.jsonl")
+        else:
+            (out_dir / "train_dpo.jsonl").unlink(missing_ok=True)
+
     (out_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
@@ -142,9 +166,9 @@ def stage_dataset_repo(
     tags_yaml = "\n".join(f"  - {t}" for t in tags)
 
     extra_contents = ""
-    if sft_path.is_file():
+    if has_sft:
         extra_contents += f"- `train_sft.jsonl`: {len(train_rows)} chat-format SFT rows (`messages` only) ready for QLoRA training.\n"
-    if dpo_path.is_file():
+    if has_dpo:
         extra_contents += f"- `train_dpo.jsonl`: {dpo_count} `#3298` worker-draft preference pairs (`prompt_messages`, `chosen`, `rejected`, scores, rejected worker model) for DPO.\n"
 
     stats = manifest.get("stats", {})
@@ -180,7 +204,7 @@ Verified Mixture-of-Agents committee turns captured via `MESH_MOA_CAPTURE_PATH` 
 - Blocked eval/control leaks: {stats.get("skipped_eval_or_control_leak", 0)}
 - Rejected unverified teacher turns: {stats.get("skipped_failed_verification", 0)}
 {f"{chr(10)}## Capture Provenance{chr(10)}{chr(10)}{capture_note}{chr(10)}" if capture_note else ""}
-All prompts are synthetic public benchmark tasks; no private user traffic or credentials are included.
+Holdout `eval`/`control` prompts and local host paths were scrubbed during staging; operators must review multi-turn capture history for private user context before public publication.
 """
     (out_dir / "README.md").write_text(readme, encoding="utf-8")
     return out_dir
@@ -188,6 +212,15 @@ All prompts are synthetic public benchmark tasks; no private user traffic or cre
 
 def _copy_safe_adapter_files(adapter_dir: Path, dest_dir: Path) -> list[str]:
     """Copy SafeTensors + JSON/Jinja adapter artifacts only (skips pickle .bin and ref/)."""
+    src_resolved = adapter_dir.resolve()
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    dst_resolved = dest_dir.parent.resolve() / dest_dir.name
+    if (
+        src_resolved == dst_resolved
+        or src_resolved.is_relative_to(dst_resolved)
+        or dst_resolved.is_relative_to(src_resolved)
+    ):
+        raise ValueError(f"adapter_dir ({adapter_dir}) overlaps staging destination ({dest_dir})")
     if dest_dir.exists() or dest_dir.is_symlink():
         if dest_dir.is_dir() and not dest_dir.is_symlink():
             shutil.rmtree(dest_dir)
@@ -218,20 +251,7 @@ def _sanitize_eval_report_obj(rep: dict[str, Any]) -> dict[str, Any]:
         clean["model"] = _basename(model_val)
     if clean.get("tasks_file") is not None:
         clean["tasks_file"] = _basename(clean["tasks_file"])
-    url = str(clean.get("base_url") or "")
-    if url and (
-        "@" in url
-        or not url.startswith(
-            (
-                "http://127.0.0.1/",
-                "http://127.0.0.1:",
-                "http://localhost/",
-                "http://localhost:",
-                "http://[::1]/",
-                "http://[::1]:",
-            )
-        )
-    ):
+    if clean.get("base_url") is not None:
         clean["base_url"] = "http://127.0.0.1/v1"
     return clean
 
@@ -257,10 +277,24 @@ def stage_model_repo(
     """Create a local Hugging Face Model Card + metadata staging directory."""
     base = json.loads(base_report.read_text(encoding="utf-8"))
     tuned = json.loads(tuned_report.read_text(encoding="utf-8"))
+    validate_matched_cohorts(base, tuned)
     verdict = evaluate_go_no_go(base["summary"], tuned["summary"])
     comparison_md = format_comparison(base_report, tuned_report, teacher_report)
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    for stale_name in (
+        "eval-teacher.json",
+        "run_config.json",
+        "dpo_config.json",
+        "artifact-manifest.json",
+    ):
+        (out_dir / stale_name).unlink(missing_ok=True)
+    if adapter_dir is None or not adapter_dir.is_dir():
+        stale_adapter = out_dir / "adapter"
+        if stale_adapter.is_symlink():
+            stale_adapter.unlink()
+        elif stale_adapter.is_dir():
+            shutil.rmtree(stale_adapter)
     (out_dir / "eval-base.json").write_text(
         json.dumps(_sanitize_eval_report_obj(base), indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",

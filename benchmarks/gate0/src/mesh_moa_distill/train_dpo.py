@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .train_lora import _apply_chat_template, sha256_file
+from .train_lora import _apply_chat_template, _pretrained_dtype_kwarg, sha256_file
 
 
 def format_dpo_row(tokenizer: Any, row: dict[str, Any]) -> dict[str, str]:
@@ -74,8 +74,8 @@ def run_dpo_training(
     base = AutoModelForCausalLM.from_pretrained(
         base_model,
         quantization_config=quant_config,
-        dtype=compute_dtype,
         device_map="auto",
+        **_pretrained_dtype_kwarg(AutoModelForCausalLM, compute_dtype),
     )
     base.config.use_cache = False
     model = PeftModel.from_pretrained(base, str(sft_adapter_dir), is_trainable=True)
@@ -111,6 +111,7 @@ def run_dpo_training(
         per_device_train_batch_size=batch_size,
         gradient_accumulation_steps=grad_accum,
         max_length=max_seq_len,
+        max_prompt_length=None,
         gradient_checkpointing=True,
         optim="paged_adamw_8bit",
         lr_scheduler_type="cosine",
