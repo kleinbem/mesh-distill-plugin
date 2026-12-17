@@ -4,4 +4,5 @@ pub mod cli;
 pub mod eval_client;
 pub mod hw_probe;
 pub mod mesh_adapter;
+pub mod post_train;
 pub mod supervisor;

@@ -1,4 +1,4 @@
 name = "mesh-distill"
-version = "0.1.1"
+version = "0.2.0"
 description = "Idle-GPU MoA distillation, deterministic verification, and bounded LoRA/DPO trainer plugin for Mesh-LLM."
 command = "mesh-distill"

@@ -9,18 +9,19 @@ use std::time::Duration;
 use anyhow::Result;
 use distill_core::{
     DraftRecovery, JobId, JobSpec, PrepareOptions, VerificationMode, prepare_dataset,
+    prepare_open_traffic_dataset,
 };
 use distill_verify::{
-    EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go, grade_verdict,
-    validate_matched_cohort,
+    EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go,
+    grade_open_traffic_candidate, grade_verdict, infer_open_traffic_spec, validate_matched_cohort,
 };
 use mesh_llm_plugin::inference_observation::{InferenceObservationItem, inference_observation};
 use mesh_llm_plugin::plugin_status::plugin_status;
 use mesh_llm_plugin::{
     OperationRouter, PROTOCOL_VERSION, PluginContext, PluginError, PluginMetadata, PluginRuntime,
-    PluginStartupPolicy, SimplePlugin, capability, config_boolean, config_path, config_schema,
-    config_setting, config_string, host_capabilities, json_schema_operation, operation,
-    plugin_manifest, plugin_server_info_full, proto,
+    PluginStartupPolicy, SimplePlugin, capability, config_boolean, config_integer, config_path,
+    config_schema, config_setting, config_string, host_capabilities, json_schema_operation,
+    operation, plugin_manifest, plugin_server_info_full, proto,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -28,8 +29,9 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::cli::{DEFAULT_WORKER_PYTHON, PluginArgs};
+use crate::cli::{DEFAULT_WORKER_PYTHON, DEFAULT_WORKER_SCRIPT, PluginArgs};
 use crate::hw_probe::run_preflight;
+use crate::post_train::{PostTrainOptions, build_post_train_pipeline};
 use crate::supervisor::{PreemptPolicy, TrainerSupervisor};
 
 /// Crate version exposed in plugin server metadata.
@@ -108,7 +110,8 @@ struct EmptyArgs {}
 #[derive(Debug, Deserialize, JsonSchema)]
 struct PrepareOpArgs {
     capture_paths: Vec<String>,
-    tasks_path: String,
+    #[serde(default)]
+    tasks_path: Option<String>,
     out_dir: String,
     #[serde(default = "default_two")]
     min_drafts: usize,
@@ -116,6 +119,10 @@ struct PrepareOpArgs {
     min_score: u32,
     #[serde(default)]
     recover_verified_drafts: bool,
+    #[serde(default)]
+    open_traffic: bool,
+    #[serde(default)]
+    holdout_tasks_path: Option<String>,
 }
 
 const fn default_two() -> usize {
@@ -138,6 +145,20 @@ struct PlanJobOpArgs {
     lora_r: u32,
     #[serde(default = "default_lora_alpha")]
     lora_alpha: u32,
+    #[serde(default)]
+    export_gguf: bool,
+    #[serde(default)]
+    skippy_quantize_bin: Option<String>,
+    #[serde(default)]
+    promote_base_report_path: Option<String>,
+    #[serde(default)]
+    promote_tuned_report_path: Option<String>,
+    #[serde(default)]
+    promote_eval_base_url: Option<String>,
+    #[serde(default)]
+    promote_tasks_path: Option<String>,
+    #[serde(default)]
+    promote_slot_dir: Option<String>,
 }
 
 const fn default_seq_len() -> u32 {
@@ -179,8 +200,8 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
         )
         .setting(
             config_setting("worker_script", config_path())
-                .description("Path to workers/cuda-qlora/worker.py.")
-                .default_value(&json!("workers/cuda-qlora/worker.py")),
+                .description("Path to isolated GPU worker script (workers/cuda-qlora/worker.py or workers/mlx-lora/worker.py).")
+                .default_value(&json!(DEFAULT_WORKER_SCRIPT)),
         )
         .setting(
             config_setting("preempt_on_inference", config_boolean())
@@ -188,6 +209,13 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
                     "Immediately reap active training workers when local host inference starts.",
                 )
                 .default_value(&json!(true)),
+        )
+        .setting(
+            config_setting("auto_resume_idle_secs", config_integer())
+                .description(
+                    "Automatically resume Preempted training jobs once local inference stays idle for this many seconds (0 disables).",
+                )
+                .default_value(&json!(0)),
         );
 
     plugin_manifest()
@@ -387,7 +415,7 @@ fn register_status_and_check_ops(
     );
 }
 
-fn register_prepare_and_compare_ops(router: &mut OperationRouter) {
+fn register_prepare_op(router: &mut OperationRouter) {
     router.add_json::<PrepareOpArgs, Value, _>(
         json_schema_operation::<PrepareOpArgs>(
             "prepare",
@@ -401,6 +429,40 @@ fn register_prepare_and_compare_ops(router: &mut OperationRouter) {
                         args.min_score
                     )));
                 }
+                let tasks_path = args
+                    .tasks_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                let holdout_path = match args.holdout_tasks_path.as_deref() {
+                    Some(raw) if raw.trim().is_empty() => {
+                        return Err(PluginError::invalid_params(
+                            "holdout_tasks_path cannot be empty",
+                        ));
+                    }
+                    Some(raw) => Some(PathBuf::from(raw)),
+                    None => None,
+                };
+                if args.open_traffic {
+                    if tasks_path.is_some() {
+                        return Err(PluginError::invalid_params(
+                            "tasks_path cannot be combined with open_traffic=true; pass holdout_tasks_path to block held-out evaluation prompts",
+                        ));
+                    }
+                } else {
+                    if holdout_path.is_some() {
+                        return Err(PluginError::invalid_params(
+                            "holdout_tasks_path requires open_traffic=true",
+                        ));
+                    }
+                    if tasks_path.is_none() {
+                        return Err(PluginError::invalid_params(
+                            "tasks_path is required when open_traffic is false",
+                        ));
+                    }
+                }
+
                 let manifest = tokio::task::spawn_blocking(move || {
                     let opts = PrepareOptions {
                         min_drafts: args.min_drafts,
@@ -413,13 +475,28 @@ fn register_prepare_and_compare_ops(router: &mut OperationRouter) {
                             DraftRecovery::Disabled
                         },
                     };
-                    prepare_dataset(
-                        &args.capture_paths,
-                        args.tasks_path,
-                        args.out_dir,
-                        &opts,
-                        grade_verdict,
-                    )
+                    if args.open_traffic {
+                        prepare_open_traffic_dataset(
+                            &args.capture_paths,
+                            holdout_path.as_deref(),
+                            args.out_dir,
+                            &opts,
+                            |rec, raw| {
+                                let spec = infer_open_traffic_spec(rec);
+                                grade_open_traffic_candidate(&spec, raw)
+                            },
+                        )
+                    } else {
+                        let resolved_tasks =
+                            tasks_path.expect("validated non-empty tasks_path above");
+                        prepare_dataset(
+                            &args.capture_paths,
+                            resolved_tasks,
+                            args.out_dir,
+                            &opts,
+                            grade_verdict,
+                        )
+                    }
                 })
                 .await
                 .map_err(|e| PluginError::internal(format!("prepare join error: {e}")))?
@@ -429,7 +506,9 @@ fn register_prepare_and_compare_ops(router: &mut OperationRouter) {
             })
         },
     );
+}
 
+fn register_compare_op(router: &mut OperationRouter) {
     router.add_json::<CompareOpArgs, Value, _>(
         json_schema_operation::<CompareOpArgs>(
             "compare",
@@ -482,6 +561,16 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
                     spec.max_seq_len = args.max_seq_len;
                     spec.lora_r = args.lora_r;
                     spec.lora_alpha = args.lora_alpha;
+                    spec.post_train = build_post_train_pipeline(PostTrainOptions {
+                        export_gguf: args.export_gguf,
+                        skippy_quantize_bin: args.skippy_quantize_bin.map(PathBuf::from),
+                        promote_base_report: args.promote_base_report_path.map(PathBuf::from),
+                        promote_tuned_report: args.promote_tuned_report_path.map(PathBuf::from),
+                        promote_eval_url: args.promote_eval_base_url,
+                        promote_tasks: args.promote_tasks_path.map(PathBuf::from),
+                        promote_slot_dir: args.promote_slot_dir.map(PathBuf::from),
+                    })
+                    .map_err(|e| PluginError::invalid_params(e.to_string()))?;
                     let rec = tokio::task::spawn_blocking(move || sup.open_store()?.plan(spec))
                         .await
                         .map_err(|e| PluginError::internal(format!("plan_job join failed: {e}")))?
@@ -609,7 +698,8 @@ pub fn build_plugin(
         &caps,
         args.mesh_llm.clone(),
     );
-    register_prepare_and_compare_ops(&mut router);
+    register_prepare_op(&mut router);
+    register_compare_op(&mut router);
     register_job_ops(&mut router, supervisor.clone());
 
     let init_caps = caps;
@@ -678,6 +768,11 @@ pub async fn run_mesh_plugin(args: PluginArgs) -> Result<()> {
         args.worker_script.clone(),
         policy,
     );
+    if args.auto_resume_idle_secs > 0 {
+        supervisor
+            .set_auto_resume_cooldown(Some(Duration::from_secs(args.auto_resume_idle_secs)))
+            .await;
+    }
     let obs_handle = ObservationHandle::default();
     let plugin = build_plugin(&args, supervisor.clone(), &obs_handle);
 

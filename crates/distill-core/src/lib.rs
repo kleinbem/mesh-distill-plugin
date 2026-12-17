@@ -8,8 +8,12 @@ mod schema;
 pub use capture::{
     CapturePrepError, DraftRecovery, GradeVerdict, PrepareOptions, PrepareStats, PreparedDpoRow,
     PreparedProvenanceRow, PreparedSftRow, VerificationMode, prepare_dataset,
+    prepare_open_traffic_dataset,
 };
-pub use job::{JobError, JobId, JobPhase, JobRecord, JobSpec, JobStore};
+pub use job::{
+    JobError, JobId, JobPhase, JobRecord, JobSpec, JobStore, LlamaCppExportSpec, PostTrainPipeline,
+    PostTrainPromoteSpec, PostTrainQuantizeSpec,
+};
 pub use manifest::{
     BundleManifest, PrepareFilters, PrepareManifest, PrepareOutputs, hash_directory, sha256_bytes,
     sha256_file,

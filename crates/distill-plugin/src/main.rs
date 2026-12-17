@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use distill_core::{
     DraftRecovery, JobId, JobPhase, JobSpec, JobStore, PrepareOptions, SchemaMode, Split, TaskSpec,
-    VerificationMode, load_tasks, prepare_dataset,
+    VerificationMode, load_tasks, prepare_dataset, prepare_open_traffic_dataset,
 };
 use distill_export::{
     DatasetStageSpec, ExportBackend, ModelStageSpec, build_export_plan, promote_verified_if_go,
@@ -17,7 +17,8 @@ use distill_export::{
 };
 use distill_verify::{
     EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go,
-    format_comparison_markdown, grade_task, grade_verdict, validate_matched_cohort,
+    format_comparison_markdown, grade_open_traffic_candidate, grade_task, grade_verdict,
+    infer_open_traffic_spec, validate_matched_cohort,
 };
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
@@ -26,6 +27,7 @@ use mesh_distill::cli::{Cli, Command, JobCmd, StageHfCmd};
 use mesh_distill::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
 use mesh_distill::hw_probe::run_preflight;
 use mesh_distill::mesh_adapter::{build_manifest, resolved_plugin_name_from_env, run_mesh_plugin};
+use mesh_distill::post_train::{PostTrainOptions, build_post_train_pipeline};
 use mesh_distill::supervisor::{PreemptPolicy, TrainerSupervisor, terminate_recorded_worker_group};
 
 fn load_report(path: &Path) -> Result<EvalReport> {
@@ -110,7 +112,10 @@ fn cmd_check(plugin_args: &mesh_distill::cli::PluginArgs, json_out: bool) -> Res
             "  quantizers: skippy-quantize={} llama-quantize={}",
             report.skippy_quantize_found, report.llama_quantize_found
         );
-        println!("  worker python: {:?}", report.worker_python_version);
+        println!(
+            "  worker python: {:?} (mlx_lm={})",
+            report.worker_python_version, report.mlx_lm_found
+        );
     }
     Ok(())
 }
@@ -274,6 +279,10 @@ fn cmd_promote(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI subcommand handler directly receives parsed options from clap"
+)]
 fn cmd_prepare(
     captures: &[std::path::PathBuf],
     tasks: &Path,
@@ -282,7 +291,12 @@ fn cmd_prepare(
     min_score: u32,
     no_grade_filter: bool,
     recover_verified_drafts: bool,
+    open_traffic: bool,
+    holdout_tasks: Option<&Path>,
 ) -> Result<()> {
+    if !open_traffic && holdout_tasks.is_some() {
+        bail!("--holdout-tasks requires --open-traffic");
+    }
     let opts = PrepareOptions {
         min_drafts,
         verification: if no_grade_filter {
@@ -296,7 +310,14 @@ fn cmd_prepare(
             DraftRecovery::Disabled
         },
     };
-    let manifest = prepare_dataset(captures, tasks, out_dir, &opts, grade_verdict)?;
+    let manifest = if open_traffic {
+        prepare_open_traffic_dataset(captures, holdout_tasks, out_dir, &opts, |rec, raw| {
+            let spec = infer_open_traffic_spec(rec);
+            grade_open_traffic_candidate(&spec, raw)
+        })?
+    } else {
+        prepare_dataset(captures, tasks, out_dir, &opts, grade_verdict)?
+    };
     println!("{}", serde_json::to_string_pretty(&manifest.stats)?);
     Ok(())
 }
@@ -374,6 +395,8 @@ fn main() -> Result<()> {
             min_score,
             no_grade_filter,
             recover_verified_drafts,
+            open_traffic,
+            holdout_tasks,
         }) => cmd_prepare(
             &captures,
             &tasks,
@@ -382,6 +405,8 @@ fn main() -> Result<()> {
             min_score,
             no_grade_filter,
             recover_verified_drafts,
+            open_traffic,
+            holdout_tasks.as_deref(),
         ),
         Some(Command::Grade {
             base_url,
@@ -453,20 +478,21 @@ fn main() -> Result<()> {
 fn run_job_cli(plugin_args: &mesh_distill::cli::PluginArgs, action: JobCmd) -> Result<()> {
     let store = JobStore::open(&plugin_args.jobs_dir).context("open JobStore")?;
     match action {
-        JobCmd::Plan {
-            base_model,
-            train_sft,
-            train_dpo,
-            output_dir,
-            max_seq_len,
-            lora_r,
-            lora_alpha,
-        } => {
-            let mut spec = JobSpec::new(base_model, train_sft, output_dir);
-            spec.train_dpo_path = train_dpo;
-            spec.max_seq_len = max_seq_len;
-            spec.lora_r = lora_r;
-            spec.lora_alpha = lora_alpha;
+        JobCmd::Plan(args) => {
+            let mut spec = JobSpec::new(args.base_model, args.train_sft, args.output_dir);
+            spec.train_dpo_path = args.train_dpo;
+            spec.max_seq_len = args.max_seq_len;
+            spec.lora_r = args.lora_r;
+            spec.lora_alpha = args.lora_alpha;
+            spec.post_train = build_post_train_pipeline(PostTrainOptions {
+                export_gguf: args.export_gguf,
+                skippy_quantize_bin: args.skippy_quantize,
+                promote_base_report: args.promote_base_report,
+                promote_tuned_report: args.promote_tuned_report,
+                promote_eval_url: args.promote_eval_url,
+                promote_tasks: args.promote_tasks,
+                promote_slot_dir: args.promote_slot_dir,
+            })?;
             let rec = store.plan(spec)?;
             println!("{}", serde_json::to_string_pretty(&rec)?);
             Ok(())
@@ -531,6 +557,12 @@ fn run_standalone_job(
             plugin_args.worker_script.clone(),
             policy,
         );
+        if plugin_args.auto_resume_idle_secs > 0 {
+            sup.set_auto_resume_cooldown(Some(Duration::from_secs(
+                plugin_args.auto_resume_idle_secs,
+            )))
+            .await;
+        }
         let _ = sup.start_job(&id).await?;
         let sup_for_settle = sup.clone();
         let id_for_settle = id.clone();

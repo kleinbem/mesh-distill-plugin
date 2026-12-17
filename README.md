@@ -26,13 +26,13 @@ Evaluated end-to-end through **unmodified `mesh-llm serve`** (`Q4_K_M`, `2.53 Gi
 ## Architecture (`layerstream` Coordinator Pattern)
 
 - **Rust Control Plane & Verifier (~10–15 MiB idle RSS, 0 MB GPU memory):**
-  - `crates/distill-core`: `#3298` `moa-turns.jsonl` ingestion, `--recover-verified-drafts` (`+58%` verified yield in Gate 0), `#3298` worker-draft DPO preference mining, closed-world prompt leak guard, SHA-256 `bundle-manifest.json`, and atomic (`temp + fsync + rename`) restart-safe `JobStore`.
-  - `crates/distill-verify`: In-memory read-only SQLite execution grader (`rusqlite`, `PRAGMA query_only = ON`), sandboxed `jq` runner, CLI regex & plain-text control graders, and pre-registered `#2575` `GO / NO-GO` gate.
+  - `crates/distill-core`: `#3298` `moa-turns.jsonl` ingestion (both benchmark-suite and `--open-traffic` modes), `--recover-verified-drafts` (`+58%` verified yield in Gate 0), `#3298` worker-draft DPO preference mining, closed-world prompt leak guard, SHA-256 `bundle-manifest.json`, and atomic (`temp + fsync + rename`) restart-safe `JobStore`.
+  - `crates/distill-verify`: In-memory read-only SQLite execution grader (`rusqlite`, `PRAGMA query_only = ON`), sandboxed `jq` runner, CLI regex & plain-text control graders, open-traffic JSON-Schema / `OpenAI` `tools` / multi-draft consensus verifier, and pre-registered `#2575` `GO / NO-GO` gate.
   - `crates/distill-export`: `skippy-quantize` and `llama.cpp` GGUF export plans, gate-enforced atomic `promote` / `rollback`, and host-path-free Hugging Face Dataset/Model staging.
-  - `crates/distill-plugin`: Dual-mode standalone `mesh-distill` CLI and native Mesh-LLM v3 plugin (`model-trainer.v1`).
-- **Instant Inference Preemption & 0 MB Idle VRAM:**
+  - `crates/distill-plugin`: Dual-mode standalone `mesh-distill` CLI and native Mesh-LLM v3 plugin (`model-trainer.v1`) with optional post-training `ExportingGguf -> EvaluatingGate -> Promoted` automation.
+- **Instant Inference Preemption, Idle Auto-Resume & Multi-Backend Workers (`CUDA` + Apple Silicon `MLX`):**
   - Subscribes to Mesh-LLM's `local_inference_observation.v1` stream.
-  - Spawns GPU training (`workers/cuda-qlora/worker.py`) inside a dedicated Unix process group (`process_group(0)`). The instant local inference begins, `TrainerSupervisor` sends `SIGKILL` to `-pgid` and reaps the worker synchronously so the OS kernel reclaims **100%** of VRAM and CUDA driver context (`JobPhase::Preempted`).
+  - Spawns GPU training (`workers/cuda-qlora/worker.py` on Linux/Windows CUDA, or `workers/mlx-lora/worker.py` on `macos-aarch64` Apple Silicon unified memory) inside a dedicated process group. The instant local inference begins, `TrainerSupervisor` terminates the worker group and reaps it synchronously so the OS kernel reclaims **100%** of VRAM / Metal unified memory (`JobPhase::Preempted`), then automatically resumes `Preempted` jobs once inference stays quiet for `auto_resume_idle_secs`.
 
 ## Usage with Mesh-LLM
 
@@ -52,6 +52,7 @@ allow_inference_observation = true
 [plugin.settings]
 jobs_dir = "/var/lib/mesh-llm/distill-jobs"
 preempt_on_inference = true
+auto_resume_idle_secs = 60
 ```
 
 ## Standalone CLI
@@ -64,6 +65,7 @@ mesh-distill check
 mesh-distill verify-suite --tasks benchmarks/gate0/prompts/fleet_sql_tasks.jsonl
 
 # 3. Ingest #3298 captures -> recover verified worker drafts -> SFT + DPO datasets
+#    (pass --open-traffic for live JSON-Schema / OpenAI tool-call turns without a training tasks.jsonl)
 mesh-distill prepare \
   --capture data/raw/moa-turns.jsonl \
   --tasks benchmarks/gate0/prompts/fleet_sql_tasks.jsonl \
@@ -71,7 +73,8 @@ mesh-distill prepare \
   --min-drafts 2 \
   --recover-verified-drafts
 
-# 4. Plan and run an isolated bounded QLoRA + #3298 DPO job
+# 4. Plan and run an isolated bounded QLoRA/MLX LoRA + #3298 DPO job
+#    (optionally add --export-gguf --promote-base-report results/base.json --promote-eval-url http://127.0.0.1:9338/v1 --promote-tasks ...)
 mesh-distill job plan \
   --base-model Qwen/Qwen3-4B \
   --train-sft data/prepared/train_sft.jsonl \

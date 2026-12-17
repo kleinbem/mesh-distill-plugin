@@ -29,7 +29,11 @@ pub struct Cli {
 pub const DEFAULT_WORKER_PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
 
 /// Default relative path to the packaged GPU worker script inside a release archive or repo checkout.
-pub const DEFAULT_WORKER_SCRIPT: &str = "workers/cuda-qlora/worker.py";
+pub const DEFAULT_WORKER_SCRIPT: &str = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    "workers/mlx-lora/worker.py"
+} else {
+    "workers/cuda-qlora/worker.py"
+};
 
 /// Shared daemon/plugin configuration options.
 #[derive(Debug, Clone, Args)]
@@ -73,6 +77,15 @@ pub struct PluginArgs {
     /// Disable automatic GPU worker preemption on incoming local inference.
     #[arg(long, global = true)]
     pub no_preempt: bool,
+
+    /// Automatically resume `Preempted` jobs once local inference has stayed idle for this many seconds (`0` disables).
+    #[arg(
+        long,
+        global = true,
+        env = "MESH_DISTILL_AUTO_RESUME_IDLE_SECS",
+        default_value_t = 0
+    )]
+    pub auto_resume_idle_secs: u64,
 }
 
 /// Subcommands supported by `mesh-distill`.
@@ -125,6 +138,12 @@ pub enum Command {
         /// Rescue unverified reducer finals using verified `#3298` worker drafts.
         #[arg(long)]
         recover_verified_drafts: bool,
+        /// Verify open-traffic `#3298` turns via JSON-Schema, `OpenAI` tool-call contracts, and draft consensus without a training `tasks.jsonl`.
+        #[arg(long)]
+        open_traffic: bool,
+        /// Optional held-out evaluation `tasks.jsonl` suite whose `eval`/`control` prompts must still be blocked in `--open-traffic` mode.
+        #[arg(long)]
+        holdout_tasks: Option<PathBuf>,
     },
 
     /// Evaluate a live `OpenAI`-compatible `mesh-llm serve` endpoint on `eval,control` splits.
@@ -322,33 +341,58 @@ pub enum StageHfCmd {
     },
 }
 
+/// Arguments for `mesh-distill job plan`.
+#[derive(Debug, Clone, Args)]
+pub struct JobPlanArgs {
+    /// Base Hugging Face model ID.
+    #[arg(long, default_value = "Qwen/Qwen3-4B")]
+    pub base_model: String,
+    /// Path to `train_sft.jsonl`.
+    #[arg(long)]
+    pub train_sft: PathBuf,
+    /// Optional path to `train_dpo.jsonl`.
+    #[arg(long)]
+    pub train_dpo: Option<PathBuf>,
+    /// Output checkpoint directory.
+    #[arg(long)]
+    pub output_dir: PathBuf,
+    /// Maximum sequence length in tokens.
+    #[arg(long, default_value_t = 2048)]
+    pub max_seq_len: u32,
+    /// `LoRA` rank `r`.
+    #[arg(long, default_value_t = 16)]
+    pub lora_r: u32,
+    /// `LoRA` scaling factor `alpha`.
+    #[arg(long, default_value_t = 32)]
+    pub lora_alpha: u32,
+    /// Run post-training GGUF conversion and quantization (`ExportingGguf`).
+    #[arg(long)]
+    pub export_gguf: bool,
+    /// Optional `skippy-quantize` executable path used when `--export-gguf` is set.
+    #[arg(long)]
+    pub skippy_quantize: Option<PathBuf>,
+    /// Optional baseline evaluation report JSON enabling post-export Go/No-Go comparison and slot promotion (`EvaluatingGate`).
+    #[arg(long)]
+    pub promote_base_report: Option<PathBuf>,
+    /// Optional live `OpenAI`-compatible `/v1` endpoint URL to grade during post-export promotion.
+    #[arg(long)]
+    pub promote_eval_url: Option<String>,
+    /// Optional benchmark `tasks.jsonl` path used with `--promote-eval-url`.
+    #[arg(long)]
+    pub promote_tasks: Option<PathBuf>,
+    /// Optional pre-computed tuned evaluation report JSON used when `--promote-eval-url` is omitted.
+    #[arg(long)]
+    pub promote_tuned_report: Option<PathBuf>,
+    /// Destination promotion slot directory (`active.json`) used with `--promote-base-report`.
+    #[arg(long)]
+    pub promote_slot_dir: Option<PathBuf>,
+}
+
 /// Subcommands under `mesh-distill job`.
 #[derive(Debug, Subcommand)]
 pub enum JobCmd {
     /// Persist a new planned `QLoRA` SFT (+ optional DPO) job.
-    Plan {
-        /// Base Hugging Face model ID.
-        #[arg(long, default_value = "Qwen/Qwen3-4B")]
-        base_model: String,
-        /// Path to `train_sft.jsonl`.
-        #[arg(long)]
-        train_sft: PathBuf,
-        /// Optional path to `train_dpo.jsonl`.
-        #[arg(long)]
-        train_dpo: Option<PathBuf>,
-        /// Output checkpoint directory.
-        #[arg(long)]
-        output_dir: PathBuf,
-        /// Maximum sequence length in tokens.
-        #[arg(long, default_value_t = 2048)]
-        max_seq_len: u32,
-        /// `LoRA` rank `r`.
-        #[arg(long, default_value_t = 16)]
-        lora_r: u32,
-        /// `LoRA` scaling factor `alpha`.
-        #[arg(long, default_value_t = 32)]
-        lora_alpha: u32,
-    },
+    Plan(Box<JobPlanArgs>),
     /// Show one durable job record.
     Status {
         /// Target job identifier.

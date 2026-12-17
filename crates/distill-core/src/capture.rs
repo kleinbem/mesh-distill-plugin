@@ -757,23 +757,478 @@ where
         .count();
     stats.kept_dpo_pairs = dpo_rows.len();
 
+    let manifest = PrepareManifest::new(capture_paths, tasks_path, options, stats);
+    write_prepared_outputs(out_dir, &acc.kept_sft, &acc.kept_meta, &dpo_rows, &manifest)?;
+    Ok(manifest)
+}
+
+fn write_prepared_outputs(
+    out_dir: &Path,
+    sft_rows: &[PreparedSftRow],
+    meta_rows: &[PreparedProvenanceRow],
+    dpo_rows: &[PreparedDpoRow],
+    manifest: &PrepareManifest,
+) -> Result<(), CapturePrepError> {
     fs::create_dir_all(out_dir).map_err(|source| CapturePrepError::Io {
         path: out_dir.display().to_string(),
         source,
     })?;
-    write_jsonl(&out_dir.join("train_sft.jsonl"), &acc.kept_sft)?;
-    write_jsonl(&out_dir.join("train_provenance.jsonl"), &acc.kept_meta)?;
-    write_jsonl(&out_dir.join("train_dpo.jsonl"), &dpo_rows)?;
+    write_jsonl(&out_dir.join("train_sft.jsonl"), sft_rows)?;
+    write_jsonl(&out_dir.join("train_provenance.jsonl"), meta_rows)?;
+    write_jsonl(&out_dir.join("train_dpo.jsonl"), dpo_rows)?;
 
-    let manifest = PrepareManifest::new(capture_paths, tasks_path, options, stats);
     let manifest_path = out_dir.join("manifest.json");
-    let mut manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    let mut manifest_bytes = serde_json::to_vec_pretty(manifest)?;
     manifest_bytes.push(b'\n');
     write_bytes_atomic(&manifest_path, &manifest_bytes)?;
     #[cfg(unix)]
     if let Ok(dir) = File::open(out_dir) {
         let _ = dir.sync_all();
     }
+    Ok(())
+}
 
+fn extract_final_assistant_text(final_obj: &Map<String, Value>) -> Option<String> {
+    if let Some(content) = final_obj
+        .get("content")
+        .and_then(Value::as_str)
+        .map(strip_thinking)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(content);
+    }
+    let tool_calls = final_obj.get("tool_calls").and_then(Value::as_array)?;
+    if tool_calls.is_empty() {
+        return None;
+    }
+    let mut blocks = Vec::with_capacity(tool_calls.len());
+    for tc in tool_calls {
+        let obj = tc.as_object()?;
+        let func = obj
+            .get("function")
+            .and_then(Value::as_object)
+            .unwrap_or(obj);
+        let name = func.get("name").and_then(Value::as_str)?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let raw_args = func.get("arguments")?;
+        let args_val = if let Some(s) = raw_args.as_str() {
+            serde_json::from_str::<Value>(s).ok()?
+        } else {
+            raw_args.clone()
+        };
+        let call_json = serde_json::to_string(&serde_json::json!({
+            "name": name,
+            "arguments": args_val,
+        }))
+        .ok()?;
+        blocks.push(format!("<tool_call>\n{call_json}\n</tool_call>"));
+    }
+    Some(blocks.join("\n"))
+}
+
+fn is_final_truncated(rec: &Map<String, Value>, final_obj: &Map<String, Value>) -> bool {
+    let top_len = rec.get("finish_reason").and_then(Value::as_str) == Some("length");
+    let msg_len = final_obj.get("finish_reason").and_then(Value::as_str) == Some("length");
+    top_len || msg_len
+}
+
+fn canonicalize_open_candidate<F>(
+    rec: &Map<String, Value>,
+    raw_text: &str,
+    evaluate_fn: &mut F,
+) -> GradeCandidate
+where
+    F: FnMut(&Map<String, Value>, &str) -> GradeVerdict,
+{
+    let cleaned = strip_thinking(raw_text);
+    let verdict = evaluate_fn(rec, &cleaned);
+    if verdict.strict_pass || verdict.grounding_violation {
+        return GradeCandidate {
+            text: cleaned,
+            verdict,
+            original_verdict: verdict,
+        };
+    }
+    if let ParseJsonOutcome::WrappedObject { object, .. } = parse_strict_json_object(&cleaned)
+        && let Ok(canonical) = serde_json::to_string(&Value::Object(object))
+    {
+        let canonical_verdict = evaluate_fn(rec, &canonical);
+        if canonical_verdict.score > verdict.score {
+            return GradeCandidate {
+                text: canonical,
+                verdict: canonical_verdict,
+                original_verdict: verdict,
+            };
+        }
+    }
+    GradeCandidate {
+        text: cleaned,
+        verdict,
+        original_verdict: verdict,
+    }
+}
+
+fn recover_best_open_draft<F>(
+    rec: &Map<String, Value>,
+    drafts: &[Value],
+    min_score: u32,
+    evaluate_fn: &mut F,
+) -> Option<(String, String, GradeVerdict)>
+where
+    F: FnMut(&Map<String, Value>, &str) -> GradeVerdict,
+{
+    let mut best: Option<(u32, String, String, GradeVerdict)> = None;
+    for draft_obj in drafts.iter().filter_map(Value::as_object) {
+        if is_draft_truncated(draft_obj) {
+            continue;
+        }
+        let d_raw = draft_obj
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if d_raw.trim().is_empty() {
+            continue;
+        }
+        let cand = canonicalize_open_candidate(rec, d_raw, evaluate_fn);
+        if cand.verdict.score >= min_score
+            && !cand.verdict.grounding_violation
+            && best.as_ref().is_none_or(|b| cand.verdict.score > b.0)
+        {
+            let model_name = draft_obj
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("draft")
+                .to_string();
+            best = Some((cand.verdict.score, cand.text, model_name, cand.verdict));
+        }
+    }
+    best.map(|(_, text, model, verdict)| (text, model, verdict))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal DPO mining helper operates over immutable turn fields and stateful evaluator"
+)]
+fn mine_open_dpo_pair<F>(
+    rec: &Map<String, Value>,
+    synthetic_id: &str,
+    winner: GradeVerdict,
+    min_score: u32,
+    prompt_messages: Vec<ChatMessage>,
+    chosen_text: &str,
+    drafts: &[Value],
+    evaluate_fn: &mut F,
+) -> Option<PreparedDpoRow>
+where
+    F: FnMut(&Map<String, Value>, &str) -> GradeVerdict,
+{
+    if winner.score < min_score {
+        return None;
+    }
+    let mut best_rej: Option<(u32, String, String)> = None;
+    for draft_obj in drafts.iter().filter_map(Value::as_object) {
+        if is_draft_truncated(draft_obj) {
+            continue;
+        }
+        let draft_text = strip_thinking(
+            draft_obj
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
+        if draft_text.is_empty() || draft_text == chosen_text {
+            continue;
+        }
+        let cand = canonicalize_open_candidate(rec, &draft_text, evaluate_fn);
+        if cand.text == chosen_text {
+            continue;
+        }
+        let dg = cand.original_verdict;
+        if dg.score < winner.score && best_rej.as_ref().is_none_or(|b| dg.score > b.0) {
+            let rej_model = draft_obj
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            best_rej = Some((dg.score, rej_model, draft_text));
+        }
+    }
+    let (rej_score, rej_model, rej_text) = best_rej?;
+    Some(PreparedDpoRow {
+        task_id: synthetic_id.to_string(),
+        prompt_messages,
+        chosen: chosen_text.to_string(),
+        rejected: rej_text,
+        chosen_score: winner.score,
+        rejected_score: rej_score,
+        rejected_model: rej_model,
+    })
+}
+
+fn resolve_open_turn_candidate<F>(
+    rec: &Map<String, Value>,
+    initial_final: Option<String>,
+    final_truncated: bool,
+    drafts: &[Value],
+    options: &PrepareOptions,
+    evaluate_fn: &mut F,
+) -> Option<(String, String, Option<GradeVerdict>)>
+where
+    F: FnMut(&Map<String, Value>, &str) -> GradeVerdict,
+{
+    match options.verification {
+        VerificationMode::Unfiltered => {
+            if final_truncated {
+                return None;
+            }
+            let text = initial_final?;
+            let verdict = evaluate_fn(rec, &text);
+            Some((text, "final".to_string(), Some(verdict)))
+        }
+        VerificationMode::RequireScore { min_score } => {
+            let mut chosen_opt: Option<(String, String, GradeVerdict)> = None;
+            if !final_truncated && let Some(fin) = initial_final {
+                if options.draft_recovery.is_enabled() {
+                    let cand = canonicalize_open_candidate(rec, &fin, evaluate_fn);
+                    if cand.text != fin && cand.verdict.score >= min_score {
+                        chosen_opt =
+                            Some((cand.text, "final_canonicalized".to_string(), cand.verdict));
+                    } else {
+                        chosen_opt = Some((fin, "final".to_string(), cand.original_verdict));
+                    }
+                } else {
+                    let verdict = evaluate_fn(rec, &fin);
+                    chosen_opt = Some((fin, "final".to_string(), verdict));
+                }
+            }
+
+            let needs_rescue = chosen_opt
+                .as_ref()
+                .is_none_or(|(_, _, v)| v.score < min_score || v.grounding_violation);
+            if needs_rescue
+                && options.draft_recovery.is_enabled()
+                && let Some((best_text, best_model, best_verdict)) =
+                    recover_best_open_draft(rec, drafts, min_score, evaluate_fn)
+            {
+                chosen_opt = Some((
+                    best_text,
+                    format!("verified_draft:{best_model}"),
+                    best_verdict,
+                ));
+            }
+
+            let (text, src, verdict) = chosen_opt?;
+            if verdict.score < min_score || verdict.grounding_violation {
+                return None;
+            }
+            Some((text, src, Some(verdict)))
+        }
+    }
+}
+
+impl PrepAccumulator {
+    fn ingest_open_record<F>(
+        &mut self,
+        rec: &Map<String, Value>,
+        blocked_prompts: &BTreeSet<String>,
+        options: &PrepareOptions,
+        stats: &mut PrepareStats,
+        evaluate_fn: &mut F,
+    ) where
+        F: FnMut(&Map<String, Value>, &str) -> GradeVerdict,
+    {
+        if rec.get("synthesized").and_then(Value::as_bool) != Some(true) {
+            stats.skipped_not_synthesized += 1;
+            return;
+        }
+        let Some(drafts) = rec.get("drafts").and_then(Value::as_array) else {
+            stats.skipped_too_few_drafts += 1;
+            return;
+        };
+        if drafts.len() < options.min_drafts {
+            stats.skipped_too_few_drafts += 1;
+            return;
+        }
+        let Some(raw_messages) = rec.get("messages").and_then(Value::as_array) else {
+            stats.skipped_missing_user_or_final += 1;
+            return;
+        };
+        let Some(final_obj) = rec.get("final").and_then(Value::as_object) else {
+            stats.skipped_missing_user_or_final += 1;
+            return;
+        };
+        let Some(user_prompt) = extract_last_user_prompt(raw_messages) else {
+            stats.skipped_missing_user_or_final += 1;
+            return;
+        };
+        let initial_final = extract_final_assistant_text(final_obj);
+        let final_truncated = is_final_truncated(rec, final_obj);
+        if user_prompt.is_empty()
+            || (initial_final.is_none() && !options.draft_recovery.is_enabled())
+        {
+            stats.skipped_missing_user_or_final += 1;
+            return;
+        }
+
+        let norm = normalize_prompt(&user_prompt);
+        let has_blocked_turn = raw_messages.iter().any(|m| {
+            m.as_object()
+                .and_then(|o| o.get("content"))
+                .and_then(Value::as_str)
+                .is_some_and(|c| blocked_prompts.contains(&normalize_prompt(c)))
+        });
+        if has_blocked_turn || blocked_prompts.contains(&norm) {
+            stats.skipped_eval_or_control_leak += 1;
+            return;
+        }
+
+        let Some((final_content, selected_source, winner_verdict)) = resolve_open_turn_candidate(
+            rec,
+            initial_final,
+            final_truncated,
+            drafts,
+            options,
+            evaluate_fn,
+        ) else {
+            stats.skipped_failed_verification += 1;
+            return;
+        };
+
+        let synthetic_id = format!(
+            "open-{}",
+            &crate::manifest::sha256_bytes(norm.as_bytes())[..12]
+        );
+        let prompt_messages = parse_prompt_messages(raw_messages);
+        let mut sft_messages = prompt_messages.clone();
+        let min_score_for_dpo = match options.verification {
+            VerificationMode::RequireScore { min_score } => min_score,
+            VerificationMode::Unfiltered => 100,
+        };
+        let dpo_pair = winner_verdict.and_then(|winner| {
+            mine_open_dpo_pair(
+                rec,
+                &synthetic_id,
+                winner,
+                min_score_for_dpo,
+                prompt_messages,
+                &final_content,
+                drafts,
+                evaluate_fn,
+            )
+        });
+
+        sft_messages.push(ChatMessage {
+            role: "assistant".to_string(),
+            content: final_content,
+        });
+        let new_sft = PreparedSftRow {
+            messages: sft_messages.clone(),
+        };
+        let mut new_meta = build_provenance_row(
+            rec,
+            None,
+            drafts,
+            winner_verdict,
+            selected_source,
+            sft_messages,
+        );
+        new_meta.task_id = Some(synthetic_id);
+        new_meta.split = Some("open_traffic".to_string());
+        self.store_or_upgrade(norm, new_sft, new_meta, dpo_pair, stats);
+    }
+}
+
+/// Convert open-traffic `#3298` `moa-turns.jsonl` logs into SFT + DPO datasets without requiring
+/// a static training task suite, optionally blocking prompts from a held-out evaluation suite.
+///
+/// # Errors
+///
+/// Returns [`CapturePrepError`] if `holdout_tasks_path` or capture files cannot be read or outputs
+/// cannot be written.
+pub fn prepare_open_traffic_dataset<P, F>(
+    capture_paths: &[P],
+    holdout_tasks_path: Option<&Path>,
+    out_dir: impl AsRef<Path>,
+    options: &PrepareOptions,
+    mut evaluate_record_fn: F,
+) -> Result<PrepareManifest, CapturePrepError>
+where
+    P: AsRef<Path>,
+    F: FnMut(&Map<String, Value>, &str) -> GradeVerdict,
+{
+    let out_dir = out_dir.as_ref();
+    let blocked_prompts = if let Some(holdout_path) = holdout_tasks_path {
+        let all_tasks = load_tasks(holdout_path, &[])?;
+        index_tasks_by_prompt(&all_tasks).1
+    } else {
+        BTreeSet::new()
+    };
+
+    let mut stats = PrepareStats::default();
+    let mut acc = PrepAccumulator::new();
+    for capture_ref in capture_paths {
+        let capture_path = capture_ref.as_ref();
+        let file = File::open(capture_path).map_err(|source| CapturePrepError::Io {
+            path: capture_path.display().to_string(),
+            source,
+        })?;
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut buf)
+                .map_err(|source| CapturePrepError::Io {
+                    path: capture_path.display().to_string(),
+                    source,
+                })?;
+            if n == 0 {
+                break;
+            }
+            let Ok(raw_line) = std::str::from_utf8(&buf) else {
+                stats.capture_lines_read += 1;
+                stats.skipped_invalid_json += 1;
+                continue;
+            };
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            stats.capture_lines_read += 1;
+            let Ok(rec_val) = serde_json::from_str::<Value>(line) else {
+                stats.skipped_invalid_json += 1;
+                continue;
+            };
+            let Some(rec) = rec_val.as_object() else {
+                stats.skipped_not_synthesized += 1;
+                continue;
+            };
+            acc.ingest_open_record(
+                rec,
+                &blocked_prompts,
+                options,
+                &mut stats,
+                &mut evaluate_record_fn,
+            );
+        }
+    }
+
+    let dpo_rows: Vec<PreparedDpoRow> = acc.kept_dpo.into_iter().flatten().collect();
+    stats.kept_examples = acc.kept_meta.len();
+    stats.kept_refined = acc.kept_meta.iter().filter(|m| m.refined).count();
+    stats.kept_multi_draft = acc.kept_meta.iter().filter(|m| m.num_drafts >= 2).count();
+    stats.kept_recovered_drafts = acc
+        .kept_meta
+        .iter()
+        .filter(|m| m.selected_source.starts_with("verified_draft:"))
+        .count();
+    stats.kept_dpo_pairs = dpo_rows.len();
+
+    let tasks_label = holdout_tasks_path.unwrap_or_else(|| Path::new("open-traffic"));
+    let manifest = PrepareManifest::new(capture_paths, tasks_label, options, stats);
+    write_prepared_outputs(out_dir, &acc.kept_sft, &acc.kept_meta, &dpo_rows, &manifest)?;
     Ok(manifest)
 }

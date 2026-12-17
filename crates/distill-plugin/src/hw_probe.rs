@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Detected GPU device summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +24,10 @@ pub struct GpuDeviceInfo {
 }
 
 /// Complete host preflight report emitted by `mesh-distill check`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "serialized JSON preflight report carries independent boolean hardware and tool-presence flags"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreflightReport {
     /// Operating system identifier (`"linux"`, `"macos"`, etc.).
@@ -52,6 +56,9 @@ pub struct PreflightReport {
     pub llama_quantize_found: bool,
     /// Detected Python interpreter version for isolated GPU worker runs.
     pub worker_python_version: Option<String>,
+    /// Whether `mlx_lm` is importable in `worker_python` (Apple Silicon `mlx-lora` backend).
+    #[serde(default)]
+    pub mlx_lm_found: bool,
 }
 
 fn parse_meminfo_kb(contents: &str, key: &str) -> Option<u64> {
@@ -64,6 +71,25 @@ fn parse_meminfo_kb(contents: &str, key: &str) -> Option<u64> {
         }
     }
     None
+}
+
+fn parse_sysctl_bytes_to_mib(raw: &str) -> Option<u64> {
+    let bytes = raw.trim().parse::<u64>().ok()?;
+    (bytes > 0).then_some(bytes / (1024 * 1024))
+}
+
+fn probe_apple_silicon_gpus(mem_total_mib: Option<u64>) -> Vec<GpuDeviceInfo> {
+    if std::env::consts::OS != "macos" || std::env::consts::ARCH != "aarch64" {
+        return Vec::new();
+    }
+    let chip_name = cmd_first_line("sysctl", &["-n", "machdep.cpu.brand_string"])
+        .unwrap_or_else(|| "Apple Silicon GPU".to_string());
+    vec![GpuDeviceInfo {
+        name: chip_name,
+        vram_total_mib: mem_total_mib,
+        vram_free_mib: None,
+        unified_memory: true,
+    }]
 }
 
 #[cfg(unix)]
@@ -240,11 +266,21 @@ fn probe_nvidia_gpus(jetson_tegra: bool, mem_total_mib: Option<u64>) -> Vec<GpuD
     gpus
 }
 
-/// Probe host RAM, swap, GPU/Jetson topology, INA3221 power telemetry, and required CLI tools.
+/// Probe host RAM, swap, GPU/Jetson/Apple Silicon topology, INA3221 power telemetry, and required CLI tools.
 #[must_use]
 pub fn run_preflight(mesh_llm_bin: &str, worker_python: &str) -> PreflightReport {
     let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let mem_total_mib = parse_meminfo_kb(&meminfo, "MemTotal:").map(|k| k / 1024);
+    let mem_total_mib = parse_meminfo_kb(&meminfo, "MemTotal:")
+        .map(|k| k / 1024)
+        .or_else(|| {
+            if std::env::consts::OS == "macos" {
+                run_probe_stdout("sysctl", &["-n", "hw.memsize"])
+                    .as_deref()
+                    .and_then(parse_sysctl_bytes_to_mib)
+            } else {
+                None
+            }
+        });
     let mem_available_mib = parse_meminfo_kb(&meminfo, "MemAvailable:").map(|k| k / 1024);
     let swap_free_mib = parse_meminfo_kb(&meminfo, "SwapFree:").map(|k| k / 1024);
 
@@ -256,6 +292,12 @@ pub fn run_preflight(mesh_llm_bin: &str, worker_python: &str) -> PreflightReport
     } else {
         None
     };
+    let mut gpus = probe_nvidia_gpus(jetson_tegra, mem_total_mib);
+    if gpus.is_empty() {
+        gpus = probe_apple_silicon_gpus(mem_total_mib);
+    }
+    let mlx_lm_found = run_probe_stdout(worker_python, &["-c", "import mlx_lm; print('ok')"])
+        .is_some_and(|out| out.trim() == "ok");
 
     PreflightReport {
         os: std::env::consts::OS.to_string(),
@@ -265,12 +307,13 @@ pub fn run_preflight(mesh_llm_bin: &str, worker_python: &str) -> PreflightReport
         swap_free_mib,
         jetson_tegra,
         board_power_mw,
-        gpus: probe_nvidia_gpus(jetson_tegra, mem_total_mib),
+        gpus,
         mesh_llm_version: cmd_first_line(mesh_llm_bin, &["--version"]),
         jq_version: cmd_first_line("jq", &["--version"]),
         skippy_quantize_found: cmd_exists("skippy-quantize", "--help"),
         llama_quantize_found: cmd_exists("llama-quantize", "--help"),
         worker_python_version: cmd_first_line(worker_python, &["--version"]),
+        mlx_lm_found,
     }
 }
 
@@ -309,5 +352,7 @@ mod tests {
         fs::write(dir.path().join("curr1_input"), "-25\n").expect("write neg ma");
         assert_eq!(read_channel_mw(dir.path(), 1), Some(0));
         assert_eq!(read_channel_mw(dir.path(), 2), None);
+        assert_eq!(parse_sysctl_bytes_to_mib("34359738368\n"), Some(32_768));
+        assert_eq!(parse_sysctl_bytes_to_mib("0"), None);
     }
 }

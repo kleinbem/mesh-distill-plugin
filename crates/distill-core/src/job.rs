@@ -249,6 +249,60 @@ impl fmt::Display for JobPhase {
     }
 }
 
+/// `llama.cpp` converter and quantizer paths for [`PostTrainQuantizeSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlamaCppExportSpec {
+    /// Python executable running `convert_hf_to_gguf.py`.
+    pub python_bin: PathBuf,
+    /// Path to `convert_hf_to_gguf.py`.
+    pub convert_script: PathBuf,
+    /// Path to `llama-quantize`.
+    pub quantize_bin: PathBuf,
+}
+
+/// Post-training GGUF conversion and quantization settings (`JobPhase::ExportingGguf`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostTrainQuantizeSpec {
+    /// Optional binary name or path for `skippy-quantize` (defaults to `"skippy-quantize"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skippy_quantize_bin: Option<PathBuf>,
+    /// Optional `llama.cpp` backend override (`convert_hf_to_gguf.py` + `llama-quantize`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llama_cpp: Option<LlamaCppExportSpec>,
+}
+
+/// Post-export `#2575` Go/No-Go evaluation and atomic slot promotion settings (`JobPhase::EvaluatingGate`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostTrainPromoteSpec {
+    /// Base model evaluation report JSON (`eval-base.json`).
+    pub base_report_path: PathBuf,
+    /// Pre-computed tuned evaluation report JSON (used when `eval_base_url` is omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuned_report_path: Option<PathBuf>,
+    /// Optional live `OpenAI`-compatible `/v1` endpoint URL serving the newly quantized GGUF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_base_url: Option<String>,
+    /// Benchmark `tasks.jsonl` path required when grading `eval_base_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks_path: Option<PathBuf>,
+    /// Optional model identifier sent in live evaluation requests (defaults to `base_model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_model: Option<String>,
+    /// Destination promotion slot directory receiving `active.json`.
+    pub slot_dir: PathBuf,
+}
+
+/// Optional automated post-training `ExportingGguf` -> `EvaluatingGate` -> `Promoted` pipeline.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostTrainPipeline {
+    /// Convert and quantize `output_dir/export/fused-safetensors` into a verified GGUF file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantize: Option<PostTrainQuantizeSpec>,
+    /// Evaluate or compare against `base_report_path` and promote into `slot_dir` on `GO`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promote: Option<PostTrainPromoteSpec>,
+}
+
 /// Declarative specification for a bounded `QLoRA` SFT (+ optional `#3298` DPO) training job.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobSpec {
@@ -278,6 +332,9 @@ pub struct JobSpec {
     pub dpo_epochs: u32,
     /// Target GGUF quantization type (e.g., `"Q4_K_M"`).
     pub quant_type: String,
+    /// Optional post-training GGUF export, Go/No-Go gate evaluation, and atomic slot promotion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_train: Option<PostTrainPipeline>,
 }
 
 impl JobSpec {
@@ -317,6 +374,7 @@ impl JobSpec {
             dpo_learning_rate: Self::DEFAULT_DPO_LEARNING_RATE,
             dpo_epochs: Self::DEFAULT_DPO_EPOCHS,
             quant_type: Self::DEFAULT_QUANT_TYPE.to_string(),
+            post_train: None,
         }
     }
 
@@ -351,6 +409,40 @@ impl JobSpec {
                 return Err(JobError::InvalidSpec(format!(
                     "{name} must be finite and > 0 (got {val})"
                 )));
+            }
+        }
+        if let Some(post) = &self.post_train
+            && let Some(prom) = &post.promote
+        {
+            if post.quantize.is_none() {
+                return Err(JobError::InvalidSpec(
+                    "post_train.promote requires post_train.quantize to be enabled".to_string(),
+                ));
+            }
+            if prom.base_report_path.as_os_str().is_empty() || prom.slot_dir.as_os_str().is_empty()
+            {
+                return Err(JobError::InvalidSpec(
+                    "post_train.promote requires non-empty base_report_path and slot_dir"
+                        .to_string(),
+                ));
+            }
+            let has_tuned = prom
+                .tuned_report_path
+                .as_ref()
+                .is_some_and(|p| !p.as_os_str().is_empty());
+            let has_live = prom
+                .eval_base_url
+                .as_ref()
+                .is_some_and(|u| !u.trim().is_empty())
+                && prom
+                    .tasks_path
+                    .as_ref()
+                    .is_some_and(|p| !p.as_os_str().is_empty());
+            if !has_tuned && !has_live {
+                return Err(JobError::InvalidSpec(
+                    "post_train.promote requires either tuned_report_path or (eval_base_url + tasks_path)"
+                        .to_string(),
+                ));
             }
         }
         Ok(())
@@ -667,6 +759,8 @@ impl JobStore {
         if !matches!(effective_next, JobPhase::RunningSft | JobPhase::RunningDpo) {
             record.worker_pgid = None;
             record.worker_start_marker = None;
+        }
+        if !effective_next.is_running() {
             record.claim_token = None;
             record.claim_previous_phase = None;
             record.cancel_requested = false;
@@ -674,6 +768,56 @@ impl JobStore {
         record.phase = effective_next;
         record.updated_at_unix_secs = now_unix_secs();
         record.last_detail = effective_detail;
+        self.write_record_atomic(&record)?;
+        Ok(record)
+    }
+
+    /// Complete a job in [`JobPhase::Succeeded`] while recording its atomically promoted GGUF path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError`] if `claim_token` was superseded, cancelled, or persistence fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
+    pub fn complete_with_promoted_gguf(
+        &self,
+        id: &JobId,
+        claim_token: Option<&str>,
+        promoted_gguf: PathBuf,
+        detail: String,
+    ) -> Result<JobRecord, JobError> {
+        let _locks = self.acquire_locks()?;
+        let mut record = self.load(id)?;
+        if let Some(expected_tok) = claim_token
+            && record.claim_token.as_deref() != Some(expected_tok)
+        {
+            if record.phase.is_terminal() {
+                return Ok(record);
+            }
+            return Err(JobError::InvalidTransition {
+                id: id.clone(),
+                from: record.phase,
+                to: JobPhase::Succeeded,
+            });
+        }
+        if record.phase.is_terminal() && record.phase != JobPhase::Succeeded {
+            return Err(JobError::InvalidTransition {
+                id: id.clone(),
+                from: record.phase,
+                to: JobPhase::Succeeded,
+            });
+        }
+        record.worker_pgid = None;
+        record.worker_start_marker = None;
+        record.claim_token = None;
+        record.claim_previous_phase = None;
+        record.cancel_requested = false;
+        record.promoted_gguf_path = Some(promoted_gguf);
+        record.phase = JobPhase::Succeeded;
+        record.updated_at_unix_secs = now_unix_secs();
+        record.last_detail = Some(detail);
         self.write_record_atomic(&record)?;
         Ok(record)
     }

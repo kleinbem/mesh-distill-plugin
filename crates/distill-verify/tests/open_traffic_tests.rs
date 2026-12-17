@@ -1,0 +1,269 @@
+//! Integration tests for open-traffic JSON-Schema, tool-call, and draft-consensus verification.
+
+use std::fs;
+
+use distill_core::{DraftRecovery, PrepareOptions, VerificationMode, prepare_open_traffic_dataset};
+use distill_verify::{
+    ToolChoicePolicy, extract_tool_calls_from_text, format_openai_tool_calls,
+    grade_open_traffic_candidate, infer_open_traffic_spec, validate_json_schema,
+};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+#[test]
+fn json_schema_validator_handles_refs_combinators_tuples_patterns_and_recursion_cap() {
+    let schema = json!({
+        "$defs": {
+            "Port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+            }
+        },
+        "type": "object",
+        "required": ["host", "port", "tags"],
+        "additionalProperties": false,
+        "properties": {
+            "host": { "type": "string", "minLength": 3, "pattern": "^[a-z0-9.-]+$" },
+            "port": { "$ref": "#/$defs/Port" },
+            "note": { "type": ["string", "null"], "maxLength": 10 },
+            "tags": {
+                "type": "array",
+                "minItems": 2,
+                "uniqueItems": true,
+                "prefixItems": [{ "const": "mesh" }],
+                "items": { "type": "string" }
+            },
+            "mode": {
+                "oneOf": [
+                    { "enum": ["fast", "strict"] },
+                    { "type": "integer", "exclusiveMinimum": 0, "exclusiveMaximum": 10 }
+                ]
+            }
+        }
+    });
+
+    let valid = json!({
+        "host": "nixos-nvme.local",
+        "port": 9337,
+        "note": null,
+        "tags": ["mesh", "moa"],
+        "mode": "strict"
+    });
+    assert!(validate_json_schema(&valid, &schema).is_ok());
+
+    for invalid in [
+        json!({"host": "UPPER", "port": 9337, "tags": ["mesh", "moa"]}),
+        json!({"host": "ok.local", "port": 70000, "tags": ["mesh", "moa"]}),
+        json!({"host": "ok.local", "port": true, "tags": ["mesh", "moa"]}),
+        json!({"host": "ok.local", "port": 9337, "tags": ["mesh", "mesh"]}),
+        json!({"host": "ok.local", "port": 9337, "tags": ["wrong", "moa"]}),
+        json!({"host": "ok.local", "port": 9337, "tags": ["mesh", "moa"], "extra": 1}),
+        json!({"host": "ok.local", "port": 9337, "tags": ["mesh", "moa"], "mode": 10}),
+    ] {
+        assert!(
+            validate_json_schema(&invalid, &schema).is_err(),
+            "expected schema failure for {invalid}"
+        );
+    }
+
+    let cyclic = json!({ "$ref": "#" });
+    let err = validate_json_schema(&json!(1), &cyclic).expect_err("cyclic $ref must fail safely");
+    assert!(err.contains("recursion depth"));
+}
+
+#[test]
+fn open_traffic_grades_openai_tool_calls_response_schemas_and_draft_consensus() {
+    let tool_turn = json!({
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "query_nodes",
+                "parameters": {
+                    "type": "object",
+                    "required": ["role", "limit"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "role": { "enum": ["worker", "reducer"] },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                    }
+                }
+            }
+        }],
+        "tool_choice": "required"
+    });
+    let spec = infer_open_traffic_spec(tool_turn.as_object().expect("tool turn map"));
+    assert_eq!(spec.tool_choice, ToolChoicePolicy::Required);
+
+    let formatted = format_openai_tool_calls(&[json!({
+        "type": "function",
+        "function": { "name": "query_nodes", "arguments": "{\"role\":\"worker\",\"limit\":5}" }
+    })])
+    .expect("format tool calls");
+    assert_eq!(
+        extract_tool_calls_from_text(&formatted)
+            .expect("extract calls")
+            .len(),
+        1
+    );
+    assert_eq!(grade_open_traffic_candidate(&spec, &formatted).score, 100);
+    assert_eq!(
+        grade_open_traffic_candidate(&spec, "Plain prose without required tool").score,
+        0
+    );
+    assert_eq!(
+        grade_open_traffic_candidate(
+            &spec,
+            "<tool_call>{\"name\":\"query_nodes\",\"arguments\":{\"role\":\"bad\",\"limit\":5}}</tool_call>"
+        )
+        .score,
+        40
+    );
+    assert_eq!(
+        grade_open_traffic_candidate(&spec, "<tool_call>{broken").score,
+        20
+    );
+
+    let consensus_turn = json!({
+        "drafts": [
+            {"model": "a", "text": "{\"diagnosis\":\"oom\",\"fix\":\"raise swap\"}"},
+            {"model": "b", "text": "```json\n{\"diagnosis\":\"oom\",\"fix\":\"drop batch\"}\n```"}
+        ]
+    });
+    let c_spec = infer_open_traffic_spec(consensus_turn.as_object().expect("consensus map"));
+    assert!(c_spec.require_json_object);
+    assert_eq!(
+        grade_open_traffic_candidate(&c_spec, "{\"diagnosis\":\"oom\",\"fix\":\"ok\"}").score,
+        100
+    );
+    assert_eq!(
+        grade_open_traffic_candidate(&c_spec, "{\"diagnosis\":\"oom\"}").score,
+        60
+    );
+    assert_eq!(
+        grade_open_traffic_candidate(&c_spec, "<think>unclosed thought").score,
+        0
+    );
+}
+
+fn sample_open_traffic_rows() -> Vec<Value> {
+    vec![
+        json!({
+            "synthesized": true,
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "restart_unit",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["unit"],
+                        "additionalProperties": false,
+                        "properties": { "unit": { "type": "string", "minLength": 3 } }
+                    }
+                }
+            }],
+            "tool_choice": "required",
+            "messages": [{"role": "user", "content": "Restart the mesh daemon"}],
+            "drafts": [
+                {"model": "w1", "text": "<tool_call>{\"name\":\"restart_unit\",\"arguments\":{\"unit\":\"mesh-llm.service\"}}</tool_call>"},
+                {"model": "w2", "text": "<tool_call>{\"name\":\"restart_unit\",\"arguments\":{\"wrong\":1}}</tool_call>"}
+            ],
+            "final": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "type": "function",
+                    "function": { "name": "restart_unit", "arguments": "{\"unit\":\"mesh-llm.service\"}" }
+                }]
+            }
+        }),
+        json!({
+            "synthesized": true,
+            "finish_reason": "length",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["verdict"],
+                        "additionalProperties": false,
+                        "properties": { "verdict": { "enum": ["GO", "NO-GO"] } }
+                    }
+                }
+            },
+            "messages": [{"role": "user", "content": "Return the gate verdict"}],
+            "drafts": [
+                {"model": "w-good", "truncated": false, "text": "```json\n{\"verdict\":\"GO\"}\n```"},
+                {"model": "w-bad", "truncated": false, "text": "{\"verdict\":\"MAYBE\"}"}
+            ],
+            "final": {"role": "assistant", "content": "{\"verdict\":\"GO\""}
+        }),
+        json!({
+            "synthesized": true,
+            "messages": [{"role": "user", "content": "Held-out eval prompt"}],
+            "drafts": [{"model": "a", "text": "x"}, {"model": "b", "text": "y"}],
+            "final": {"role": "assistant", "content": "leaked"}
+        }),
+    ]
+}
+
+#[test]
+fn prepare_open_traffic_dataset_rescues_verified_drafts_mines_dpo_and_blocks_holdout_leaks() {
+    let dir = tempdir().expect("tempdir");
+    let holdout_path = dir.path().join("holdout.jsonl");
+    fs::write(
+        &holdout_path,
+        r#"{"id":"e-1","split":"eval","task_type":"exec","exec_kind":"jq","prompt":"Held-out eval prompt"}"#,
+    )
+    .expect("write holdout");
+
+    let capture_path = dir.path().join("live-moa.jsonl");
+    let rows = sample_open_traffic_rows();
+    fs::write(
+        &capture_path,
+        rows.iter()
+            .map(|r| serde_json::to_string(r).expect("serialize row"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("write capture");
+
+    let out_dir = dir.path().join("prepared-open");
+    let opts = PrepareOptions {
+        min_drafts: 2,
+        verification: VerificationMode::RequireScore { min_score: 100 },
+        draft_recovery: DraftRecovery::RecoverVerified,
+    };
+    let manifest = prepare_open_traffic_dataset(
+        &[capture_path],
+        Some(&holdout_path),
+        &out_dir,
+        &opts,
+        |rec, raw| {
+            let spec = infer_open_traffic_spec(rec);
+            grade_open_traffic_candidate(&spec, raw)
+        },
+    )
+    .expect("prepare open traffic");
+
+    assert_eq!(manifest.stats.kept_examples, 2);
+    assert_eq!(manifest.stats.kept_recovered_drafts, 1);
+    assert_eq!(manifest.stats.kept_dpo_pairs, 2);
+    assert_eq!(manifest.stats.skipped_eval_or_control_leak, 1);
+
+    let sft_lines = fs::read_to_string(out_dir.join("train_sft.jsonl")).expect("read sft");
+    let parsed_sft: Vec<Value> = sft_lines
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("parse sft"))
+        .collect();
+    assert!(
+        parsed_sft[0]["messages"][1]["content"]
+            .as_str()
+            .expect("tool content")
+            .contains("<tool_call>")
+    );
+    assert_eq!(
+        parsed_sft[1]["messages"][1]["content"],
+        "{\"verdict\":\"GO\"}"
+    );
+}

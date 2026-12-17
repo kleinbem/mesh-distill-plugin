@@ -112,6 +112,7 @@ fn manifest_declares_model_trainer_observation_status_and_operations() {
         worker_script: "workers/cuda-qlora/worker.py".into(),
         mesh_llm: "mesh-llm".to_string(),
         no_preempt: false,
+        auto_resume_idle_secs: 0,
     };
     let sup = TrainerSupervisor::new(
         store,
