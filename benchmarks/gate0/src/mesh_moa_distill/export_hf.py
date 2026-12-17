@@ -280,6 +280,26 @@ def stage_model_repo(
     validate_matched_cohorts(base, tuned)
     verdict = evaluate_go_no_go(base["summary"], tuned["summary"])
     comparison_md = format_comparison(base_report, tuned_report, teacher_report)
+    teacher_obj = (
+        json.loads(teacher_report.read_text(encoding="utf-8"))
+        if teacher_report and teacher_report.is_file()
+        else None
+    )
+    run_cfg_obj = (
+        json.loads(run_config_path.read_text(encoding="utf-8"))
+        if run_config_path and run_config_path.is_file()
+        else None
+    )
+    dpo_cfg_obj = (
+        json.loads(dpo_config_path.read_text(encoding="utf-8"))
+        if dpo_config_path and dpo_config_path.is_file()
+        else None
+    )
+    artifact_manifest_obj = (
+        json.loads(artifact_manifest_path.read_text(encoding="utf-8"))
+        if artifact_manifest_path and artifact_manifest_path.is_file()
+        else None
+    )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     for stale_name in (
@@ -303,16 +323,15 @@ def stage_model_repo(
         json.dumps(_sanitize_eval_report_obj(tuned), indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    if teacher_report and teacher_report.is_file():
-        teacher_obj = json.loads(teacher_report.read_text(encoding="utf-8"))
+    if teacher_obj is not None:
         (out_dir / "eval-teacher.json").write_text(
             json.dumps(_sanitize_eval_report_obj(teacher_obj), indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
 
     telemetry_lines: list[str] = []
-    if run_config_path and run_config_path.is_file():
-        rc = _sanitize_config_paths(json.loads(run_config_path.read_text(encoding="utf-8")))
+    if run_cfg_obj is not None:
+        rc = _sanitize_config_paths(run_cfg_obj)
         (out_dir / "run_config.json").write_text(
             json.dumps(rc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
@@ -327,8 +346,8 @@ def stage_model_repo(
                 f"peak VRAM `{tel.get('peak_vram_mib', '?')} MiB`, final loss `{tel.get('training_loss', '?')}`"
             )
 
-    if dpo_config_path and dpo_config_path.is_file():
-        dc = _sanitize_config_paths(json.loads(dpo_config_path.read_text(encoding="utf-8")))
+    if dpo_cfg_obj is not None:
+        dc = _sanitize_config_paths(dpo_cfg_obj)
         (out_dir / "dpo_config.json").write_text(
             json.dumps(dc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
@@ -345,8 +364,8 @@ def stage_model_repo(
         telemetry_block = "\n## Training Telemetry\n\n" + "\n".join(telemetry_lines) + "\n"
 
     gguf_filename = quant_gguf_name or "<model>-MoA-Distill-Q4_K_M.gguf"
-    if artifact_manifest_path and artifact_manifest_path.is_file():
-        am = json.loads(artifact_manifest_path.read_text(encoding="utf-8"))
+    if artifact_manifest_obj is not None:
+        am = dict(artifact_manifest_obj)
         if am.get("quant_gguf") and quant_gguf_name is None:
             gguf_filename = str(_basename(am["quant_gguf"]))
         for k in ("adapter_dir", "fused_safetensors_dir", "bf16_gguf", "quant_gguf"):

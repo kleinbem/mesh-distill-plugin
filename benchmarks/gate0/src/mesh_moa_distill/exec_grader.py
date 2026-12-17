@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import math
 import os
@@ -484,11 +485,11 @@ def _run_bounded_subprocess(
 
     if proc.stdin is not None:
         try:
-            proc.stdin.write(stdin_text.encode("utf-8"))
-        except BrokenPipeError:
-            pass
+            with contextlib.suppress(BrokenPipeError):
+                proc.stdin.write(stdin_text.encode("utf-8"))
         finally:
-            proc.stdin.close()
+            with contextlib.suppress(BrokenPipeError):
+                proc.stdin.close()
 
     try:
         rc = proc.wait(timeout=timeout_s)

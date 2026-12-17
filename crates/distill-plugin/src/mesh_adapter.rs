@@ -38,12 +38,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_PLUGIN_NAME: &str = "mesh-distill";
 
 struct ObservationTask {
-    stop_notify: Arc<tokio::sync::Notify>,
+    stop_tx: tokio::sync::watch::Sender<bool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl Drop for ObservationTask {
     fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
@@ -71,7 +72,7 @@ impl ObservationHandle {
     pub async fn shutdown(&self) {
         let task = self.0.lock().await.take();
         if let Some(mut obs) = task {
-            obs.stop_notify.notify_waiters();
+            let _ = obs.stop_tx.send(true);
             if let Some(mut handle) = obs.handle.take()
                 && tokio::time::timeout(Duration::from_secs(5), &mut handle)
                     .await
@@ -87,9 +88,9 @@ impl ObservationHandle {
         let _ = self.0.lock().await.take();
     }
 
-    async fn install(&self, stop_notify: Arc<tokio::sync::Notify>, handle: JoinHandle<()>) {
+    async fn install(&self, stop_tx: tokio::sync::watch::Sender<bool>, handle: JoinHandle<()>) {
         *self.0.lock().await = Some(ObservationTask {
-            stop_notify,
+            stop_tx,
             handle: Some(handle),
         });
     }
@@ -230,12 +231,26 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
         .build()
 }
 
+async fn wait_for_latched_stop(stop_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *stop_rx.borrow() {
+        return;
+    }
+    while stop_rx.changed().await.is_ok() {
+        if *stop_rx.borrow() {
+            return;
+        }
+    }
+}
+
 fn spawn_observation_preemptor(
     mut context: PluginContext<'static>,
     supervisor: TrainerSupervisor,
-    stop_notify: Arc<tokio::sync::Notify>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        if *stop_rx.borrow() {
+            return;
+        }
         let mut feed = match context.subscribe_inference_observation().await {
             Ok(feed) => {
                 supervisor.apply_observation_snapshot(feed.snapshot()).await;
@@ -251,9 +266,12 @@ fn spawn_observation_preemptor(
         };
 
         loop {
+            if *stop_rx.borrow() {
+                return;
+            }
             let item = tokio::select! {
                 biased;
-                () = stop_notify.notified() => return,
+                () = wait_for_latched_stop(&mut stop_rx) => return,
                 next_item = feed.next() => next_item,
             };
             match item {
@@ -261,7 +279,10 @@ fn spawn_observation_preemptor(
                     supervisor.apply_observation_batch(batch).await;
                 }
                 Some(InferenceObservationItem::Overflowed) => {
-                    match resubscribe_observation(&mut context, &supervisor, &stop_notify).await {
+                    supervisor
+                        .mark_observation_unavailable("overflowed; resubscribing")
+                        .await;
+                    match resubscribe_observation(&mut context, &supervisor, &mut stop_rx).await {
                         Some(next) => feed = next,
                         None => return,
                     }
@@ -278,8 +299,11 @@ fn spawn_observation_preemptor(
 async fn resubscribe_observation(
     context: &mut PluginContext<'static>,
     supervisor: &TrainerSupervisor,
-    stop_notify: &tokio::sync::Notify,
+    stop_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Option<mesh_llm_plugin::inference_observation::InferenceObservationFeed> {
+    if *stop_rx.borrow() {
+        return None;
+    }
     match context.subscribe_inference_observation().await {
         Ok(next) => {
             supervisor.apply_observation_snapshot(next.snapshot()).await;
@@ -292,10 +316,16 @@ async fn resubscribe_observation(
         }
     }
     loop {
+        if *stop_rx.borrow() {
+            return None;
+        }
         tokio::select! {
             biased;
-            () = stop_notify.notified() => return None,
+            () = wait_for_latched_stop(stop_rx) => return None,
             () = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        if *stop_rx.borrow() {
+            return None;
         }
         if let Ok(next) = context.subscribe_inference_observation().await {
             supervisor.apply_observation_snapshot(next.snapshot()).await;
@@ -620,9 +650,9 @@ pub fn build_plugin(
             let owned = context.owned();
             Box::pin(async move {
                 if owned.host_supports(host_capabilities::LOCAL_INFERENCE_OBSERVATION) {
-                    let stop_notify = Arc::new(tokio::sync::Notify::new());
-                    let handle = spawn_observation_preemptor(owned, sup, stop_notify.clone());
-                    obs.install(stop_notify, handle).await;
+                    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+                    let handle = spawn_observation_preemptor(owned, sup, stop_rx);
+                    obs.install(stop_tx, handle).await;
                 } else {
                     sup.set_observation_state("host_unsupported").await;
                 }

@@ -65,6 +65,9 @@ pub struct SplitSummary {
     /// Percentage of tasks flagged `should_escalate == true`.
     #[serde(default)]
     pub escalation_rate_pct: f64,
+    /// Number of HTTP or transport request errors encountered while grading this split.
+    #[serde(default)]
+    pub request_errors: usize,
     /// Median wall-clock completion latency in milliseconds.
     #[serde(default)]
     pub latency_p50_ms: f64,
@@ -153,6 +156,7 @@ pub fn summarize_results(results: &[GradedTaskResult]) -> BTreeMap<String, Split
                 mean_reasoning_score: round1(mean_reasoning),
                 grounding_violation_pct: round1(100.0 * count_f64(grounding) / total_f),
                 escalation_rate_pct: round1(100.0 * count_f64(escalations) / total_f),
+                request_errors: 0,
                 latency_p50_ms: percentile(&latencies, 50.0),
                 latency_p95_ms: percentile(&latencies, 95.0),
                 check_rates_pct,
@@ -354,7 +358,14 @@ pub fn evaluate_go_no_go(
     let eval_escalation_pp_delta = round1(a_eval.escalation_rate_pct - b_eval.escalation_rate_pct);
     let control_strict_pass_pp_delta = round1(a_ctrl.strict_pass_pct - b_ctrl.strict_pass_pct);
 
-    let has_eval = b_eval.count > 0 && a_eval.count > 0;
+    let has_eval = b_eval.count > 0
+        && a_eval.count > 0
+        && b_eval.request_errors == 0
+        && a_eval.request_errors == 0;
+    let has_ctrl = b_ctrl.count > 0
+        && a_ctrl.count > 0
+        && b_ctrl.request_errors == 0
+        && a_ctrl.request_errors == 0;
     let gates = GateCheckResults {
         reasoning_gain: GateStatus::from(
             has_eval && eval_reasoning_delta >= thresholds.min_eval_reasoning_delta,
@@ -363,9 +374,7 @@ pub fn evaluate_go_no_go(
             has_eval && eval_strict_pass_pp_delta >= thresholds.min_eval_strict_pass_pp_delta,
         ),
         no_control_regression: GateStatus::from(
-            b_ctrl.count > 0
-                && a_ctrl.count > 0
-                && control_strict_pass_pp_delta >= thresholds.min_control_strict_pass_pp_delta,
+            has_ctrl && control_strict_pass_pp_delta >= thresholds.min_control_strict_pass_pp_delta,
         ),
         no_grounding_regression: GateStatus::from(
             has_eval && eval_grounding_violation_pp_delta <= 0.0,

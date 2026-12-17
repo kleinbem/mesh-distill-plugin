@@ -484,17 +484,23 @@ fn run_job_cli(plugin_args: &mesh_distill::cli::PluginArgs, action: JobCmd) -> R
         }
         JobCmd::Cancel { job_id } => {
             let id = JobId::try_new(job_id)?;
-            let current = store.load(&id)?;
-            if matches!(current.phase, JobPhase::RunningSft | JobPhase::RunningDpo)
-                && let Some(pgid) = current.worker_pgid
-            {
-                terminate_recorded_worker_group(pgid);
-            }
-            let rec = store.transition(
-                &id,
-                JobPhase::Cancelled,
-                Some("cancelled via CLI".to_string()),
-            )?;
+            let pending =
+                store.request_cancel(&id, Some("cancellation requested via CLI".to_string()))?;
+            let rec = if pending.phase == JobPhase::Cancelled {
+                pending
+            } else {
+                if let Some(pgid) = pending.worker_pgid {
+                    terminate_recorded_worker_group(pgid, pending.worker_start_marker.as_deref())
+                        .with_context(|| {
+                        format!("failed terminating worker group {pgid} for job {id}")
+                    })?;
+                }
+                store.transition(
+                    &id,
+                    JobPhase::Cancelled,
+                    Some("cancelled via CLI".to_string()),
+                )?
+            };
             println!("{}", serde_json::to_string_pretty(&rec)?);
             Ok(())
         }
@@ -526,13 +532,17 @@ fn run_standalone_job(
             policy,
         );
         let _ = sup.start_job(&id).await?;
+        let sup_for_settle = sup.clone();
+        let id_for_settle = id.clone();
+        let mut settle_task =
+            tokio::spawn(async move { sup_for_settle.wait_until_settled(&id_for_settle).await });
         let final_rec = tokio::select! {
-            settled = sup.wait_until_settled(&id) => settled?,
+            settled = &mut settle_task => settled.context("join settlement task")??,
             sig = tokio::signal::ctrl_c() => {
                 sig.context("listen for Ctrl-C during standalone job run")?;
                 let _ = sup.preempt_active("interrupted by Ctrl-C").await;
                 sup.shutdown().await;
-                sup.wait_until_settled(&id).await?
+                settle_task.await.context("join settlement task after Ctrl-C")??
             }
         };
         println!("{}", serde_json::to_string_pretty(&final_rec)?);

@@ -1595,19 +1595,48 @@ class ExecutionVerifiedV2Tests(unittest.TestCase):
             ad_dir = root / "adapter_in"
             ad_dir.mkdir()
             (ad_dir / "adapter_model.safetensors").write_bytes(b"weights")
+            # Early-exiting jq syntax error must not raise BrokenPipeError on stdin.close().
+            early_jq = exec_grader.grade_exec_response(
+                {
+                    "id": "jq-early-exit",
+                    "split": "eval",
+                    "task_type": "exec",
+                    "exec_kind": "jq",
+                    "schema_mode": "plan_first",
+                    "prompt": "Broken jq",
+                    "public_cases": [{"input": {"a": 1}, "expected": 1}],
+                    "hidden_cases": [],
+                },
+                json.dumps({"kind": "jq", "plan": "p", "solution": "invalid("}),
+            )
+            self.assertFalse(early_jq["strict_pass"])
+
             out_model = root / "hf-model"
             out_model.mkdir(parents=True)
             (out_model / "dpo_config.json").write_text("old", encoding="utf-8")
+            (out_model / "run_config.json").write_text(
+                json.dumps(
+                    {
+                        "train_examples": 42,
+                        "preset": {"max_seq_len": 2048, "lora_r": 16, "lora_alpha": 32},
+                        "telemetry": {"gpu_name": "NVIDIA L4", "global_step": 10},
+                    }
+                ),
+                encoding="utf-8",
+            )
 
             export_hf.stage_model_repo(
                 base_report=base_p,
                 tuned_report=tuned_p,
+                run_config_path=out_model / "run_config.json",
                 adapter_dir=ad_dir,
                 out_dir=out_model,
                 repo_id="kleinbem/test-m",
                 base_model="Qwen/Qwen3-4B",
             )
             self.assertFalse((out_model / "dpo_config.json").exists())
+            self.assertTrue((out_model / "run_config.json").is_file())
+            self.assertIn("NVIDIA L4", (out_model / "README.md").read_text(encoding="utf-8"))
             scrubbed = (out_model / "eval-base.json").read_text(encoding="utf-8")
             self.assertNotIn("secret-loopback", scrubbed)
             self.assertNotIn("9338", scrubbed)

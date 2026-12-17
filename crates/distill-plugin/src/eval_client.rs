@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use distill_core::{SchemaError, Split, build_task_messages, load_tasks};
+use distill_core::{SchemaError, Split, build_task_messages, load_tasks_with_sha256};
 use distill_verify::{EvalReport, grade_task, summarize_results};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -139,18 +139,13 @@ fn validate_http_url(url: &str, has_api_key: bool) -> Result<String, EvalClientE
 pub fn evaluate_endpoint(opts: &GradeEndpointOptions<'_>) -> Result<EvalReport, EvalClientError> {
     let base = validate_http_url(opts.base_url, opts.api_key.is_some())?;
     let endpoint = format!("{base}/chat/completions");
-    let tasks = load_tasks(opts.tasks_path, opts.splits)?;
+    let (tasks, tasks_digest) = load_tasks_with_sha256(opts.tasks_path, opts.splits)?;
     if tasks.is_empty() {
         return Err(EvalClientError::NoMatchingTasks(
             opts.tasks_path.display().to_string(),
         ));
     }
-    let tasks_sha256 = Some(
-        distill_core::sha256_file(opts.tasks_path).map_err(|source| EvalClientError::Io {
-            path: opts.tasks_path.display().to_string(),
-            source,
-        })?,
-    );
+    let tasks_sha256 = Some(tasks_digest);
     let pre_model_sha256 =
         match opts.model_gguf {
             Some(gguf_path) => Some(distill_core::sha256_file(gguf_path).map_err(|source| {

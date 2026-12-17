@@ -128,8 +128,17 @@ enum ObservationFreshness {
 
 struct RunningWorker {
     job_id: JobId,
+    claim_token: Option<String>,
     pid: Option<u32>,
     child: Child,
+}
+
+#[derive(Debug, Clone)]
+struct PendingTransition {
+    claim_token: Option<String>,
+    phase: JobPhase,
+    detail: String,
+    is_rollback: bool,
 }
 
 struct SupervisorInner {
@@ -140,7 +149,7 @@ struct SupervisorInner {
     running: Option<RunningWorker>,
     admitting: Option<JobId>,
     finalizing: BTreeSet<JobId>,
-    pending_completions: BTreeMap<JobId, (JobPhase, String)>,
+    pending_completions: BTreeMap<JobId, PendingTransition>,
     cancel_admitting: bool,
     shutting_down: bool,
     preemptions_total: u64,
@@ -418,52 +427,92 @@ impl TrainerSupervisor {
         }
     }
 
-    async fn try_persist_transition(
+    async fn try_persist_pending(
         &self,
         id: JobId,
-        phase: JobPhase,
-        detail: String,
+        pending: PendingTransition,
     ) -> Result<JobRecord, JobError> {
         let store = self.open_store()?;
         let id_for_err = id.to_string();
-        tokio::task::spawn_blocking(move || store.transition(&id, phase, Some(detail)))
-            .await
-            .map_err(|err| JobError::Io {
-                path: id_for_err,
-                source: std::io::Error::other(err.to_string()),
-            })?
+        let PendingTransition {
+            claim_token,
+            phase,
+            detail,
+            is_rollback,
+        } = pending;
+        tokio::task::spawn_blocking(move || {
+            if is_rollback {
+                store.rollback_claim_for_token(&id, claim_token.as_deref(), phase, Some(detail))
+            } else {
+                store.transition_for_claim(&id, claim_token.as_deref(), phase, Some(detail))
+            }
+        })
+        .await
+        .map_err(|err| JobError::Io {
+            path: id_for_err,
+            source: std::io::Error::other(err.to_string()),
+        })?
     }
 
-    async fn persist_transition(&self, id: JobId, phase: JobPhase, detail: String) {
-        match self
-            .try_persist_transition(id.clone(), phase, detail.clone())
-            .await
-        {
-            Ok(_) => {
+    async fn persist_pending(&self, id: JobId, pending: PendingTransition) {
+        match self.try_persist_pending(id.clone(), pending.clone()).await {
+            Ok(_) | Err(JobError::InvalidTransition { .. } | JobError::NotFound(_)) => {
                 let mut guard = self.inner.lock().await;
                 guard.pending_completions.remove(&id);
             }
             Err(err) => {
-                tracing::error!("failed persisting job transition to {phase}: {err}");
+                tracing::error!(
+                    "failed persisting job transition to {}: {err}",
+                    pending.phase
+                );
                 let mut guard = self.inner.lock().await;
-                guard.pending_completions.insert(id, (phase, detail));
+                guard.pending_completions.insert(id, pending);
             }
         }
     }
 
+    async fn run_detached_finalization(
+        &self,
+        job_id: JobId,
+        claim_token: Option<String>,
+        phase: JobPhase,
+        detail: String,
+    ) {
+        let sup = self.clone();
+        let handle = tokio::spawn(async move {
+            sup.persist_pending(
+                job_id.clone(),
+                PendingTransition {
+                    claim_token,
+                    phase,
+                    detail,
+                    is_rollback: false,
+                },
+            )
+            .await;
+            sup.clear_finalizing(&job_id).await;
+        });
+        let _ = handle.await;
+    }
+
     fn take_finished_locked(
         guard: &mut SupervisorInner,
-    ) -> Option<(JobId, std::process::ExitStatus)> {
+    ) -> Option<(JobId, Option<String>, std::process::ExitStatus)> {
         let finished_status = guard
             .running
             .as_mut()
             .and_then(|w| w.child.try_wait().ok().flatten())?;
         let done = guard.running.take()?;
         guard.finalizing.insert(done.job_id.clone());
-        Some((done.job_id, finished_status))
+        Some((done.job_id, done.claim_token, finished_status))
     }
 
-    async fn finalize_exited_worker(&self, job_id: JobId, exit_status: std::process::ExitStatus) {
+    async fn finalize_exited_worker(
+        &self,
+        job_id: JobId,
+        claim_token: Option<String>,
+        exit_status: std::process::ExitStatus,
+    ) {
         let (phase, detail) = if exit_status.success() {
             (
                 JobPhase::Succeeded,
@@ -475,8 +524,8 @@ impl TrainerSupervisor {
                 format!("trainer worker exited with {exit_status}"),
             )
         };
-        self.persist_transition(job_id.clone(), phase, detail).await;
-        self.clear_finalizing(&job_id).await;
+        self.run_detached_finalization(job_id, claim_token, phase, detail)
+            .await;
     }
 
     async fn wait_for_finalizing(&self, id: &JobId) {
@@ -500,13 +549,24 @@ impl TrainerSupervisor {
         self.finalizing_notify.notify_waiters();
     }
 
+    async fn clear_admitting(&self) {
+        {
+            let mut guard = self.inner.lock().await;
+            guard.admitting = None;
+            guard.cancel_admitting = false;
+            guard.saw_started_during_admit = false;
+        }
+        self.finalizing_notify.notify_waiters();
+    }
+
     async fn reap_finished_if_any(&self) {
         let finished = {
             let mut guard = self.inner.lock().await;
             Self::take_finished_locked(&mut guard)
         };
-        if let Some((job_id, exit_status)) = finished {
-            self.finalize_exited_worker(job_id, exit_status).await;
+        if let Some((job_id, claim_token, exit_status)) = finished {
+            self.finalize_exited_worker(job_id, claim_token, exit_status)
+                .await;
         }
     }
 
@@ -603,7 +663,8 @@ impl TrainerSupervisor {
             let pending = {
                 let guard = self.inner.lock().await;
                 let still_active = guard.running.as_ref().is_some_and(|w| &w.job_id == id)
-                    || guard.admitting.as_ref() == Some(id);
+                    || guard.admitting.as_ref() == Some(id)
+                    || guard.finalizing.contains(id);
                 if still_active {
                     None
                 } else {
@@ -612,13 +673,22 @@ impl TrainerSupervisor {
             };
             match pending {
                 None => tokio::time::sleep(Duration::from_millis(100)).await,
-                Some(Some((phase, detail))) => {
-                    let rec = self
-                        .try_persist_transition(id.clone(), phase, detail)
-                        .await?;
-                    let mut guard = self.inner.lock().await;
-                    guard.pending_completions.remove(id);
-                    return Ok(rec);
+                Some(Some(pending_tx)) => {
+                    match self.try_persist_pending(id.clone(), pending_tx).await {
+                        Ok(rec) => {
+                            let mut guard = self.inner.lock().await;
+                            guard.pending_completions.remove(id);
+                            return Ok(rec);
+                        }
+                        Err(JobError::InvalidTransition { .. }) => {
+                            let mut guard = self.inner.lock().await;
+                            guard.pending_completions.remove(id);
+                            drop(guard);
+                            let store = self.open_store()?;
+                            return Ok(store.load(id)?);
+                        }
+                        Err(err) => return Err(SupervisorError::Job(err)),
+                    }
                 }
                 Some(None) => {
                     let store = self.open_store()?;
@@ -633,9 +703,11 @@ impl TrainerSupervisor {
         self.reap_finished_if_any().await;
         let worker = {
             let mut guard = self.inner.lock().await;
-            if let Some((job_id, exit_status)) = Self::take_finished_locked(&mut guard) {
+            if let Some((job_id, claim_token, exit_status)) = Self::take_finished_locked(&mut guard)
+            {
                 drop(guard);
-                self.finalize_exited_worker(job_id, exit_status).await;
+                self.finalize_exited_worker(job_id, claim_token, exit_status)
+                    .await;
                 return None;
             }
             let w = guard.running.take()?;
@@ -643,15 +715,28 @@ impl TrainerSupervisor {
             guard.finalizing.insert(w.job_id.clone());
             w
         };
-        reap_process_group(worker.pid, worker.child).await;
-        self.persist_transition(
-            worker.job_id.clone(),
-            JobPhase::Preempted,
-            reason.to_string(),
-        )
-        .await;
-        self.clear_finalizing(&worker.job_id).await;
-        Some(worker.job_id)
+        let job_id = worker.job_id;
+        let claim_token = worker.claim_token;
+        let pid = worker.pid;
+        let child = worker.child;
+        let reason_owned = reason.to_string();
+        let sup = self.clone();
+        let handle = tokio::spawn(async move {
+            reap_process_group(pid, child).await;
+            sup.persist_pending(
+                job_id.clone(),
+                PendingTransition {
+                    claim_token,
+                    phase: JobPhase::Preempted,
+                    detail: reason_owned,
+                    is_rollback: false,
+                },
+            )
+            .await;
+            sup.clear_finalizing(&job_id).await;
+            job_id
+        });
+        handle.await.ok()
     }
 
     /// Cancel a planned or actively running job (`tasks/cancel` / `mesh-distill job cancel`).
@@ -664,9 +749,11 @@ impl TrainerSupervisor {
         self.wait_for_finalizing(id).await;
         let active_match = {
             let mut guard = self.inner.lock().await;
-            if let Some((fin_id, exit_status)) = Self::take_finished_locked(&mut guard) {
+            if let Some((fin_id, claim_token, exit_status)) = Self::take_finished_locked(&mut guard)
+            {
                 drop(guard);
-                self.finalize_exited_worker(fin_id, exit_status).await;
+                self.finalize_exited_worker(fin_id, claim_token, exit_status)
+                    .await;
                 self.wait_for_finalizing(id).await;
                 None
             } else {
@@ -702,21 +789,21 @@ impl TrainerSupervisor {
         Ok(rec)
     }
 
-    /// Reap any active worker and wait for all in-flight finalizations to persist during shutdown.
+    /// Reap any active worker and wait for all in-flight admissions and finalizations to settle.
     pub async fn shutdown(&self) {
         {
             let mut guard = self.inner.lock().await;
             guard.shutting_down = true;
-            if guard.admitting.is_some() {
-                guard.cancel_admitting = true;
-            }
         }
         let _ = self.preempt_active("plugin shutting down").await;
         loop {
             let notified = self.finalizing_notify.notified();
             {
                 let guard = self.inner.lock().await;
-                if guard.finalizing.is_empty() && guard.running.is_none() {
+                if guard.finalizing.is_empty()
+                    && guard.running.is_none()
+                    && guard.admitting.is_none()
+                {
                     return;
                 }
             }
@@ -815,6 +902,34 @@ impl TrainerSupervisor {
         Ok((pid, child))
     }
 
+    async fn cleanup_failed_launch(
+        &self,
+        job_id: JobId,
+        claim_token: Option<String>,
+        prev_phase: JobPhase,
+        child_opt: Option<(Option<u32>, Child)>,
+        detail: String,
+    ) {
+        let sup = self.clone();
+        let handle = tokio::spawn(async move {
+            if let Some((pid, child)) = child_opt {
+                reap_process_group(pid, child).await;
+            }
+            sup.persist_pending(
+                job_id,
+                PendingTransition {
+                    claim_token,
+                    phase: prev_phase,
+                    detail,
+                    is_rollback: true,
+                },
+            )
+            .await;
+            sup.clear_admitting().await;
+        });
+        let _ = handle.await;
+    }
+
     /// Admit and spawn an isolated GPU worker subprocess for `id` if the local GPU is idle.
     ///
     /// # Errors
@@ -826,83 +941,102 @@ impl TrainerSupervisor {
         self.wait_for_initial_snapshot_if_needed().await?;
         self.reserve_admission_slot(id).await?;
 
-        let clear_admitting = || async {
-            let mut g = self.inner.lock().await;
-            g.admitting = None;
-            g.cancel_admitting = false;
-            g.saw_started_during_admit = false;
-        };
-
         let store = match self.open_store() {
             Ok(st) => st,
             Err(err) => {
-                clear_admitting().await;
+                self.clear_admitting().await;
                 return Err(SupervisorError::Job(err));
             }
         };
         let id_for_claim = id.clone();
         let store_for_claim = store.clone();
         let claim_res = tokio::task::spawn_blocking(move || {
-            store_for_claim.claim_for_run(
+            store_for_claim.claim_for_run_with_liveness(
                 &id_for_claim,
                 Some("claiming job for isolated worker launch".to_string()),
+                is_recorded_worker_live,
             )
         })
         .await;
         let (claimed, prev_phase) = match claim_res {
             Ok(Ok(pair)) => pair,
             Ok(Err(JobError::NotStartable { id: jid, phase })) => {
-                clear_admitting().await;
+                self.clear_admitting().await;
                 return Err(SupervisorError::InvalidStartPhase { id: jid, phase });
             }
             Ok(Err(err)) => {
-                clear_admitting().await;
+                self.clear_admitting().await;
                 return Err(SupervisorError::Job(err));
             }
             Err(join_err) => {
-                clear_admitting().await;
+                self.clear_admitting().await;
                 return Err(SupervisorError::Job(JobError::Io {
                     path: id.to_string(),
                     source: std::io::Error::other(join_err.to_string()),
                 }));
             }
         };
+        let claim_token = claimed.claim_token.clone();
 
         let (pid, child) = match self.spawn_isolated_worker(&claimed).await {
             Ok(pair) => pair,
             Err(err) => {
-                let rollback_id = claimed.id.clone();
                 let detail = format!("worker spawn failed: {err}");
-                let _ = tokio::task::spawn_blocking(move || {
-                    store.rollback_claim(&rollback_id, prev_phase, Some(detail))
-                })
-                .await;
-                clear_admitting().await;
+                self.cleanup_failed_launch(claimed.id, claim_token, prev_phase, None, detail)
+                    .await;
                 return Err(err);
             }
         };
 
+        let start_marker = pid.and_then(probe_worker_start_marker);
         let rec_id = claimed.id.clone();
-        let updated_res =
-            tokio::task::spawn_blocking(move || store.set_worker_pgid(&rec_id, pid)).await;
+        let tok_for_reg = claim_token.clone().unwrap_or_default();
+        let updated_res = tokio::task::spawn_blocking(move || {
+            store.register_worker_for_claim(&rec_id, &tok_for_reg, pid, start_marker)
+        })
+        .await;
         let updated = match updated_res {
             Ok(Ok(u)) => u,
+            Ok(Err(JobError::NotStartable { id: jid, phase })) => {
+                self.cleanup_failed_launch(
+                    claimed.id,
+                    claim_token,
+                    prev_phase,
+                    Some((pid, child)),
+                    format!("worker launch superseded by {phase}"),
+                )
+                .await;
+                return Err(SupervisorError::InvalidStartPhase { id: jid, phase });
+            }
             Ok(Err(err)) => {
-                reap_process_group(pid, child).await;
-                clear_admitting().await;
+                self.cleanup_failed_launch(
+                    claimed.id,
+                    claim_token,
+                    prev_phase,
+                    Some((pid, child)),
+                    format!("worker registration failed: {err}"),
+                )
+                .await;
                 return Err(SupervisorError::Job(err));
             }
             Err(join_err) => {
-                reap_process_group(pid, child).await;
-                clear_admitting().await;
-                return Err(SupervisorError::Job(JobError::Io {
+                let err = JobError::Io {
                     path: claimed.id.to_string(),
                     source: std::io::Error::other(join_err.to_string()),
-                }));
+                };
+                self.cleanup_failed_launch(
+                    claimed.id,
+                    claim_token,
+                    prev_phase,
+                    Some((pid, child)),
+                    format!("worker registration join failed: {err}"),
+                )
+                .await;
+                return Err(SupervisorError::Job(err));
             }
         };
 
-        self.publish_or_abort_admitted(claimed.id, pid, child, updated)
+        self.publish_or_abort_admitted(claimed.id, claim_token, prev_phase, pid, child, updated)
             .await
     }
 
@@ -949,6 +1083,8 @@ impl TrainerSupervisor {
     async fn publish_or_abort_admitted(
         &self,
         job_id: JobId,
+        claim_token: Option<String>,
+        prev_phase: JobPhase,
         pid: Option<u32>,
         child: Child,
         updated: JobRecord,
@@ -956,23 +1092,30 @@ impl TrainerSupervisor {
         let outcome = {
             let mut guard = self.inner.lock().await;
             let was_cancelled = guard.cancel_admitting;
+            let is_shutting_down = guard.shutting_down;
             let saw_started = guard.saw_started_during_admit;
-            guard.admitting = None;
-            guard.cancel_admitting = false;
-            guard.saw_started_during_admit = false;
             if was_cancelled {
                 AdmitOutcome::Cancelled(child)
+            } else if is_shutting_down {
+                AdmitOutcome::ShuttingDown(child)
             } else if guard.preempt_policy == PreemptPolicy::PreemptOnInference
                 && (saw_started
                     || !guard.active_inferences.is_empty()
                     || guard.freshness == ObservationFreshness::AwaitingSnapshot)
             {
+                guard.admitting = None;
+                guard.cancel_admitting = false;
+                guard.saw_started_during_admit = false;
                 guard.preemptions_total += 1;
                 guard.finalizing.insert(job_id.clone());
                 AdmitOutcome::Preempted(guard.active_inferences.len().max(1), child)
             } else {
+                guard.admitting = None;
+                guard.cancel_admitting = false;
+                guard.saw_started_during_admit = false;
                 guard.running = Some(RunningWorker {
                     job_id: job_id.clone(),
+                    claim_token: claim_token.clone(),
                     pid,
                     child,
                 });
@@ -981,24 +1124,50 @@ impl TrainerSupervisor {
         };
 
         match outcome {
-            AdmitOutcome::Published => Ok(updated),
+            AdmitOutcome::Published => {
+                self.finalizing_notify.notify_waiters();
+                Ok(updated)
+            }
             AdmitOutcome::Cancelled(raced_child) => {
                 reap_process_group(pid, raced_child).await;
+                self.clear_admitting().await;
                 Err(SupervisorError::Job(JobError::InvalidTransition {
                     id: job_id,
                     from: JobPhase::Cancelled,
                     to: JobPhase::RunningSft,
                 }))
             }
-            AdmitOutcome::Preempted(active_inferences, raced_child) => {
-                reap_process_group(pid, raced_child).await;
-                self.persist_transition(
-                    job_id.clone(),
-                    JobPhase::Preempted,
-                    "preempted immediately for concurrent local inference".to_string(),
+            AdmitOutcome::ShuttingDown(raced_child) => {
+                self.cleanup_failed_launch(
+                    job_id,
+                    claim_token,
+                    prev_phase,
+                    Some((pid, raced_child)),
+                    "worker launch aborted during supervisor shutdown".to_string(),
                 )
                 .await;
-                self.clear_finalizing(&job_id).await;
+                Err(SupervisorError::Busy {
+                    detail: "supervisor shutting down".to_string(),
+                })
+            }
+            AdmitOutcome::Preempted(active_inferences, raced_child) => {
+                let sup = self.clone();
+                let handle = tokio::spawn(async move {
+                    reap_process_group(pid, raced_child).await;
+                    sup.persist_pending(
+                        job_id.clone(),
+                        PendingTransition {
+                            claim_token,
+                            phase: JobPhase::Preempted,
+                            detail: "preempted immediately for concurrent local inference"
+                                .to_string(),
+                            is_rollback: false,
+                        },
+                    )
+                    .await;
+                    sup.clear_finalizing(&job_id).await;
+                });
+                let _ = handle.await;
                 Err(SupervisorError::AdmissionDenied { active_inferences })
             }
         }
@@ -1008,6 +1177,7 @@ impl TrainerSupervisor {
 enum AdmitOutcome {
     Published,
     Cancelled(Child),
+    ShuttingDown(Child),
     Preempted(usize, Child),
 }
 
@@ -1052,34 +1222,195 @@ pub fn resolve_worker_script_path_from(configured: &Path, exe_dir: Option<&Path>
     configured.to_path_buf()
 }
 
-/// Terminate an external worker process group recorded on disk (cross-process CLI `job cancel`).
-pub fn terminate_recorded_worker_group(pgid_or_pid: u32) {
-    #[cfg(unix)]
-    if let Ok(pgid) = i32::try_from(pgid_or_pid)
-        && pgid > 1
+/// Confirmed outcome of cross-process worker-group termination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminationOutcome {
+    /// Verified worker process group was signalled and exited.
+    Terminated,
+    /// Original worker had already exited (or its PID was recycled to an unrelated process).
+    AlreadyExited,
+}
+
+/// Probe an OS-specific process-start fingerprint for `pid` to prevent PID-reuse mis-targeting.
+#[must_use]
+pub fn probe_worker_start_marker(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
     {
-        // SAFETY: `pgid` was recorded from a worker spawned with `process_group(0)`.
-        unsafe {
-            let _ = libc::kill(-pgid, libc::SIGKILL);
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, after_comm) = raw.rsplit_once(") ")?;
+        // Field 22 of `/proc/[pid]/stat` (`starttime`) is index 19 after `(comm) `.
+        after_comm
+            .split_whitespace()
+            .nth(19)
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+    #[cfg(windows)]
+    {
+        windows_process_creation_time(pid).map(|t| t.to_string())
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_process_creation_time(pid: u32) -> Option<u64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> usize;
+        fn GetProcessTimes(
+            process: usize,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn CloseHandle(object: usize) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` reads kernel metadata only.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle == 0 {
+        return None;
+    }
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    // SAFETY: `handle` is a valid process handle and all four `FileTime` pointers are valid stack locals.
+    let ok = unsafe {
+        GetProcessTimes(
+            handle,
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+    // SAFETY: `handle` was returned by `OpenProcess` above and is closed once here.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if ok == 0 {
+        return None;
+    }
+    Some((u64::from(creation.high) << 32) | u64::from(creation.low))
+}
+
+/// Check whether a recorded `(worker_pgid, worker_start_marker)` still corresponds to a live worker.
+#[must_use]
+pub fn is_recorded_worker_live(pgid_or_pid: Option<u32>, expected_marker: Option<&str>) -> bool {
+    let Some(pid) = pgid_or_pid else {
+        return false;
+    };
+    match (probe_worker_start_marker(pid), expected_marker) {
+        (Some(actual), Some(expected)) => actual == expected,
+        (Some(_), None) => true,
+        (None, _) => {
+            #[cfg(unix)]
+            if let Ok(pgid) = i32::try_from(pid)
+                && pgid > 1
+            {
+                // SAFETY: signal 0 checks whether any descendant remains in process group `pgid`.
+                // POSIX reserves `pgid` against PID reuse until the entire group exits.
+                return unsafe { libc::kill(-pgid, 0) == 0 };
+            }
+            false
+        }
+    }
+}
+
+/// Verify and terminate an external worker process group recorded on disk (CLI `job cancel`).
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if signalling fails (e.g. `EPERM`) or the group remains alive past
+/// the reap timeout so callers preserve `worker_pgid` for retry rather than falsely reporting cancellation.
+pub fn terminate_recorded_worker_group(
+    pgid_or_pid: u32,
+    expected_marker: Option<&str>,
+) -> std::io::Result<TerminationOutcome> {
+    if !is_recorded_worker_live(Some(pgid_or_pid), expected_marker) {
+        return Ok(TerminationOutcome::AlreadyExited);
+    }
+    #[cfg(unix)]
+    {
+        let Ok(pgid) = i32::try_from(pgid_or_pid) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid worker process group ID {pgid_or_pid}"),
+            ));
+        };
+        if pgid <= 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to signal reserved PGID {pgid}"),
+            ));
+        }
+        // SAFETY: `pgid` was verified against `expected_marker` and spawned with `process_group(0)`.
+        let rc = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(TerminationOutcome::AlreadyExited);
+            }
+            return Err(err);
         }
         let deadline = Instant::now() + REAP_TIMEOUT;
         while Instant::now() < deadline {
             // SAFETY: signal 0 probes whether any member of process group `pgid` still exists.
             let alive = unsafe { libc::kill(-pgid, 0) == 0 };
             if !alive {
-                break;
+                return Ok(TerminationOutcome::Terminated);
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("worker process group {pgid} did not exit within {REAP_TIMEOUT:?}"),
+        ))
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("taskkill")
+        let status = std::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pgid_or_pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()?;
+        if status.success() || !is_recorded_worker_live(Some(pgid_or_pid), expected_marker) {
+            return Ok(TerminationOutcome::Terminated);
+        }
+        Err(std::io::Error::other(format!(
+            "taskkill exited with {status} for worker PID {pgid_or_pid}"
+        )))
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        Ok(TerminationOutcome::AlreadyExited)
     }
 }
 

@@ -16,7 +16,8 @@ use mesh_distill::mesh_adapter::{
     DEFAULT_PLUGIN_NAME, ObservationHandle, build_manifest, build_plugin,
 };
 use mesh_distill::supervisor::{
-    PreemptPolicy, SupervisorError, TrainerSupervisor, resolve_worker_script_path_from,
+    PreemptPolicy, SupervisorError, TerminationOutcome, TrainerSupervisor,
+    probe_worker_start_marker, resolve_worker_script_path_from, terminate_recorded_worker_group,
 };
 use mesh_llm_plugin::{
     LocalStream, PROTOCOL_VERSION, Plugin, STARTUP_DISABLED_ERROR_CODE, bind_side_stream,
@@ -80,6 +81,7 @@ static PYTHON_BIN: LazyLock<PathBuf> = LazyLock::new(|| {
         let exts: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &[""] };
         for base in candidates {
             for dir in &dirs {
+                // Windows Store App Execution Aliases under WindowsApps exit non-zero or launch the Store UI (python/cpython#85501).
                 if cfg!(windows)
                     && dir
                         .to_string_lossy()
@@ -614,7 +616,7 @@ fn short_ipc_id() -> String {
     format!("{:016x}", Uuid::new_v4().as_u128() & 0xffff_ffff_ffff_ffff)
 }
 
-async fn verify_ipc_health_check_and_bounds(stream: &mut LocalStream) -> Result<()> {
+async fn verify_ipc_health_check_and_bounds(stream: &mut LocalStream, dir: &Path) -> Result<()> {
     let health = exchange_ipc(
         stream,
         3,
@@ -633,20 +635,64 @@ async fn verify_ipc_health_check_and_bounds(stream: &mut LocalStream) -> Result<
     assert_eq!(check["os"], std::env::consts::OS);
     assert!(check["worker_python_version"].as_str().is_some());
 
+    let tasks_file = dir.path_buf_or("ipc_tasks.jsonl");
+    fs::write(
+        &tasks_file,
+        r#"{"id":"c-1","split":"train_replay","prompt":"Say ok","answer_any":["ok"]}"#,
+    )?;
+    let cap_file = dir.join("ipc_cap.jsonl");
+    fs::write(
+        &cap_file,
+        serde_json::to_string(&json!({
+            "synthesized": true,
+            "messages": [{"role": "user", "content": "Say ok"}],
+            "drafts": [{"model": "a", "text": "ok"}, {"model": "b", "text": "ok"}],
+            "final": {"role": "assistant", "content": "ok"}
+        }))?,
+    )?;
+    let ok_score = call_ipc_op(
+        stream,
+        40,
+        "prepare",
+        json!({
+            "capture_paths": [cap_file.display().to_string()],
+            "tasks_path": tasks_file.display().to_string(),
+            "out_dir": dir.join("ipc-prep-ok").display().to_string(),
+            "min_score": 100,
+        }),
+    )
+    .await?;
+    assert_eq!(ok_score["stats"]["kept_examples"], 1);
+
     let bad_score = call_ipc_op(
         stream,
         41,
         "prepare",
         json!({
-            "captures": ["x.jsonl"],
-            "tasks_path": "t.jsonl",
-            "out_dir": "out",
+            "capture_paths": [cap_file.display().to_string()],
+            "tasks_path": tasks_file.display().to_string(),
+            "out_dir": dir.join("ipc-prep-bad").display().to_string(),
             "min_score": 101,
         }),
     )
-    .await;
-    assert!(bad_score.is_err(), "min_score > 100 must be rejected");
+    .await
+    .expect_err("min_score > 100 must fail");
+    assert!(
+        bad_score
+            .to_string()
+            .contains("min_score must be in 0..=100"),
+        "unexpected error: {bad_score:#}"
+    );
     Ok(())
+}
+
+trait PathJoinExt {
+    fn path_buf_or(&self, name: &str) -> PathBuf;
+}
+impl PathJoinExt for Path {
+    fn path_buf_or(&self, name: &str) -> PathBuf {
+        self.join(name)
+    }
 }
 async fn wait_for_ipc_preemption(stream: &mut LocalStream) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -693,7 +739,7 @@ async fn executable_ipc_handshake_operations_observation_preemption_and_zero_std
         settings_jobs_dir.display().to_string()
     );
 
-    verify_ipc_health_check_and_bounds(&mut stream).await?;
+    verify_ipc_health_check_and_bounds(&mut stream, dir.path()).await?;
 
     let planned = call_ipc_op(
         &mut stream,
@@ -852,10 +898,15 @@ async fn executable_ipc_incompatible_protocol_returns_startup_disabled() -> Resu
 
 fn read_full_http_request(stream: &mut std::net::TcpStream) {
     use std::io::Read;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set socket read timeout");
     let mut buf = Vec::new();
     let mut chunk = [0_u8; 1024];
     let header_end = loop {
-        let n = stream.read(&mut chunk).expect("read http chunk");
+        let Ok(n) = stream.read(&mut chunk) else {
+            return;
+        };
         if n == 0 {
             return;
         }
@@ -876,11 +927,36 @@ fn read_full_http_request(stream: &mut std::net::TcpStream) {
         })
         .unwrap_or(0);
     while buf.len() < header_end + content_len {
-        let n = stream.read(&mut chunk).expect("read http body");
+        let Ok(n) = stream.read(&mut chunk) else {
+            break;
+        };
         if n == 0 {
             break;
         }
         buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn accept_with_deadline(
+    listener: &std::net::TcpListener,
+    deadline: Instant,
+) -> Option<std::net::TcpStream> {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream
+                    .set_nonblocking(false)
+                    .expect("set accepted socket blocking");
+                return Some(stream);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
     }
 }
 
@@ -914,11 +990,15 @@ fn eval_client_grades_local_http_endpoint_and_blocks_cleartext_remote_api_keys()
     let gguf_for_mutate = gguf_path.clone();
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         use std::io::Write;
+        let deadline = Instant::now() + Duration::from_secs(10);
         for req_idx in 0..2 {
-            let (mut stream, _) = listener.accept().unwrap();
+            let Some(mut stream) = accept_with_deadline(&listener, deadline) else {
+                return;
+            };
             read_full_http_request(&mut stream);
             if req_idx == 1 {
                 fs::write(&gguf_for_mutate, b"mutated-mid-eval").unwrap();
@@ -928,8 +1008,8 @@ fn eval_client_grades_local_http_endpoint_and_blocks_cleartext_remote_api_keys()
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            stream.write_all(resp.as_bytes()).unwrap();
-            stream.flush().unwrap();
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
         }
     });
 
@@ -969,30 +1049,6 @@ fn eval_client_grades_local_http_endpoint_and_blocks_cleartext_remote_api_keys()
     let out_report = dir.path().join("reports/eval.json");
     write_eval_report(&report, &out_report).unwrap();
     assert!(out_report.is_file());
-
-    let jobs_dir = dir.path().join("cli-jobs");
-    let jobs_s = jobs_dir.to_str().unwrap();
-    let plan_out = run_cli(
-        &[
-            "--jobs-dir",
-            jobs_s,
-            "job",
-            "plan",
-            "--train-sft",
-            "sft.jsonl",
-            "--output-dir",
-            "out",
-        ],
-        &[],
-    );
-    assert!(plan_out.status.success());
-    let planned_json: Value = serde_json::from_slice(&plan_out.stdout).unwrap();
-    let job_id = planned_json["id"].as_str().unwrap();
-    assert!(
-        run_cli(&["--jobs-dir", jobs_s, "job", "cancel", job_id], &[])
-            .status
-            .success()
-    );
 }
 
 fn run_cli(args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
@@ -1262,6 +1318,11 @@ fn cli_job_lifecycle_and_stage_hf() {
             .success()
     );
     assert!(
+        run_cli(&["--jobs-dir", jobs_s, "job", "cancel", jid], &[])
+            .status
+            .success()
+    );
+    assert!(
         run_cli(
             &[
                 "stage-hf",
@@ -1377,5 +1438,13 @@ async fn supervisor_observation_freshness_same_batch_preempt_and_script_resoluti
         sup.start_job(&planned.id).await,
         Err(SupervisorError::ObservationUnavailable { .. })
     ));
+
+    // PID-reuse guard: mismatched start marker treats our own live PID as already exited without signalling it.
+    let self_pid = std::process::id();
+    assert!(probe_worker_start_marker(self_pid).is_some());
+    assert_eq!(
+        terminate_recorded_worker_group(self_pid, Some("stale-reused-pid-marker"))?,
+        TerminationOutcome::AlreadyExited
+    );
     Ok(())
 }

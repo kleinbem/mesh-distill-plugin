@@ -140,10 +140,19 @@ pub enum JobError {
         /// Deserialized [`JobId`] inside the file.
         found: JobId,
     },
-    /// Filesystem read, write, sync, or rename error.
+    /// Filesystem read, write, sync, or rename error before the destination record changed.
     #[error("job store I/O failed on {path}: {source}")]
     Io {
         /// Path that failed I/O.
+        path: String,
+        /// Underlying OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Atomic rename committed the new record on disk, but syncing the containing directory failed.
+    #[error("job record committed at {path}, but directory sync failed: {source}")]
+    SyncAfterCommit {
+        /// Directory path whose `sync_all` failed after rename.
         path: String,
         /// Underlying OS error.
         #[source]
@@ -161,6 +170,14 @@ pub enum JobError {
     /// Unserializable job JSON payload.
     #[error("job JSON error: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl JobError {
+    /// Whether the underlying `fs::rename` already made the updated record visible on disk.
+    #[must_use]
+    pub const fn is_committed(&self) -> bool {
+        matches!(self, Self::SyncAfterCommit { .. })
+    }
 }
 
 /// Lifecycle phases of a bounded local fine-tuning job (`#1923`).
@@ -360,6 +377,18 @@ pub struct JobRecord {
     /// Active isolated worker process-group ID while `phase` is `RunningSft` or `RunningDpo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_pgid: Option<u32>,
+    /// OS process-start fingerprint paired with `worker_pgid` to detect PID reuse across crashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_start_marker: Option<String>,
+    /// Unique lease token minted per `claim_for_run` to isolate concurrent or restarted supervisors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_token: Option<String>,
+    /// Startable phase (`Planned` or `Preempted`) prior to the active claim, for crash recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_previous_phase: Option<JobPhase>,
+    /// Durable cross-process cancellation intent recorded before signalling `worker_pgid`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancel_requested: bool,
     /// Immutable training and export hyperparameters.
     pub spec: JobSpec,
 }
@@ -450,6 +479,18 @@ impl JobStore {
     pub fn plan_with_id(&self, id: JobId, spec: JobSpec) -> Result<JobRecord, JobError> {
         spec.validate()?;
         let _locks = self.acquire_locks()?;
+        match self.load(&id) {
+            Ok(existing) => {
+                if existing.spec == spec {
+                    return Ok(existing);
+                }
+                return Err(JobError::InvalidSpec(format!(
+                    "job {id} already exists with a different specification"
+                )));
+            }
+            Err(JobError::NotFound(_)) => {}
+            Err(other) => return Err(other),
+        }
         let now = now_unix_secs();
         let record = JobRecord {
             id,
@@ -460,6 +501,10 @@ impl JobStore {
             last_detail: None,
             promoted_gguf_path: None,
             worker_pgid: None,
+            worker_start_marker: None,
+            claim_token: None,
+            claim_previous_phase: None,
+            cancel_requested: false,
             spec,
         };
         self.write_record_atomic(&record)?;
@@ -564,27 +609,71 @@ impl JobStore {
         next: JobPhase,
         detail: Option<String>,
     ) -> Result<JobRecord, JobError> {
+        self.transition_for_claim(id, None, next, detail)
+    }
+
+    /// Transition `id` to `next` conditionally on `claim_token` matching when provided.
+    ///
+    /// If `cancel_requested` was set by a cross-process CLI cancellation, non-terminal or `Failed`
+    /// worker exit transitions coerce to [`JobPhase::Cancelled`] so operator intent wins.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError::InvalidTransition`] if the record moved to a different claim or terminal state.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
+    pub fn transition_for_claim(
+        &self,
+        id: &JobId,
+        claim_token: Option<&str>,
+        next: JobPhase,
+        detail: Option<String>,
+    ) -> Result<JobRecord, JobError> {
         let _locks = self.acquire_locks()?;
         let mut record = self.load(id)?;
-        if record.phase.is_terminal() && record.phase != next {
+        if let Some(expected_tok) = claim_token
+            && record.claim_token.as_deref() != Some(expected_tok)
+        {
+            if record.phase.is_terminal() {
+                return Ok(record);
+            }
             return Err(JobError::InvalidTransition {
                 id: id.clone(),
                 from: record.phase,
                 to: next,
             });
         }
-        if !next.is_terminal() {
+        let (effective_next, effective_detail) =
+            if record.cancel_requested && (next == JobPhase::Failed || !next.is_terminal()) {
+                (JobPhase::Cancelled, Some("cancelled via CLI".to_string()))
+            } else {
+                (next, detail)
+            };
+        if record.phase.is_terminal() && record.phase != effective_next {
+            return Err(JobError::InvalidTransition {
+                id: id.clone(),
+                from: record.phase,
+                to: effective_next,
+            });
+        }
+        if !effective_next.is_terminal() {
             record.spec.validate()?;
         }
-        if next == JobPhase::Preempted && record.phase != JobPhase::Preempted {
+        if effective_next == JobPhase::Preempted && record.phase != JobPhase::Preempted {
             record.preempt_count = record.preempt_count.saturating_add(1);
         }
-        if !matches!(next, JobPhase::RunningSft | JobPhase::RunningDpo) {
+        if !matches!(effective_next, JobPhase::RunningSft | JobPhase::RunningDpo) {
             record.worker_pgid = None;
+            record.worker_start_marker = None;
+            record.claim_token = None;
+            record.claim_previous_phase = None;
+            record.cancel_requested = false;
         }
-        record.phase = next;
+        record.phase = effective_next;
         record.updated_at_unix_secs = now_unix_secs();
-        record.last_detail = detail;
+        record.last_detail = effective_detail;
         self.write_record_atomic(&record)?;
         Ok(record)
     }
@@ -604,21 +693,62 @@ impl JobStore {
         id: &JobId,
         detail: Option<String>,
     ) -> Result<(JobRecord, JobPhase), JobError> {
+        self.claim_for_run_with_liveness(id, detail, |_, _| true)
+    }
+
+    /// Exclusively claim a startable job, or recover an abandoned `RunningSft` claim when
+    /// `is_worker_live(worker_pgid, worker_start_marker)` reports no live worker process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError::NotStartable`] if an active worker still owns the job or it is terminal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
+    pub fn claim_for_run_with_liveness<F>(
+        &self,
+        id: &JobId,
+        detail: Option<String>,
+        is_worker_live: F,
+    ) -> Result<(JobRecord, JobPhase), JobError>
+    where
+        F: FnOnce(Option<u32>, Option<&str>) -> bool,
+    {
         let _locks = self.acquire_locks()?;
-        let mut record = self.load(id)?;
-        let prev = record.phase;
-        if !matches!(prev, JobPhase::Planned | JobPhase::Preempted) {
+        let original = self.load(id)?;
+        let prev = if matches!(original.phase, JobPhase::Planned | JobPhase::Preempted) {
+            original.phase
+        } else if original.phase == JobPhase::RunningSft
+            && !original.cancel_requested
+            && !is_worker_live(
+                original.worker_pgid,
+                original.worker_start_marker.as_deref(),
+            )
+        {
+            original.claim_previous_phase.unwrap_or(JobPhase::Planned)
+        } else {
             return Err(JobError::NotStartable {
                 id: id.clone(),
-                phase: prev,
+                phase: original.phase,
             });
-        }
-        record.spec.validate()?;
+        };
+        original.spec.validate()?;
+        let mut record = original.clone();
         record.phase = JobPhase::RunningSft;
         record.worker_pgid = None;
+        record.worker_start_marker = None;
+        record.claim_token = Some(Uuid::new_v4().to_string());
+        record.claim_previous_phase = Some(prev);
+        record.cancel_requested = false;
         record.updated_at_unix_secs = now_unix_secs();
         record.last_detail = detail;
-        self.write_record_atomic(&record)?;
+        if let Err(err) = self.write_record_atomic(&record) {
+            if err.is_committed() {
+                let _ = self.write_record_atomic(&original);
+            }
+            return Err(err);
+        }
         Ok((record, prev))
     }
 
@@ -634,11 +764,101 @@ impl JobStore {
     pub fn set_worker_pgid(&self, id: &JobId, pgid: Option<u32>) -> Result<JobRecord, JobError> {
         let _locks = self.acquire_locks()?;
         let mut record = self.load(id)?;
-        if matches!(record.phase, JobPhase::RunningSft | JobPhase::RunningDpo) {
+        if matches!(record.phase, JobPhase::RunningSft | JobPhase::RunningDpo)
+            && !record.cancel_requested
+        {
             record.worker_pgid = pgid;
             record.updated_at_unix_secs = now_unix_secs();
             self.write_record_atomic(&record)?;
         }
+        Ok(record)
+    }
+
+    /// Conditionally register a spawned worker `(pgid, start_marker)` only if `claim_token` is still
+    /// authoritative and no cross-process cancellation has been requested.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError::NotStartable`] if the claim was cancelled or superseded.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
+    pub fn register_worker_for_claim(
+        &self,
+        id: &JobId,
+        claim_token: &str,
+        pgid: Option<u32>,
+        start_marker: Option<String>,
+    ) -> Result<JobRecord, JobError> {
+        let _locks = self.acquire_locks()?;
+        let mut record = self.load(id)?;
+        if record.phase != JobPhase::RunningSft
+            || record.cancel_requested
+            || record.claim_token.as_deref() != Some(claim_token)
+        {
+            let effective_phase = if record.cancel_requested {
+                JobPhase::Cancelled
+            } else {
+                record.phase
+            };
+            return Err(JobError::NotStartable {
+                id: id.clone(),
+                phase: effective_phase,
+            });
+        }
+        record.worker_pgid = pgid;
+        record.worker_start_marker = start_marker;
+        record.updated_at_unix_secs = now_unix_secs();
+        self.write_record_atomic(&record)?;
+        Ok(record)
+    }
+
+    /// Record durable cross-process cancellation intent before signalling an active worker.
+    ///
+    /// If no worker PGID is registered yet (or the job is `Planned`/`Preempted`), transitions
+    /// immediately to [`JobPhase::Cancelled`] and invalidates any in-flight `claim_token`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError::InvalidTransition`] if the job is already in another terminal phase.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
+    pub fn request_cancel(
+        &self,
+        id: &JobId,
+        detail: Option<String>,
+    ) -> Result<JobRecord, JobError> {
+        let _locks = self.acquire_locks()?;
+        let mut record = self.load(id)?;
+        if record.phase == JobPhase::Cancelled {
+            return Ok(record);
+        }
+        if record.phase.is_terminal() {
+            return Err(JobError::InvalidTransition {
+                id: id.clone(),
+                from: record.phase,
+                to: JobPhase::Cancelled,
+            });
+        }
+        record.updated_at_unix_secs = now_unix_secs();
+        if !record.phase.is_running() || record.worker_pgid.is_none() {
+            record.phase = JobPhase::Cancelled;
+            record.worker_pgid = None;
+            record.worker_start_marker = None;
+            record.claim_token = None;
+            record.claim_previous_phase = None;
+            record.cancel_requested = false;
+            record.last_detail = detail;
+        } else {
+            record.cancel_requested = true;
+            if detail.is_some() {
+                record.last_detail = detail;
+            }
+        }
+        self.write_record_atomic(&record)?;
         Ok(record)
     }
 
@@ -657,11 +877,50 @@ impl JobStore {
         restore_phase: JobPhase,
         detail: Option<String>,
     ) -> Result<JobRecord, JobError> {
+        self.rollback_claim_for_token(id, None, restore_phase, detail)
+    }
+
+    /// Roll back a failed or aborted launch to `restore_phase` only if `claim_token` still owns it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError`] if loading or persisting fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
+    pub fn rollback_claim_for_token(
+        &self,
+        id: &JobId,
+        claim_token: Option<&str>,
+        restore_phase: JobPhase,
+        detail: Option<String>,
+    ) -> Result<JobRecord, JobError> {
         let _locks = self.acquire_locks()?;
         let mut record = self.load(id)?;
+        let token_matches =
+            claim_token.is_none_or(|expected| record.claim_token.as_deref() == Some(expected));
+        if !token_matches {
+            return Ok(record);
+        }
+        if record.cancel_requested && !record.phase.is_terminal() {
+            record.phase = JobPhase::Cancelled;
+            record.worker_pgid = None;
+            record.worker_start_marker = None;
+            record.claim_token = None;
+            record.claim_previous_phase = None;
+            record.cancel_requested = false;
+            record.updated_at_unix_secs = now_unix_secs();
+            record.last_detail = Some("cancelled during worker launch".to_string());
+            self.write_record_atomic(&record)?;
+            return Ok(record);
+        }
         if record.phase == JobPhase::RunningSft {
             record.phase = restore_phase;
             record.worker_pgid = None;
+            record.worker_start_marker = None;
+            record.claim_token = None;
+            record.claim_previous_phase = None;
             record.updated_at_unix_secs = now_unix_secs();
             record.last_detail = detail;
             self.write_record_atomic(&record)?;
@@ -720,10 +979,12 @@ impl JobStore {
             }
         })?;
         #[cfg(unix)]
-        dir_handle.sync_all().map_err(|source| JobError::Io {
-            path: self.root.display().to_string(),
-            source,
-        })?;
+        dir_handle
+            .sync_all()
+            .map_err(|source| JobError::SyncAfterCommit {
+                path: self.root.display().to_string(),
+                source,
+            })?;
         Ok(())
     }
 }
@@ -743,18 +1004,8 @@ fn create_dir_all_and_sync(root: &Path) -> Result<(), JobError> {
         source,
     })?;
     #[cfg(unix)]
-    if !missing.is_empty() {
-        // Sync the pre-existing parent first, then each newly created directory from top to bottom.
-        if let Some(top_created) = missing.last() {
-            let parent = top_created
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
-        for dir_path in missing.iter().rev() {
+    {
+        let sync_dir = |dir_path: &Path| -> Result<(), JobError> {
             let dir = File::open(dir_path).map_err(|source| JobError::Io {
                 path: dir_path.display().to_string(),
                 source,
@@ -762,7 +1013,21 @@ fn create_dir_all_and_sync(root: &Path) -> Result<(), JobError> {
             dir.sync_all().map_err(|source| JobError::Io {
                 path: dir_path.display().to_string(),
                 source,
-            })?;
+            })
+        };
+        let parent_to_sync = missing
+            .last()
+            .and_then(|top| top.parent())
+            .or_else(|| root.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        sync_dir(parent_to_sync)?;
+        if missing.is_empty() {
+            sync_dir(root)?;
+        } else {
+            for dir_path in missing.iter().rev() {
+                sync_dir(dir_path)?;
+            }
         }
     }
     Ok(())

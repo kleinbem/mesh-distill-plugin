@@ -213,7 +213,12 @@ def grade_task(task: dict[str, Any], raw_output: str) -> dict[str, Any]:
     return grade_structured_response(task, raw_output)
 
 
-def load_tasks(path: Path, splits: set[str] | None = None) -> list[dict[str, Any]]:
+def load_tasks_with_sha256(
+    path: Path, splits: set[str] | None = None
+) -> tuple[list[dict[str, Any]], str]:
+    raw_bytes = path.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    text = raw_bytes.decode("utf-8")
     tasks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     regex_fields = (
@@ -224,45 +229,49 @@ def load_tasks(path: Path, splits: set[str] | None = None) -> list[dict[str, Any
         "fix_any",
         "fix_forbidden",
     )
-    with path.open("r", encoding="utf-8") as fh:
-        for line_no, raw_line in enumerate(fh, start=1):
-            line = raw_line.strip()
-            if not line:
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        task = json.loads(line)
+        if "id" not in task or "split" not in task or "prompt" not in task:
+            raise ValueError(f"{path}:{line_no}: missing required task metadata")
+        raw_id = task["id"]
+        raw_prompt = task["prompt"]
+        if (
+            not isinstance(raw_id, str)
+            or not raw_id.strip()
+            or not isinstance(raw_prompt, str)
+            or not raw_prompt.strip()
+        ):
+            raise ValueError(f"{path}:{line_no}: task id and prompt must be non-empty strings")
+        if raw_id in seen_ids:
+            raise ValueError(f"{path}:{line_no}: duplicate task id {raw_id!r}")
+        seen_ids.add(raw_id)
+        for field in regex_fields:
+            raw_pats = task.get(field)
+            if raw_pats is None:
                 continue
-            task = json.loads(line)
-            if "id" not in task or "split" not in task or "prompt" not in task:
-                raise ValueError(f"{path}:{line_no}: missing required task metadata")
-            raw_id = task["id"]
-            raw_prompt = task["prompt"]
-            if (
-                not isinstance(raw_id, str)
-                or not raw_id.strip()
-                or not isinstance(raw_prompt, str)
-                or not raw_prompt.strip()
-            ):
-                raise ValueError(f"{path}:{line_no}: task id and prompt must be non-empty strings")
-            if raw_id in seen_ids:
-                raise ValueError(f"{path}:{line_no}: duplicate task id {raw_id!r}")
-            seen_ids.add(raw_id)
-            for field in regex_fields:
-                raw_pats = task.get(field)
-                if raw_pats is None:
-                    continue
-                if not isinstance(raw_pats, list):
-                    raise ValueError(f"{path}:{line_no}: {field} must be a list of regex strings")
-                for pat in cast(list[object], raw_pats):
-                    if not isinstance(pat, str):
-                        raise ValueError(
-                            f"{path}:{line_no}: {field} entries must be strings, got {pat!r}"
-                        )
-                    try:
-                        re.compile(pat, re.IGNORECASE)
-                    except re.error as exc:
-                        raise ValueError(
-                            f"{path}:{line_no}: invalid regex in {field} ({pat!r}): {exc}"
-                        ) from exc
-            if splits is None or task["split"] in splits:
-                tasks.append(task)
+            if not isinstance(raw_pats, list):
+                raise ValueError(f"{path}:{line_no}: {field} must be a list of regex strings")
+            for pat in cast(list[object], raw_pats):
+                if not isinstance(pat, str):
+                    raise ValueError(
+                        f"{path}:{line_no}: {field} entries must be strings, got {pat!r}"
+                    )
+                try:
+                    re.compile(pat, re.IGNORECASE)
+                except re.error as exc:
+                    raise ValueError(
+                        f"{path}:{line_no}: invalid regex in {field} ({pat!r}): {exc}"
+                    ) from exc
+        if splits is None or task["split"] in splits:
+            tasks.append(task)
+    return tasks, digest
+
+
+def load_tasks(path: Path, splits: set[str] | None = None) -> list[dict[str, Any]]:
+    tasks, _ = load_tasks_with_sha256(path, splits=splits)
     return tasks
 
 
@@ -527,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--base-url and --model are required unless --compare is used")
 
     splits = {s.strip() for s in args.splits.split(",") if s.strip()}
-    tasks = load_tasks(args.tasks, splits=splits)
+    tasks, tasks_sha256 = load_tasks_with_sha256(args.tasks, splits=splits)
     results: list[dict[str, Any]] = []
 
     for idx, task in enumerate(tasks, start=1):
@@ -567,7 +576,6 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
 
-    tasks_sha256 = hashlib.sha256(args.tasks.read_bytes()).hexdigest()
     report = {
         "model": args.model,
         "base_url": args.base_url,

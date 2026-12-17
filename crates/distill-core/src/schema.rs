@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::str::FromStr;
@@ -535,22 +534,24 @@ fn build_task_spec(
     Ok((wire.id, wire.split, wire.prompt, wire.system_prompt, spec))
 }
 
-/// Load tasks from a JSONL file, optionally filtering to `allowed_splits` when non-empty.
+/// Load tasks from a JSONL file alongside the lowercase hex SHA-256 of the exact bytes parsed,
+/// optionally filtering to `allowed_splits` when non-empty.
 ///
 /// # Errors
 ///
 /// Returns [`SchemaError`] if the file cannot be read or any line is malformed.
-pub fn load_tasks(
+pub fn load_tasks_with_sha256(
     path: impl AsRef<Path>,
     allowed_splits: &[Split],
-) -> Result<Vec<Task>, SchemaError> {
+) -> Result<(Vec<Task>, String), SchemaError> {
     let path = path.as_ref();
     let display_path = || path.display().to_string();
-    let file = File::open(path).map_err(|source| SchemaError::Io {
+    let raw_bytes = std::fs::read(path).map_err(|source| SchemaError::Io {
         path: display_path(),
         source,
     })?;
-    let reader = BufReader::new(file);
+    let digest = crate::manifest::sha256_bytes(&raw_bytes);
+    let reader = BufReader::new(raw_bytes.as_slice());
     let mut tasks = Vec::new();
     let mut seen_ids = std::collections::BTreeSet::new();
 
@@ -606,7 +607,19 @@ pub fn load_tasks(
             raw_json,
         });
     }
-    Ok(tasks)
+    Ok((tasks, digest))
+}
+
+/// Load tasks from a JSONL file, optionally filtering to `allowed_splits` when non-empty.
+///
+/// # Errors
+///
+/// Returns [`SchemaError`] if the file cannot be read or any line is malformed.
+pub fn load_tasks(
+    path: impl AsRef<Path>,
+    allowed_splits: &[Split],
+) -> Result<Vec<Task>, SchemaError> {
+    load_tasks_with_sha256(path, allowed_splits).map(|(tasks, _)| tasks)
 }
 
 /// Remove `<think>...</think>` blocks and trim surrounding whitespace.

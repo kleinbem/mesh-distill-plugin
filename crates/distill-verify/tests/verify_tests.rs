@@ -191,6 +191,15 @@ fn go_no_go_rejects_style_only_gain_and_accepts_real_reasoning_gain() {
         Decision::NoGo,
         "empty eval split must fail closed"
     );
+
+    let mut req_err_base = base;
+    req_err_base.get_mut("eval").unwrap().request_errors = 1;
+    let v5 = evaluate_go_no_go(&req_err_base, &real_gain, GateThresholds::default());
+    assert_eq!(
+        v5.decision,
+        Decision::NoGo,
+        "nonzero request_errors must veto GO in Rust just as in Python"
+    );
 }
 
 #[test]
