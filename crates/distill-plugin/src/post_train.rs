@@ -22,7 +22,8 @@ use distill_verify::{EvalReport, GateThresholds, evaluate_go_no_go, validate_mat
 use serde::Deserialize;
 
 use crate::eval_client::{
-    EvalClientError, GradeEndpointOptions, evaluate_verified_candidate_endpoint, write_eval_report,
+    EvalClientError, GradeEndpointOptions, evaluate_ephemeral_candidate_endpoint,
+    evaluate_verified_candidate_endpoint, write_eval_report,
 };
 use crate::paths::{default_promoted_slot_dir, resolve_mesh_llm_bin};
 use crate::worker_proc::probe_worker_start_marker;
@@ -448,10 +449,11 @@ fn spawn_ephemeral_eval_server(
     active_tok: &str,
     mesh_llm_bin: &str,
     gguf_path: &Path,
+    ctx_size: u32,
     log_path: &Path,
     stop_flag: &Arc<AtomicBool>,
     preempt_flag: &Arc<AtomicBool>,
-) -> Result<(EphemeralEvalServerGuard, String), PostTrainOutcome> {
+) -> Result<(EphemeralEvalServerGuard, String, String), PostTrainOutcome> {
     let canon_gguf = fs::canonicalize(gguf_path).map_err(|err| PostTrainOutcome::Failed {
         detail: format!(
             "failed canonicalizing candidate GGUF {}: {err}",
@@ -501,9 +503,18 @@ fn spawn_ephemeral_eval_server(
         })?;
 
     let mut cmd = Command::new(mesh_llm_bin);
+    // Bound KV cache (`--ctx-size` + `--parallel 1`) so 8 GiB unified-memory hosts like Jetson
+    // Orin Nano do not OOM on default multi-slot context allocations.
     cmd.args(["serve", "--local-model-only", "--gguf"])
         .arg(&canon_gguf)
-        .args(["--port", &port.to_string()])
+        .args([
+            "--port",
+            &port.to_string(),
+            "--ctx-size",
+            &ctx_size.to_string(),
+            "--parallel",
+            "1",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(stderr_file));
@@ -532,7 +543,7 @@ fn spawn_ephemeral_eval_server(
         });
     }
     let base_url = format!("http://127.0.0.1:{port}/v1");
-    wait_for_ephemeral_eval_ready(
+    let served_model_id = wait_for_ephemeral_eval_ready(
         &guard,
         mesh_llm_bin,
         &base_url,
@@ -540,7 +551,7 @@ fn spawn_ephemeral_eval_server(
         stop_flag,
         preempt_flag,
     )?;
-    Ok((guard, base_url))
+    Ok((guard, base_url, served_model_id))
 }
 
 fn wait_for_ephemeral_eval_ready(
@@ -550,7 +561,7 @@ fn wait_for_ephemeral_eval_ready(
     log_path: &Path,
     stop_flag: &AtomicBool,
     preempt_flag: &AtomicBool,
-) -> Result<(), PostTrainOutcome> {
+) -> Result<String, PostTrainOutcome> {
     let models_url = format!("{base_url}/models");
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -581,12 +592,16 @@ fn wait_for_ephemeral_eval_ready(
         if let Ok(mut resp) = agent.get(&models_url).call()
             && let Ok(body) = resp.body_mut().read_to_string()
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&body)
-            && val
+            && let Some(model_id) = val
                 .get("data")
                 .and_then(serde_json::Value::as_array)
-                .is_some_and(|arr| !arr.is_empty())
+                .and_then(|arr| arr.first())
+                .and_then(|m| m.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
-            return Ok(());
+            return Ok(model_id.to_string());
         }
         if Instant::now() >= deadline {
             return Err(PostTrainOutcome::Failed {
@@ -597,6 +612,26 @@ fn wait_for_ephemeral_eval_ready(
             });
         }
         std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn map_live_eval_error(
+    err: &EvalClientError,
+    cancel_flag: &AtomicBool,
+    preempt_flag: &AtomicBool,
+) -> PostTrainOutcome {
+    // Killing the ephemeral server on preemption/cancel aborts any in-flight HTTP call
+    // with a transport error, so inspect the flags before matching EvalClientError.
+    if preempt_flag.load(Ordering::Relaxed) {
+        PostTrainOutcome::Preempted {
+            detail: "preempted ephemeral GGUF evaluation for incoming local inference".to_string(),
+        }
+    } else if cancel_flag.load(Ordering::Relaxed) || matches!(err, EvalClientError::Cancelled) {
+        PostTrainOutcome::Superseded
+    } else {
+        PostTrainOutcome::Failed {
+            detail: format!("live endpoint evaluation failed: {err}"),
+        }
     }
 }
 
@@ -616,7 +651,7 @@ fn obtain_tuned_eval_report(
     cancel_flag: &Arc<AtomicBool>,
     preempt_flag: &Arc<AtomicBool>,
 ) -> Result<EvalReport, PostTrainOutcome> {
-    let (ephemeral_guard, resolved_live_url) = if prom.auto_serve {
+    let (ephemeral_guard, resolved_live_url, ephemeral_model_id) = if prom.auto_serve {
         let mesh_bin = prom.mesh_llm_bin.as_deref().map_or_else(
             || resolve_mesh_llm_bin(default_mesh_llm_bin),
             |p| p.display().to_string(),
@@ -625,17 +660,19 @@ fn obtain_tuned_eval_report(
             .output_dir
             .join("export")
             .join(format!("eval-server-{job_id}.log"));
-        let (guard, url) = spawn_ephemeral_eval_server(
+        let eval_ctx_size = spec.max_seq_len.clamp(2048, 4096);
+        let (guard, url, served_model_id) = spawn_ephemeral_eval_server(
             store,
             job_id,
             active_tok,
             &mesh_bin,
             &plan.quant_gguf,
+            eval_ctx_size,
             &server_log,
             cancel_flag,
             preempt_flag,
         )?;
-        (Some(guard), Some(url))
+        (Some(guard), Some(url), Some(served_model_id))
     } else {
         (
             None,
@@ -644,6 +681,7 @@ fn obtain_tuned_eval_report(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string),
+            None,
         )
     };
 
@@ -654,41 +692,39 @@ fn obtain_tuned_eval_report(
             });
         };
         let stem = candidate_quant_stem(job_id, spec);
-        let model_name = prom.eval_model.as_deref().unwrap_or(&stem);
-        let rep = evaluate_verified_candidate_endpoint(
-            &GradeEndpointOptions {
-                base_url: &url,
-                model: model_name,
-                model_gguf: Some(&plan.quant_gguf),
-                tasks_path,
-                splits: &[Split::Eval, Split::Control],
-                max_tokens: 1024,
-                timeout_secs: 180,
-                api_key: None,
-            },
-            &stem,
-            &plan.quant_gguf,
-            manifest_sha,
-            cancel_flag,
-        )
-        .map_err(|err| {
-            // Killing the ephemeral server on preemption/cancel aborts any in-flight HTTP call
-            // with a transport error, so inspect the flags before matching EvalClientError.
-            if preempt_flag.load(Ordering::Relaxed) {
-                PostTrainOutcome::Preempted {
-                    detail: "preempted ephemeral GGUF evaluation for incoming local inference"
-                        .to_string(),
-                }
-            } else if cancel_flag.load(Ordering::Relaxed)
-                || matches!(err, EvalClientError::Cancelled)
-            {
-                PostTrainOutcome::Superseded
-            } else {
-                PostTrainOutcome::Failed {
-                    detail: format!("live endpoint evaluation failed: {err}"),
-                }
-            }
-        })?;
+        let model_name = prom
+            .eval_model
+            .as_deref()
+            .or(ephemeral_model_id.as_deref())
+            .unwrap_or(&stem);
+        let grade_opts = GradeEndpointOptions {
+            base_url: &url,
+            model: model_name,
+            model_gguf: Some(&plan.quant_gguf),
+            tasks_path,
+            splits: &[Split::Eval, Split::Control],
+            max_tokens: 1024,
+            timeout_secs: 180,
+            api_key: None,
+        };
+        let eval_res = if let Some(served_id) = ephemeral_model_id.as_deref() {
+            evaluate_ephemeral_candidate_endpoint(
+                &grade_opts,
+                prom.eval_model.as_deref().unwrap_or(served_id),
+                &plan.quant_gguf,
+                manifest_sha,
+                cancel_flag,
+            )
+        } else {
+            evaluate_verified_candidate_endpoint(
+                &grade_opts,
+                &stem,
+                &plan.quant_gguf,
+                manifest_sha,
+                cancel_flag,
+            )
+        };
+        let rep = eval_res.map_err(|err| map_live_eval_error(&err, cancel_flag, preempt_flag))?;
         drop(ephemeral_guard);
         if prom.auto_serve {
             let _ = store.register_worker_for_claim(job_id, active_tok, None, None);

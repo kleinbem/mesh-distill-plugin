@@ -207,6 +207,12 @@ fn verify_candidate_on_models_endpoint(
         {
             return Ok(entry_id.to_string());
         }
+        // Real `mesh-llm serve --gguf` exposes `local-gguf/sha256-<64-hex-sha256>` in `/v1/models`.
+        if let Some(id_sha) = entry_id.strip_prefix("local-gguf/sha256-")
+            && id_sha.eq_ignore_ascii_case(expected_sha256)
+        {
+            return Ok(entry_id.to_string());
+        }
         if entry_id == candidate_stem || entry_id == file_name || entry_id == path_str {
             if let Some(sha) = entry_sha
                 && !sha.eq_ignore_ascii_case(expected_sha256)
@@ -272,6 +278,53 @@ pub fn evaluate_verified_candidate_endpoint(
     evaluate_endpoint_internal(
         &pinned_opts,
         Some((&verified_model_id, expected_sha256)),
+        Some(cancel_flag),
+    )
+}
+
+/// Grade an ephemeral `mesh-llm serve --local-model-only --gguf <candidate_gguf>` instance spawned
+/// directly by `mesh-distill` on a private loopback port.
+///
+/// `mesh-llm` `--local-model-only --gguf` advertises an opaque local handle (e.g.
+/// `local-gguf/sha256-<16-hex>`), so caller-owned process provenance establishes which file was
+/// loaded while this function verifies `candidate_gguf`'s SHA-256 against `expected_sha256` before
+/// and after grading and checks every completion response stays on `served_model_id`.
+///
+/// # Errors
+///
+/// Returns [`EvalClientError`] if `candidate_gguf` does not match `expected_sha256`, changes during
+/// evaluation, responds from a different model ID, is cancelled, or fails an HTTP request.
+pub fn evaluate_ephemeral_candidate_endpoint(
+    opts: &GradeEndpointOptions<'_>,
+    served_model_id: &str,
+    candidate_gguf: &Path,
+    expected_sha256: &str,
+    cancel_flag: &AtomicBool,
+) -> Result<EvalReport, EvalClientError> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(EvalClientError::Cancelled);
+    }
+    let actual_sha =
+        distill_core::sha256_file(candidate_gguf).map_err(|source| EvalClientError::Io {
+            path: candidate_gguf.display().to_string(),
+            source,
+        })?;
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+        return Err(EvalClientError::EndpointIdentityMismatch {
+            detail: format!(
+                "candidate GGUF {} has sha256 {actual_sha}, expected {expected_sha256}",
+                candidate_gguf.display()
+            ),
+        });
+    }
+    let pinned_opts = GradeEndpointOptions {
+        model: served_model_id,
+        model_gguf: Some(candidate_gguf),
+        ..*opts
+    };
+    evaluate_endpoint_internal(
+        &pinned_opts,
+        Some((served_model_id, expected_sha256)),
         Some(cancel_flag),
     )
 }
