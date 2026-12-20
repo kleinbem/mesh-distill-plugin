@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
 import sys
 import time
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -211,7 +213,12 @@ def grade_task(task: dict[str, Any], raw_output: str) -> dict[str, Any]:
     return grade_structured_response(task, raw_output)
 
 
-def load_tasks(path: Path, splits: set[str] | None = None) -> list[dict[str, Any]]:
+def load_tasks_with_sha256(
+    path: Path, splits: set[str] | None = None
+) -> tuple[list[dict[str, Any]], str]:
+    raw_bytes = path.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    text = raw_bytes.decode("utf-8")
     tasks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     regex_fields = (
@@ -222,45 +229,49 @@ def load_tasks(path: Path, splits: set[str] | None = None) -> list[dict[str, Any
         "fix_any",
         "fix_forbidden",
     )
-    with path.open("r", encoding="utf-8") as fh:
-        for line_no, raw_line in enumerate(fh, start=1):
-            line = raw_line.strip()
-            if not line:
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        task = json.loads(line)
+        if "id" not in task or "split" not in task or "prompt" not in task:
+            raise ValueError(f"{path}:{line_no}: missing required task metadata")
+        raw_id = task["id"]
+        raw_prompt = task["prompt"]
+        if (
+            not isinstance(raw_id, str)
+            or not raw_id.strip()
+            or not isinstance(raw_prompt, str)
+            or not raw_prompt.strip()
+        ):
+            raise ValueError(f"{path}:{line_no}: task id and prompt must be non-empty strings")
+        if raw_id in seen_ids:
+            raise ValueError(f"{path}:{line_no}: duplicate task id {raw_id!r}")
+        seen_ids.add(raw_id)
+        for field in regex_fields:
+            raw_pats = task.get(field)
+            if raw_pats is None:
                 continue
-            task = json.loads(line)
-            if "id" not in task or "split" not in task or "prompt" not in task:
-                raise ValueError(f"{path}:{line_no}: missing required task metadata")
-            raw_id = task["id"]
-            raw_prompt = task["prompt"]
-            if (
-                not isinstance(raw_id, str)
-                or not raw_id.strip()
-                or not isinstance(raw_prompt, str)
-                or not raw_prompt.strip()
-            ):
-                raise ValueError(f"{path}:{line_no}: task id and prompt must be non-empty strings")
-            if raw_id in seen_ids:
-                raise ValueError(f"{path}:{line_no}: duplicate task id {raw_id!r}")
-            seen_ids.add(raw_id)
-            for field in regex_fields:
-                raw_pats = task.get(field)
-                if raw_pats is None:
-                    continue
-                if not isinstance(raw_pats, list):
-                    raise ValueError(f"{path}:{line_no}: {field} must be a list of regex strings")
-                for pat in cast(list[object], raw_pats):
-                    if not isinstance(pat, str):
-                        raise ValueError(
-                            f"{path}:{line_no}: {field} entries must be strings, got {pat!r}"
-                        )
-                    try:
-                        re.compile(pat, re.IGNORECASE)
-                    except re.error as exc:
-                        raise ValueError(
-                            f"{path}:{line_no}: invalid regex in {field} ({pat!r}): {exc}"
-                        ) from exc
-            if splits is None or task["split"] in splits:
-                tasks.append(task)
+            if not isinstance(raw_pats, list):
+                raise ValueError(f"{path}:{line_no}: {field} must be a list of regex strings")
+            for pat in cast(list[object], raw_pats):
+                if not isinstance(pat, str):
+                    raise ValueError(
+                        f"{path}:{line_no}: {field} entries must be strings, got {pat!r}"
+                    )
+                try:
+                    re.compile(pat, re.IGNORECASE)
+                except re.error as exc:
+                    raise ValueError(
+                        f"{path}:{line_no}: invalid regex in {field} ({pat!r}): {exc}"
+                    ) from exc
+        if splits is None or task["split"] in splits:
+            tasks.append(task)
+    return tasks, digest
+
+
+def load_tasks(path: Path, splits: set[str] | None = None) -> list[dict[str, Any]]:
+    tasks, _ = load_tasks_with_sha256(path, splits=splits)
     return tasks
 
 
@@ -278,6 +289,7 @@ def summarize_results(results: list[dict[str, Any]]) -> dict[str, Any]:
         mean_reasoning = sum(r.get("reasoning_score", 0) for r in rows) / total if total else 0.0
         grounding_violations = sum(1 for r in rows if r.get("grounding_violation"))
         escalations = sum(1 for r in rows if r.get("should_escalate"))
+        request_errors = sum(1 for r in rows if r.get("request_error"))
         latencies = [float(r["elapsed_ms"]) for r in rows if float(r.get("elapsed_ms", 0.0)) > 0]
 
         check_rates: dict[str, float] = {}
@@ -297,6 +309,7 @@ def summarize_results(results: list[dict[str, Any]]) -> dict[str, Any]:
             if total
             else 0.0,
             "escalation_rate_pct": round(100.0 * escalations / total, 1) if total else 0.0,
+            "request_errors": request_errors,
             "latency_p50_ms": _percentile(latencies, 50.0),
             "latency_p95_ms": _percentile(latencies, 95.0),
             "check_rates_pct": check_rates,
@@ -332,14 +345,24 @@ def evaluate_go_no_go(
         a_eval.get("escalation_rate_pct", 0.0) - b_eval.get("escalation_rate_pct", 0.0), 1
     )
 
-    has_eval = int(b_eval.get("count", 0)) > 0 and int(a_eval.get("count", 0)) > 0
+    has_eval = (
+        int(b_eval.get("count", 0)) > 0
+        and int(a_eval.get("count", 0)) > 0
+        and int(b_eval.get("request_errors", 0)) == 0
+        and int(a_eval.get("request_errors", 0)) == 0
+    )
+    has_ctrl = (
+        int(b_ctrl.get("count", 0)) > 0
+        and int(a_ctrl.get("count", 0)) > 0
+        and int(b_ctrl.get("request_errors", 0)) == 0
+        and int(a_ctrl.get("request_errors", 0)) == 0
+    )
     gates = {
         "reasoning_gain": has_eval
         and reasoning_delta >= GO_NO_GO_THRESHOLDS["min_eval_reasoning_delta"],
         "strict_pass_gain": has_eval
         and strict_pass_delta >= GO_NO_GO_THRESHOLDS["min_eval_strict_pass_pp_delta"],
-        "no_control_regression": int(b_ctrl.get("count", 0)) > 0
-        and int(a_ctrl.get("count", 0)) > 0
+        "no_control_regression": has_ctrl
         and control_delta >= GO_NO_GO_THRESHOLDS["min_control_strict_pass_pp_delta"],
         "no_grounding_regression": has_eval and grounding_delta <= 0.0,
     }
@@ -357,6 +380,34 @@ def evaluate_go_no_go(
         },
         "thresholds": dict(GO_NO_GO_THRESHOLDS),
     }
+
+
+def validate_matched_cohorts(
+    base_report: Mapping[str, Any], after_report: Mapping[str, Any]
+) -> None:
+    """Verify baseline and candidate reports cover the exact same benchmark cohort."""
+    if base_report.get("tasks_sha256") != after_report.get("tasks_sha256"):
+        raise ValueError(
+            "mismatched benchmark tasks_sha256 between baseline and candidate evaluation reports"
+        )
+    b_sum = cast(Mapping[str, Any], base_report.get("summary") or {})
+    a_sum = cast(Mapping[str, Any], after_report.get("summary") or {})
+    for split in ("eval", "control"):
+        b_cnt = int(cast(Mapping[str, Any], b_sum.get(split) or {}).get("count", 0))
+        a_cnt = int(cast(Mapping[str, Any], a_sum.get(split) or {}).get("count", 0))
+        if b_cnt != a_cnt:
+            raise ValueError(
+                f"mismatched `{split}` split count between baseline ({b_cnt}) and candidate ({a_cnt})"
+            )
+    b_res = cast(list[dict[str, Any]], base_report.get("results") or [])
+    a_res = cast(list[dict[str, Any]], after_report.get("results") or [])
+    if b_res or a_res:
+        b_ids = {(str(r.get("task_id")), str(r.get("split"))) for r in b_res}
+        a_ids = {(str(r.get("task_id")), str(r.get("split"))) for r in a_res}
+        if len(b_ids) != len(b_res) or len(a_ids) != len(a_res):
+            raise ValueError("evaluation report contains duplicate (task_id, split) entries")
+        if not b_ids or b_ids != a_ids:
+            raise ValueError("baseline and candidate reports do not cover the same task cohort")
 
 
 def chat_completion(
@@ -386,9 +437,11 @@ def chat_completion(
     )
     t0 = time.monotonic()
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - scheme validated above
-        body = json.loads(resp.read().decode("utf-8"))
+        body: object = json.loads(resp.read().decode("utf-8"))
     elapsed_ms = (time.monotonic() - t0) * 1000.0
-    choices_raw = body.get("choices")
+    if not isinstance(body, dict):
+        raise ValueError("chat completion response must be a JSON object")
+    choices_raw = cast(dict[str, object], body).get("choices")
     raw_content: object = None
     if isinstance(choices_raw, list) and choices_raw:
         c0 = cast(list[object], choices_raw)[0]
@@ -405,6 +458,7 @@ def format_comparison(base_path: Path, after_path: Path, teacher_path: Path | No
     base = json.loads(base_path.read_text(encoding="utf-8"))
     after = json.loads(after_path.read_text(encoding="utf-8"))
     teacher = json.loads(teacher_path.read_text(encoding="utf-8")) if teacher_path else None
+    validate_matched_cohorts(base, after)
 
     verdict = evaluate_go_no_go(base["summary"], after["summary"])
     lines = [
@@ -482,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--base-url and --model are required unless --compare is used")
 
     splits = {s.strip() for s in args.splits.split(",") if s.strip()}
-    tasks = load_tasks(args.tasks, splits=splits)
+    tasks, tasks_sha256 = load_tasks_with_sha256(args.tasks, splits=splits)
     results: list[dict[str, Any]] = []
 
     for idx, task in enumerate(tasks, start=1):
@@ -526,6 +580,7 @@ def main(argv: list[str] | None = None) -> int:
         "model": args.model,
         "base_url": args.base_url,
         "tasks_file": str(args.tasks),
+        "tasks_sha256": tasks_sha256,
         "summary": summarize_results(results),
         "results": results,
     }

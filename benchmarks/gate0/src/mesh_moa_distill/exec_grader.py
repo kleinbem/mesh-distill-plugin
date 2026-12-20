@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import math
 import os
@@ -12,8 +13,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from typing import Any, cast
+from pathlib import Path
+from typing import IO, Any, cast
 
 from .schema import (
     EXEC_PLAN_REQUIRED_KEYS,
@@ -23,6 +26,7 @@ from .schema import (
 )
 
 _EXEC_TIMEOUT_S = 2.0
+_MAX_SUBPROCESS_OUTPUT_BYTES = 262_144
 _SQL_MAX_VM_STEPS = 200_000
 
 _JQ_FORBIDDEN_TOKENS = ("env", "$ENV", "input_filename", "debug", "import", "include")
@@ -434,26 +438,93 @@ def _sandbox_env() -> dict[str, str]:
     return {}
 
 
+def _run_bounded_subprocess(
+    argv: list[str],
+    *,
+    stdin_text: str,
+    timeout_s: float,
+    env: dict[str, str],
+    cwd: str | Path | None = None,
+    max_output_bytes: int = _MAX_SUBPROCESS_OUTPUT_BYTES,
+) -> tuple[int | None, str, str, str | None]:
+    """Run `argv` with bounded stdout/stderr byte capture (`(rc, stdout, stderr, limit_reason)`)."""
+    proc = subprocess.Popen(  # noqa: S603 - explicit argv list, shell=False
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        env=env,
+    )
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    overflow_flag = [False]
+
+    def _drain(pipe: IO[bytes] | None, sink: list[bytes]) -> None:
+        if pipe is None:
+            return
+        total = 0
+        try:
+            while True:
+                chunk = pipe.read(16_384)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_output_bytes:
+                    overflow_flag[0] = True
+                    proc.kill()
+                    break
+                sink.append(chunk)
+        finally:
+            pipe.close()
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    if proc.stdin is not None:
+        try:
+            with contextlib.suppress(BrokenPipeError):
+                proc.stdin.write(stdin_text.encode("utf-8"))
+        finally:
+            with contextlib.suppress(BrokenPipeError):
+                proc.stdin.close()
+
+    try:
+        rc = proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        t_out.join(timeout=0.5)
+        t_err.join(timeout=0.5)
+        return None, "", "", "timed out"
+
+    t_out.join(timeout=0.5)
+    t_err.join(timeout=0.5)
+    if overflow_flag[0]:
+        return None, "", "", f"output exceeded {max_output_bytes} byte limit"
+    stdout_s = b"".join(out_chunks).decode("utf-8", errors="replace")
+    stderr_s = b"".join(err_chunks).decode("utf-8", errors="replace")
+    return rc, stdout_s, stderr_s, None
+
+
 def _run_jq_case(expr: str, input_data: Any) -> tuple[bool, Any, str | None]:
     jq_bin = shutil.which("jq")
     if jq_bin is None:
         return False, None, "jq binary not found on PATH"
-    try:
-        proc = subprocess.run(  # noqa: S603 - explicit argv list, shell=False
-            [jq_bin, "-c", "--", expr],
-            input=json.dumps(input_data),
-            text=True,
-            capture_output=True,
-            timeout=_EXEC_TIMEOUT_S,
-            env=_sandbox_env(),
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return False, None, "jq execution timed out"
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip().splitlines()[:1]
+    rc, stdout_s, stderr_s, limit_err = _run_bounded_subprocess(
+        [jq_bin, "-c", "--", expr],
+        stdin_text=json.dumps(input_data),
+        timeout_s=_EXEC_TIMEOUT_S,
+        env=_sandbox_env(),
+    )
+    if limit_err is not None:
+        return False, None, f"jq execution {limit_err}"
+    if rc != 0:
+        err = (stderr_s or stdout_s).strip().splitlines()[:1]
         return False, None, f"jq error: {err[0] if err else 'non-zero exit'}"
-    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    lines = [ln for ln in stdout_s.splitlines() if ln.strip()]
     if len(lines) != 1:
         return False, None, f"jq produced {len(lines)} JSON values, expected 1"
     try:
@@ -494,30 +565,26 @@ def _check_python_safety(code: str) -> tuple[bool, str | None, bool]:
 
 def _run_python_cases(code: str, inputs: list[Any]) -> tuple[bool, list[Any], str | None, bool]:
     payload = json.dumps({"code": code, "cases": inputs})
-    try:
-        with tempfile.TemporaryDirectory() as sandbox_cwd:
-            proc = subprocess.run(  # noqa: S603 - explicit argv list, shell=False
-                [sys.executable, "-I", "-S", "-B", "-c", _PY_RUNNER_SCRIPT],
-                input=payload,
-                text=True,
-                capture_output=True,
-                timeout=_EXEC_TIMEOUT_S,
-                cwd=sandbox_cwd,
-                env=_sandbox_env(),
-                check=False,
-            )
-    except subprocess.TimeoutExpired:
-        return False, [], "python execution timed out", False
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip().splitlines()[-1:]
+    with tempfile.TemporaryDirectory() as sandbox_cwd:
+        rc, stdout_s, stderr_s, limit_err = _run_bounded_subprocess(
+            [sys.executable, "-I", "-S", "-B", "-c", _PY_RUNNER_SCRIPT],
+            stdin_text=payload,
+            timeout_s=_EXEC_TIMEOUT_S,
+            cwd=sandbox_cwd,
+            env=_sandbox_env(),
+        )
+    if limit_err is not None:
+        return False, [], f"python execution {limit_err}", False
+    if rc != 0:
+        err = (stderr_s or stdout_s).strip().splitlines()[-1:]
         return (
             False,
             [],
-            f"python runner failed: {err[0] if err else 'exit ' + str(proc.returncode)}",
+            f"python runner failed: {err[0] if err else 'exit ' + str(rc)}",
             False,
         )
     try:
-        resp = json.loads(proc.stdout)
+        resp = json.loads(stdout_s)
     except json.JSONDecodeError:
         return False, [], "python runner produced non-JSON output", False
     if not isinstance(resp, dict):
@@ -659,24 +726,37 @@ def grade_exec_response(task: dict[str, Any], raw_output: str) -> dict[str, Any]
                 grounding_violation = is_violation
                 reasons.append(safety_err)
             else:
-                pub_ran, pub_ok, pub_err, pub_viol = _eval_cases(
-                    expected_kind,
-                    solution,
-                    pub_cases,
-                )
-                grounding_violation = grounding_violation or pub_viol
-                checks["safe_and_valid"] = pub_ran
-                checks["public_pass"] = pub_ran and pub_ok
-                if pub_err:
-                    reasons.append(f"public: {pub_err}")
+                if pub_cases:
+                    pub_ran, pub_ok, pub_err, pub_viol = _eval_cases(
+                        expected_kind,
+                        solution,
+                        pub_cases,
+                    )
+                    grounding_violation = grounding_violation or pub_viol
+                    checks["safe_and_valid"] = pub_ran
+                    checks["public_pass"] = pub_ran and pub_ok
+                    if pub_err:
+                        reasons.append(f"public: {pub_err}")
 
-                if pub_ran:
+                    if pub_ran:
+                        hid_ran, hid_ok, hid_err, hid_viol = _eval_cases(
+                            expected_kind,
+                            solution,
+                            hid_cases,
+                        )
+                        grounding_violation = grounding_violation or hid_viol
+                        checks["hidden_pass"] = hid_ran and hid_ok
+                        if hid_err:
+                            reasons.append(f"hidden: {hid_err}")
+                else:
                     hid_ran, hid_ok, hid_err, hid_viol = _eval_cases(
                         expected_kind,
                         solution,
                         hid_cases,
                     )
                     grounding_violation = grounding_violation or hid_viol
+                    checks["safe_and_valid"] = hid_ran
+                    checks["public_pass"] = hid_ran and hid_ok
                     checks["hidden_pass"] = hid_ran and hid_ok
                     if hid_err:
                         reasons.append(f"hidden: {hid_err}")
