@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Process-isolated Apple Silicon MLX LoRA SFT + preference refinement + SafeTensors fusion worker.
+
+Spawned on demand by `mesh-distill`'s Rust `TrainerSupervisor` in its own Unix process
+group (`process_group(0)`). On incoming local Mesh-LLM inference, the Rust supervisor
+sends SIGKILL to the process group and reaps it synchronously so Metal unified memory is
+reclaimed immediately (`0 MB` idle GPU footprint).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _spec_digest(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _adapter_weights_file(adapter_dir: Path) -> Path | None:
+    for name in ("adapters.safetensors", "adapter_model.safetensors"):
+        cand = adapter_dir / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _adapter_matches_spec(adapter_dir: Path, expected_digest: str) -> bool:
+    if _adapter_weights_file(adapter_dir) is None:
+        return False
+    if not (adapter_dir / "adapter_config.json").is_file():
+        return False
+    stamp_path = adapter_dir / "worker_stage.json"
+    if not stamp_path.is_file():
+        return False
+    try:
+        stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(stamp, dict) and stamp.get("spec_sha256") == expected_digest
+
+
+def _write_stage_stamp(adapter_dir: Path, spec_sha256: str) -> None:
+    stamp_path = adapter_dir / "worker_stage.json"
+    tmp_path = adapter_dir / f".worker_stage.{os.getpid()}.tmp"
+    tmp_path.write_text(
+        json.dumps({"spec_sha256": spec_sha256}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    tmp_path.replace(stamp_path)
+
+
+def _probe_unified_memory_bytes() -> int | None:
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "hw.memsize"],
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+            return int(out.decode("utf-8").strip())
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if (
+            isinstance(pages, int)
+            and isinstance(page_size, int)
+            and pages > 0
+            and page_size > 0
+        ):
+            return pages * page_size
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def select_mlx_profile(
+    requested_seq_len: int, mem_bytes: int | None = None
+) -> dict[str, Any]:
+    """Select bounded Apple Silicon unified-memory LoRA parameters."""
+    detected = _probe_unified_memory_bytes() if mem_bytes is None else mem_bytes
+    gib = (detected / (1024**3)) if detected else 16.0
+    if gib < 16.0:
+        return {
+            "preset": "apple-uma-8gb",
+            "num_layers": 8,
+            "batch_size": 1,
+            "max_seq_len": min(requested_seq_len, 1024),
+            "grad_checkpoint": True,
+        }
+    if gib < 32.0:
+        return {
+            "preset": "apple-uma-16gb",
+            "num_layers": 16,
+            "batch_size": 1,
+            "max_seq_len": min(requested_seq_len, 2048),
+            "grad_checkpoint": True,
+        }
+    return {
+        "preset": "apple-uma-32gb+",
+        "num_layers": 24,
+        "batch_size": 2,
+        "max_seq_len": requested_seq_len,
+        "grad_checkpoint": True,
+    }
+
+
+def stage_mlx_chat_dataset(sft_jsonl: Path, data_dir: Path) -> tuple[int, int]:
+    """Split `train_sft.jsonl` (`{"messages": ...}`) into MLX `train.jsonl` + `valid.jsonl`."""
+    rows: list[str] = []
+    with sft_jsonl.open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            parsed = json.loads(stripped)
+            if not isinstance(parsed, dict) or not isinstance(
+                parsed.get("messages"), list
+            ):
+                raise TypeError(f"{sft_jsonl} contains row without `messages` list")
+            rows.append(
+                json.dumps({"messages": parsed["messages"]}, ensure_ascii=False)
+            )
+    if not rows:
+        raise ValueError(f"{sft_jsonl} contains zero training examples")
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    if len(rows) <= 2:
+        train_rows = rows
+        valid_rows = [rows[-1]]
+    else:
+        val_count = max(1, len(rows) // 20)
+        train_rows = rows[:-val_count]
+        valid_rows = rows[-val_count:]
+
+    (data_dir / "train.jsonl").write_text(
+        "\n".join(train_rows) + "\n", encoding="utf-8"
+    )
+    (data_dir / "valid.jsonl").write_text(
+        "\n".join(valid_rows) + "\n", encoding="utf-8"
+    )
+    return len(train_rows), len(valid_rows)
+
+
+def stage_dpo_chosen_dataset(dpo_jsonl: Path, data_dir: Path) -> tuple[int, int]:
+    """Stage verified `#3298` DPO winners as low-LR adapter continuation rows for `mlx_lm`."""
+    rows: list[str] = []
+    with dpo_jsonl.open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            parsed = json.loads(stripped)
+            if not isinstance(parsed, dict):
+                continue
+            prompt_msgs = parsed.get("prompt_messages")
+            chosen = parsed.get("chosen")
+            if (
+                isinstance(prompt_msgs, list)
+                and isinstance(chosen, str)
+                and chosen.strip()
+            ):
+                msgs = [*prompt_msgs, {"role": "assistant", "content": chosen}]
+                rows.append(json.dumps({"messages": msgs}, ensure_ascii=False))
+    if not rows:
+        return 0, 0
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    valid_rows = [rows[-1]] if len(rows) <= 2 else rows[-max(1, len(rows) // 20) :]
+    train_rows = rows if len(rows) <= 2 else rows[: -max(1, len(rows) // 20)]
+    (data_dir / "train.jsonl").write_text(
+        "\n".join(train_rows) + "\n", encoding="utf-8"
+    )
+    (data_dir / "valid.jsonl").write_text(
+        "\n".join(valid_rows) + "\n", encoding="utf-8"
+    )
+    return len(train_rows), len(valid_rows)
+
+
+def build_mlx_lora_config(
+    *,
+    base_model: str,
+    data_dir: Path,
+    adapter_dir: Path,
+    train_examples: int,
+    valid_examples: int | None = None,
+    epochs: int,
+    learning_rate: float,
+    lora_r: int,
+    lora_alpha: int,
+    profile: dict[str, Any],
+    resume_adapter_file: Path | None = None,
+) -> dict[str, Any]:
+    """Build a YAML-1.2-compatible JSON config dictionary for `mlx_lm` LoRA training."""
+    val_count = train_examples if valid_examples is None else valid_examples
+    smaller_split = max(1, min(train_examples, val_count))
+    batch_size = max(1, min(int(profile["batch_size"]), smaller_split))
+    val_batches = min(4, max(1, val_count // batch_size))
+    iters = max(4, math.ceil((train_examples * max(1, epochs)) / max(1, batch_size)))
+    scale = round(float(lora_alpha) / float(max(1, lora_r)), 4)
+    cfg: dict[str, Any] = {
+        "model": base_model,
+        "train": True,
+        "fine_tune_type": "lora",
+        "data": str(data_dir),
+        "seed": 42,
+        "num_layers": int(profile["num_layers"]),
+        "batch_size": batch_size,
+        "iters": iters,
+        "val_batches": val_batches,
+        "learning_rate": float(learning_rate),
+        "steps_per_report": 5,
+        "steps_per_eval": max(10, iters),
+        "save_every": max(10, iters),
+        "adapter_path": str(adapter_dir),
+        "max_seq_length": int(profile["max_seq_len"]),
+        "grad_checkpoint": bool(profile["grad_checkpoint"]),
+        "mask_prompt": True,
+        "lora_parameters": {
+            "rank": int(lora_r),
+            "dropout": 0.05,
+            "scale": scale,
+        },
+    }
+    if resume_adapter_file is not None:
+        cfg["resume_adapter_file"] = str(resume_adapter_file)
+    return cfg
+
+
+_MISSING_MODULE_RE = re.compile(
+    r"ModuleNotFoundError:\s+No module named ['\"]([^'\"]+)['\"]"
+)
+
+
+def _run_mlx_subprocess(cmd: list[str]) -> int:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    missing_mod: str | None = None
+    assert proc.stderr is not None
+    for line in proc.stderr:
+        sys.stderr.write(line)
+        sys.stderr.flush()
+        match = _MISSING_MODULE_RE.search(line)
+        if match is not None:
+            missing_mod = match.group(1)
+    rc = proc.wait()
+    if rc != 0 and missing_mod is not None:
+        raise ModuleNotFoundError(f"No module named '{missing_mod}'", name=missing_mod)
+    return rc
+
+
+def _mlx_module_cmd(subcommand: str) -> list[str]:
+    if importlib.util.find_spec(f"mlx_lm.{subcommand}") is not None:
+        return [sys.executable, "-m", f"mlx_lm.{subcommand}"]
+    return [sys.executable, "-m", "mlx_lm", subcommand]
+
+
+def run_mlx_lora(config_path: Path) -> int:
+    cmd = [*_mlx_module_cmd("lora"), "--config", str(config_path)]
+    return _run_mlx_subprocess(cmd)
+
+
+def run_mlx_fuse(base_model: str, adapter_dir: Path, fused_dir: Path) -> int:
+    fused_dir.parent.mkdir(parents=True, exist_ok=True)
+    if fused_dir.exists():
+        shutil.rmtree(fused_dir)
+    cmd = [
+        *_mlx_module_cmd("fuse"),
+        "--model",
+        base_model,
+        "--adapter-path",
+        str(adapter_dir),
+        "--save-path",
+        str(fused_dir),
+        "--de-quantize",
+    ]
+    return _run_mlx_subprocess(cmd)
+
+
+def _ensure_compat_adapter_filenames(adapter_dir: Path) -> None:
+    mlx_weights = adapter_dir / "adapters.safetensors"
+    peft_weights = adapter_dir / "adapter_model.safetensors"
+    if mlx_weights.is_file() and not peft_weights.exists():
+        shutil.copy2(mlx_weights, peft_weights)
+    elif peft_weights.is_file() and not mlx_weights.exists():
+        shutil.copy2(peft_weights, mlx_weights)
+
+
+def run_worker_job(envelope: dict[str, Any]) -> None:
+    job_id = str(envelope.get("job_id") or "")
+    spec = envelope["spec"]
+    base_model = str(spec["base_model"])
+    profile = select_mlx_profile(int(spec["max_seq_len"]))
+    sft_path = Path(spec["train_sft_path"])
+    dpo_path_raw = spec.get("train_dpo_path")
+    out_dir = Path(spec["output_dir"])
+    sft_dir = out_dir / "sft"
+    sft_adapter = sft_dir / "adapter"
+
+    sft_digest = _spec_digest(
+        {
+            "backend": "mlx-lora",
+            "job_id": job_id,
+            "stage": "sft",
+            "base_model": base_model,
+            "preset": profile["preset"],
+            "train_sft_sha256": _sha256_file(sft_path) if sft_path.is_file() else "",
+            "max_seq_len": profile["max_seq_len"],
+            "lora_r": spec["lora_r"],
+            "lora_alpha": spec["lora_alpha"],
+            "learning_rate": spec["learning_rate"],
+            "sft_epochs": spec["sft_epochs"],
+        }
+    )
+
+    if not _adapter_matches_spec(sft_adapter, sft_digest):
+        if sft_adapter.exists():
+            shutil.rmtree(sft_adapter)
+        sft_data_dir = sft_dir / "mlx_data"
+        train_count, valid_count = stage_mlx_chat_dataset(sft_path, sft_data_dir)
+        sft_adapter.mkdir(parents=True, exist_ok=True)
+        cfg = build_mlx_lora_config(
+            base_model=base_model,
+            data_dir=sft_data_dir,
+            adapter_dir=sft_adapter,
+            train_examples=train_count,
+            valid_examples=valid_count,
+            epochs=int(spec["sft_epochs"]),
+            learning_rate=float(spec["learning_rate"]),
+            lora_r=int(spec["lora_r"]),
+            lora_alpha=int(spec["lora_alpha"]),
+            profile=profile,
+        )
+        cfg_path = sft_dir / "mlx_lora_config.yaml"
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        sft_rc = run_mlx_lora(cfg_path)
+        if sft_rc != 0:
+            raise RuntimeError(f"mlx_lm lora SFT exited with {sft_rc}")
+        _ensure_compat_adapter_filenames(sft_adapter)
+        if (
+            _adapter_weights_file(sft_adapter) is None
+            or not (sft_adapter / "adapter_config.json").is_file()
+        ):
+            raise RuntimeError(
+                f"mlx_lm lora produced incomplete adapter at {sft_adapter}"
+            )
+        _write_stage_stamp(sft_adapter, sft_digest)
+
+    final_adapter = sft_adapter
+    if dpo_path_raw:
+        dpo_path = Path(dpo_path_raw)
+        if dpo_path.is_file() and dpo_path.stat().st_size > 0:
+            dpo_dir = out_dir / "dpo"
+            dpo_adapter = dpo_dir / "adapter"
+            sft_weights = _adapter_weights_file(sft_adapter)
+            dpo_digest = _spec_digest(
+                {
+                    "backend": "mlx-lora",
+                    "job_id": job_id,
+                    "stage": "dpo",
+                    "sft_spec_sha256": sft_digest,
+                    "sft_adapter_weights_sha256": _sha256_file(sft_weights)
+                    if sft_weights is not None
+                    else "",
+                    "train_dpo_sha256": _sha256_file(dpo_path),
+                    "max_seq_len": profile["max_seq_len"],
+                    "dpo_learning_rate": spec["dpo_learning_rate"],
+                    "dpo_epochs": spec["dpo_epochs"],
+                }
+            )
+            if not _adapter_matches_spec(dpo_adapter, dpo_digest):
+                if dpo_adapter.exists():
+                    shutil.rmtree(dpo_adapter)
+                dpo_data_dir = dpo_dir / "mlx_data"
+                pair_count, dpo_val_count = stage_dpo_chosen_dataset(
+                    dpo_path, dpo_data_dir
+                )
+                if pair_count > 0:
+                    dpo_adapter.mkdir(parents=True, exist_ok=True)
+                    resume_weights = adapter_resume_path(sft_adapter)
+                    dpo_cfg = build_mlx_lora_config(
+                        base_model=base_model,
+                        data_dir=dpo_data_dir,
+                        adapter_dir=dpo_adapter,
+                        train_examples=pair_count,
+                        valid_examples=dpo_val_count,
+                        epochs=int(spec["dpo_epochs"]),
+                        learning_rate=float(spec["dpo_learning_rate"]),
+                        lora_r=int(spec["lora_r"]),
+                        lora_alpha=int(spec["lora_alpha"]),
+                        profile=profile,
+                        resume_adapter_file=resume_weights,
+                    )
+                    dpo_cfg_path = dpo_dir / "mlx_dpo_config.yaml"
+                    dpo_cfg_path.write_text(
+                        json.dumps(dpo_cfg, indent=2) + "\n", encoding="utf-8"
+                    )
+                    dpo_rc = run_mlx_lora(dpo_cfg_path)
+                    if dpo_rc != 0:
+                        raise RuntimeError(
+                            f"mlx_lm preference refinement exited with {dpo_rc}"
+                        )
+                    _ensure_compat_adapter_filenames(dpo_adapter)
+                    if (
+                        _adapter_weights_file(dpo_adapter) is None
+                        or not (dpo_adapter / "adapter_config.json").is_file()
+                    ):
+                        raise RuntimeError(
+                            f"mlx_lm preference stage produced incomplete adapter at {dpo_adapter}"
+                        )
+                    _write_stage_stamp(dpo_adapter, dpo_digest)
+                    final_adapter = dpo_adapter
+            else:
+                final_adapter = dpo_adapter
+    elif (out_dir / "dpo").exists():
+        shutil.rmtree(out_dir / "dpo")
+
+    fused_dir = out_dir / "export" / "fused-safetensors"
+    fuse_rc = run_mlx_fuse(base_model, final_adapter, fused_dir)
+    if fuse_rc != 0:
+        raise RuntimeError(f"mlx_lm fuse exited with {fuse_rc}")
+    export_dir = out_dir / "export"
+    export_dir.mkdir(parents=True, exist_ok=True)
+    sel_tmp = export_dir / f".selected_adapter.{os.getpid()}.tmp"
+    sel_tmp.write_text(
+        json.dumps({"job_id": job_id, "adapter_dir": str(final_adapter)}, indent=2)
+        + "\n",
+        encoding="utf-8",
+    )
+    sel_tmp.replace(export_dir / "selected_adapter.json")
+
+
+def adapter_resume_path(adapter_dir: Path) -> Path | None:
+    cand = adapter_dir / "adapters.safetensors"
+    if cand.is_file():
+        return cand
+    return _adapter_weights_file(adapter_dir)
+
+
+def main() -> int:
+    line = sys.stdin.readline()
+    if not line.strip():
+        print("missing worker job envelope on stdin", file=sys.stderr)
+        return 2
+    try:
+        envelope = json.loads(line)
+    except json.JSONDecodeError as exc:
+        print(f"invalid worker job envelope JSON: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("spec"), dict):
+        print(
+            "worker job envelope must be an object with a `spec` dict", file=sys.stderr
+        )
+        return 2
+    try:
+        run_worker_job(envelope)
+    except ModuleNotFoundError as exc:
+        missing = exc.name or str(exc)
+        print(
+            f"missing Python dependency '{missing}'; run 'mesh-distill setup-worker --backend mlx' "
+            f"to install into the managed venv (and point worker_python to it if customized), "
+            f"or install '{missing}' into the configured worker_python",
+            file=sys.stderr,
+        )
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
