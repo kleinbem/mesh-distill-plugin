@@ -1,0 +1,21 @@
+[package]
+name = "distill-verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Deterministic SQLite, jq, and CLI execution graders and #2575 Go/No-Go gate"
+
+[lints]
+workspace = true
+
+[dependencies]
+distill-core = { path = "../distill-core" }
+hex.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
