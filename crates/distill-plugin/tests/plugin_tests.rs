@@ -107,7 +107,7 @@ fn manifest_declares_model_trainer_observation_status_and_operations() {
     let store_dir = tempdir().unwrap();
     let store = JobStore::open(store_dir.path().join("jobs")).unwrap();
     let args = PluginArgs {
-        jobs_dir: store_dir.path().join("jobs"),
+        jobs_dir: Some(store_dir.path().join("jobs")),
         worker_python: PYTHON_BIN.clone(),
         worker_script: "workers/cuda-qlora/worker.py".into(),
         mesh_llm: "mesh-llm".to_string(),
@@ -156,10 +156,15 @@ fn manifest_declares_model_trainer_observation_status_and_operations() {
         "check",
         "prepare",
         "plan_job",
+        "job_status",
         "list_jobs",
         "run_job",
         "cancel_job",
         "compare",
+        "grade",
+        "export_plan",
+        "promote",
+        "rollback",
     ] {
         assert!(
             manifest.operations.iter().any(|o| o.name == op),
@@ -516,9 +521,22 @@ async fn exchange_ipc(
     payload: proto::envelope::Payload,
 ) -> Result<proto::envelope::Payload> {
     send_ipc(stream, id, payload).await?;
-    let response = timeout(Duration::from_secs(10), read_envelope(stream)).await??;
-    assert_eq!(response.request_id, id);
-    response.payload.context("missing IPC response payload")
+    loop {
+        let response = timeout(Duration::from_secs(10), read_envelope(stream)).await??;
+        if let Some(proto::envelope::Payload::PublishPluginStatusRequest(_)) = &response.payload {
+            send_ipc(
+                stream,
+                response.request_id,
+                proto::envelope::Payload::PublishPluginStatusResponse(
+                    proto::PublishPluginStatusResponse::default(),
+                ),
+            )
+            .await?;
+            continue;
+        }
+        assert_eq!(response.request_id, id);
+        return response.payload.context("missing IPC response payload");
+    }
 }
 
 async fn call_ipc_op(stream: &mut LocalStream, id: u64, op: &str, input: Value) -> Result<Value> {
@@ -574,9 +592,23 @@ async fn handshake_and_subscribe(stream: &mut LocalStream, settings_jobs_dir: &P
             .iter()
             .any(|c| c == "model-trainer.v1")
     );
-    assert_eq!(manifest.operations.len(), 8);
+    assert_eq!(manifest.operations.len(), 13);
 
-    let sub_req = timeout(Duration::from_secs(10), read_envelope(stream)).await??;
+    let sub_req = loop {
+        let env = timeout(Duration::from_secs(10), read_envelope(stream)).await??;
+        if let Some(proto::envelope::Payload::PublishPluginStatusRequest(_)) = &env.payload {
+            send_ipc(
+                stream,
+                env.request_id,
+                proto::envelope::Payload::PublishPluginStatusResponse(
+                    proto::PublishPluginStatusResponse::default(),
+                ),
+            )
+            .await?;
+            continue;
+        }
+        break env;
+    };
     assert!(matches!(
         sub_req.payload,
         Some(proto::envelope::Payload::SubscribeInferenceObservationRequest(_))

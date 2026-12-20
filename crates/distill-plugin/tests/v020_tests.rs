@@ -442,9 +442,26 @@ async fn exchange_ipc(
         },
     )
     .await?;
-    let response = timeout(Duration::from_secs(10), read_envelope(stream)).await??;
-    assert_eq!(response.request_id, id);
-    response.payload.context("missing IPC response payload")
+    loop {
+        let response = timeout(Duration::from_secs(10), read_envelope(stream)).await??;
+        if let Some(proto::envelope::Payload::PublishPluginStatusRequest(_)) = &response.payload {
+            write_envelope(
+                stream,
+                &proto::Envelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    plugin_id: "mesh-distill".into(),
+                    request_id: response.request_id,
+                    payload: Some(proto::envelope::Payload::PublishPluginStatusResponse(
+                        proto::PublishPluginStatusResponse::default(),
+                    )),
+                },
+            )
+            .await?;
+            continue;
+        }
+        assert_eq!(response.request_id, id);
+        return response.payload.context("missing IPC response payload");
+    }
 }
 
 async fn call_ipc_op(stream: &mut LocalStream, id: u64, op: &str, input: Value) -> Result<Value> {
@@ -618,10 +635,10 @@ async fn post_train_quantizes_grades_live_endpoint_and_promotes_or_rejects() -> 
         export_gguf: true,
         skippy_quantize_bin: Some(mock_quantize.clone()),
         promote_base_report: Some(base_report_path.clone()),
-        promote_tuned_report: None,
         promote_eval_url: Some(base_url),
         promote_tasks: Some(tasks_path.clone()),
         promote_slot_dir: Some(promote_slot.clone()),
+        ..PostTrainOptions::default()
     })?;
     let stale_job = store.plan(stale_spec)?;
     sup.start_job(&stale_job.id).await?;
@@ -643,10 +660,10 @@ async fn post_train_quantizes_grades_live_endpoint_and_promotes_or_rejects() -> 
         export_gguf: true,
         skippy_quantize_bin: Some(mock_quantize.clone()),
         promote_base_report: Some(base_report_path.clone()),
-        promote_tuned_report: None,
         promote_eval_url: Some(url_go),
         promote_tasks: Some(tasks_path.clone()),
         promote_slot_dir: Some(promote_slot.clone()),
+        ..PostTrainOptions::default()
     })?;
     let job_go = store.plan_with_id(go_id, spec_go)?;
     sup.start_job(&job_go.id).await?;
@@ -682,10 +699,10 @@ async fn post_train_quantizes_grades_live_endpoint_and_promotes_or_rejects() -> 
         export_gguf: true,
         skippy_quantize_bin: Some(mock_quantize),
         promote_base_report: Some(base_report_path),
-        promote_tuned_report: None,
         promote_eval_url: Some(fail_url),
         promote_tasks: Some(tasks_path),
         promote_slot_dir: Some(promote_slot.clone()),
+        ..PostTrainOptions::default()
     })?;
     let reject_job = store.plan_with_id(reject_id, reject_spec)?;
     sup.start_job(&reject_job.id).await?;
@@ -884,12 +901,10 @@ async fn cancel_active_worker_schedules_auto_resume_and_abandoned_gate_reconcile
     );
     rec_spec.post_train = build_post_train_pipeline(PostTrainOptions {
         export_gguf: true,
-        skippy_quantize_bin: None,
         promote_base_report: Some(dir.path().join("base.json")),
         promote_tuned_report: Some(dir.path().join("tuned.json")),
-        promote_eval_url: None,
-        promote_tasks: None,
         promote_slot_dir: Some(slot_dir.clone()),
+        ..PostTrainOptions::default()
     })?;
     store.plan_with_id(rec_id.clone(), rec_spec.clone())?;
     let (claimed, _) = store.claim_for_run_with_liveness(&rec_id, None, |_pid, _marker| false)?;

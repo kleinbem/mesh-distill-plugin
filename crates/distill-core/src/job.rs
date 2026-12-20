@@ -282,7 +282,15 @@ pub struct PostTrainPromoteSpec {
     /// Optional live `OpenAI`-compatible `/v1` endpoint URL serving the newly quantized GGUF.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_base_url: Option<String>,
-    /// Benchmark `tasks.jsonl` path required when grading `eval_base_url`.
+    /// Spawn a temporary local `mesh-llm serve --local-model-only --gguf <candidate>` server on an
+    /// ephemeral loopback port for hands-free `#2575` gate evaluation (mutually exclusive with
+    /// `eval_base_url` and `tuned_report_path`).
+    #[serde(default)]
+    pub auto_serve: bool,
+    /// Optional `mesh-llm` binary override for `auto_serve` (CLI-only; ignored over plugin IPC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_llm_bin: Option<PathBuf>,
+    /// Benchmark `tasks.jsonl` path required when grading `eval_base_url` or `auto_serve`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tasks_path: Option<PathBuf>,
     /// Optional model identifier sent in live evaluation requests (defaults to `base_model`).
@@ -461,33 +469,44 @@ impl JobSpec {
                 .as_deref()
                 .map(str::trim)
                 .filter(|u| !u.is_empty());
-            if let Some(url) = live_url {
+            let has_tuned = prom
+                .tuned_report_path
+                .as_ref()
+                .is_some_and(|p| !p.as_os_str().is_empty());
+            let has_tasks = prom
+                .tasks_path
+                .as_ref()
+                .is_some_and(|p| !p.as_os_str().is_empty());
+            if prom.auto_serve {
+                if live_url.is_some() || has_tuned {
+                    return Err(JobError::InvalidSpec(
+                        "post_train.promote.auto_serve cannot be combined with eval_base_url or tuned_report_path"
+                            .to_string(),
+                    ));
+                }
+                if !has_tasks {
+                    return Err(JobError::InvalidSpec(
+                        "post_train.promote requires non-empty tasks_path when auto_serve is enabled"
+                            .to_string(),
+                    ));
+                }
+            } else if let Some(url) = live_url {
                 if !is_loopback_eval_url(url) {
                     return Err(JobError::InvalidSpec(format!(
                         "post_train.promote.eval_base_url must be a loopback http:// URL (got {url})"
                     )));
                 }
-                let has_tasks = prom
-                    .tasks_path
-                    .as_ref()
-                    .is_some_and(|p| !p.as_os_str().is_empty());
                 if !has_tasks {
                     return Err(JobError::InvalidSpec(
                         "post_train.promote requires non-empty tasks_path when eval_base_url is set"
                             .to_string(),
                     ));
                 }
-            } else {
-                let has_tuned = prom
-                    .tuned_report_path
-                    .as_ref()
-                    .is_some_and(|p| !p.as_os_str().is_empty());
-                if !has_tuned {
-                    return Err(JobError::InvalidSpec(
-                        "post_train.promote requires tuned_report_path when eval_base_url is omitted"
-                            .to_string(),
-                    ));
-                }
+            } else if !has_tuned {
+                return Err(JobError::InvalidSpec(
+                    "post_train.promote requires tuned_report_path, eval_base_url, or auto_serve"
+                        .to_string(),
+                ));
             }
         }
         Ok(())

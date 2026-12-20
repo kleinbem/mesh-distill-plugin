@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use distill_core::{
     CliCategory, CliTool, GradeVerdict, ParseJsonOutcome, Task, TaskSpec, parse_strict_json_object,
-    strip_thinking,
+    strip_outer_thinking,
 };
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -259,7 +259,7 @@ fn grade_control(
     answer_forbidden: &[String],
     raw_output: &str,
 ) -> GradedTaskResult {
-    let cleaned = strip_thinking(raw_output);
+    let cleaned = strip_outer_thinking(raw_output);
     let non_empty = !cleaned.is_empty();
     let not_json_overfit = !(cleaned.starts_with('{')
         && (cleaned.contains("\"diagnosis_cmd\"") || cleaned.contains("\"solution\"")));

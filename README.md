@@ -39,26 +39,34 @@ Evaluated end-to-end through **unmodified `mesh-llm serve`** (`Q4_K_M`, `2.53 Gi
 Install the prebuilt release archive directly with `mesh-llm` (`v0.81.0+`):
 
 ```bash
-mesh-llm plugins install kleinbem/mesh-distill-plugin --name mesh-distill
+mesh-llm plugins install kleinbem/mesh-distill-plugin
 ```
 
-Then enable it in `~/.mesh-llm/config.toml`:
+Bootstrap the isolated Python training venv (auto-detected by `mesh-distill`) and generate the `~/.mesh-llm/config.toml` stanza:
+
+```bash
+mesh-distill setup-worker      # installs CUDA (torch/peft/trl/bitsandbytes) or Apple Silicon mlx-lm
+mesh-distill init-config       # prints [[plugin]] with allow_inference_observation = true & XDG jobs_dir
+```
+
+Example `~/.mesh-llm/config.toml` stanza (all `13` plugin operations — `status`, `check`, `prepare`, `plan_job`, `job_status`, `list_jobs`, `run_job`, `cancel_job`, `compare`, `grade`, `export_plan`, `promote`, `rollback` — are then callable via `mesh-llm plugins call mesh-distill <op>`, and live state is published to `GET /api/status` via `plugin_status.v1`):
 
 ```toml
 [[plugin]]
 name = "mesh-distill"
+enabled = true
 allow_inference_observation = true
 
 [plugin.settings]
 jobs_dir = "/var/lib/mesh-llm/distill-jobs"
 preempt_on_inference = true
-auto_resume_idle_secs = 60
+auto_resume_idle_secs = 90
 ```
 
 ## Standalone CLI
 
 ```bash
-# 1. Hardware, Jetson INA3221 power-rail, and toolchain preflight
+# 1. Hardware, Jetson INA3221 power-rail, ML packages, and toolchain preflight
 mesh-distill check
 
 # 2. Execution-verify all reference solutions in the v4.1 SQLite benchmark suite
@@ -74,7 +82,8 @@ mesh-distill prepare \
   --recover-verified-drafts
 
 # 4. Plan and run an isolated bounded QLoRA/MLX LoRA + #3298 DPO job
-#    (optionally add --export-gguf --promote-base-report results/base.json --promote-eval-url http://127.0.0.1:9338/v1 --promote-tasks ...)
+#    (add --export-gguf --promote-base-report results/base.json --promote-auto-serve --promote-tasks ...
+#     for hands-free ephemeral GGUF serving, #2575 Go/No-Go gating, and atomic slot promotion)
 mesh-distill job plan \
   --base-model Qwen/Qwen3-4B \
   --train-sft data/prepared/train_sft.jsonl \

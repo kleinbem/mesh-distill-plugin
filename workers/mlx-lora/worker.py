@@ -451,7 +451,15 @@ def main() -> int:
             "worker job envelope must be an object with a `spec` dict", file=sys.stderr
         )
         return 2
-    run_worker_job(envelope)
+    try:
+        run_worker_job(envelope)
+    except ModuleNotFoundError as exc:
+        missing = exc.name or str(exc)
+        print(
+            f"missing Python dependency '{missing}'; run 'mesh-distill setup-worker --backend mlx' or set worker_python",
+            file=sys.stderr,
+        )
+        return 3
     return 0
 
 

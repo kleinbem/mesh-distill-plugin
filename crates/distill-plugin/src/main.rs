@@ -27,7 +27,11 @@ use mesh_distill::cli::{Cli, Command, JobCmd, StageHfCmd};
 use mesh_distill::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
 use mesh_distill::hw_probe::run_preflight;
 use mesh_distill::mesh_adapter::{build_manifest, resolved_plugin_name_from_env, run_mesh_plugin};
+use mesh_distill::paths::{
+    default_promoted_slot_dir, render_init_config_toml, resolve_effective_worker_python,
+};
 use mesh_distill::post_train::{PostTrainOptions, build_post_train_pipeline};
+use mesh_distill::setup_worker::{SetupWorkerOptions, execute_setup_worker};
 use mesh_distill::supervisor::{PreemptPolicy, TrainerSupervisor, terminate_recorded_worker_group};
 
 fn load_report(path: &Path) -> Result<EvalReport> {
@@ -106,16 +110,35 @@ fn cmd_check(plugin_args: &mesh_distill::cli::PluginArgs, json_out: bool) -> Res
                 gpu.name, gpu.vram_total_mib, gpu.vram_free_mib, gpu.unified_memory
             );
         }
-        println!("  mesh-llm: {:?}", report.mesh_llm_version);
+        println!(
+            "  mesh-llm: {:?} (bin={})",
+            report.mesh_llm_version, report.resolved_mesh_llm_bin
+        );
         println!("  jq: {:?}", report.jq_version);
         println!(
             "  quantizers: skippy-quantize={} llama-quantize={}",
             report.skippy_quantize_found, report.llama_quantize_found
         );
         println!(
-            "  worker python: {:?} (mlx_lm={})",
-            report.worker_python_version, report.mlx_lm_found
+            "  worker python: {:?} ({})",
+            report.worker_python_version, report.worker_deps.resolved_python
         );
+        println!(
+            "  training deps: ready={} torch={:?} cuda={} peft={} trl={} bnb={} mlx_lm={}",
+            report.worker_deps.ready_to_train,
+            report.worker_deps.torch_version,
+            report.worker_deps.cuda_available,
+            report.worker_deps.peft_found,
+            report.worker_deps.trl_found,
+            report.worker_deps.bitsandbytes_found,
+            report.worker_deps.mlx_lm_found
+        );
+        if !report.worker_deps.missing_deps.is_empty() {
+            println!(
+                "  missing deps: {} (run `mesh-distill setup-worker`)",
+                report.worker_deps.missing_deps.join(", ")
+            );
+        }
     }
     Ok(())
 }
@@ -390,10 +413,53 @@ fn main() -> Result<()> {
     if cli.print_package_manifest {
         return print_package_manifest();
     }
+    dispatch_command(cli)
+}
 
+fn cmd_init_config(plugin_args: &mesh_distill::cli::PluginArgs, auto_resume_idle_secs: u64) {
+    let jobs_dir = plugin_args.resolved_jobs_dir();
+    let worker_python = resolve_effective_worker_python(&plugin_args.worker_python);
+    print!(
+        "{}",
+        render_init_config_toml(
+            &jobs_dir,
+            &worker_python,
+            &plugin_args.worker_script,
+            auto_resume_idle_secs,
+        )
+    );
+}
+
+fn cmd_setup_worker(opts: &SetupWorkerOptions) -> Result<()> {
+    let plan = execute_setup_worker(opts)?;
+    println!("{}", serde_json::to_string_pretty(&plan)?);
+    Ok(())
+}
+
+fn dispatch_command(cli: Cli) -> Result<()> {
+    let plugin_args = cli.plugin_args;
     match cli.command {
         Some(Command::Manifest) => print_package_manifest(),
-        Some(Command::Check { json }) => cmd_check(&cli.plugin_args, json),
+        Some(Command::Check { json }) => cmd_check(&plugin_args, json),
+        Some(Command::InitConfig {
+            auto_resume_idle_secs,
+        }) => {
+            cmd_init_config(&plugin_args, auto_resume_idle_secs);
+            Ok(())
+        }
+        Some(Command::SetupWorker {
+            backend,
+            venv_dir,
+            python,
+            torch_index_url,
+            dry_run,
+        }) => cmd_setup_worker(&SetupWorkerOptions {
+            backend,
+            venv_dir,
+            base_python: python,
+            torch_index_url,
+            dry_run,
+        }),
         Some(Command::VerifySuite { tasks }) => verify_suite_references(&tasks),
         Some(Command::Prepare {
             captures,
@@ -446,45 +512,56 @@ fn main() -> Result<()> {
             teacher,
             json: json_out,
         }) => cmd_compare(&base, &tuned, teacher.as_deref(), json_out),
-        Some(Command::ExportPlan {
+        Some(other) => dispatch_artifact_or_job_command(plugin_args, other),
+        None => run_async_plugin(plugin_args),
+    }
+}
+
+fn dispatch_artifact_or_job_command(
+    plugin_args: mesh_distill::cli::PluginArgs,
+    command: Command,
+) -> Result<()> {
+    match command {
+        Command::ExportPlan {
             base_model,
             adapter_dir,
             work_dir,
             quant_type,
             skippy_quantize,
-        }) => cmd_export_plan(
+        } => cmd_export_plan(
             &base_model,
             &adapter_dir,
             &work_dir,
             &quant_type,
             skippy_quantize,
         ),
-        Some(Command::Promote {
+        Command::Promote {
             candidate_gguf,
             base_report,
             tuned_report,
             slot_dir,
             allow_unverified_digest,
-        }) => cmd_promote(
+        } => cmd_promote(
             &candidate_gguf,
             &base_report,
             &tuned_report,
-            &slot_dir,
+            &slot_dir.unwrap_or_else(default_promoted_slot_dir),
             allow_unverified_digest,
         ),
-        Some(Command::Rollback { slot_dir }) => {
-            let slot = rollback_promotion(slot_dir)?;
+        Command::Rollback { slot_dir } => {
+            let slot = rollback_promotion(slot_dir.unwrap_or_else(default_promoted_slot_dir))?;
             println!("{}", serde_json::to_string_pretty(&slot)?);
             Ok(())
         }
-        Some(Command::StageHf { target }) => cmd_stage_hf(*target),
-        Some(Command::Job { action }) => run_job_cli(&cli.plugin_args, action),
-        Some(Command::Plugin) | None => run_async_plugin(cli.plugin_args),
+        Command::StageHf { target } => cmd_stage_hf(*target),
+        Command::Job { action } => run_job_cli(&plugin_args, action),
+        Command::Plugin => run_async_plugin(plugin_args),
+        _ => unreachable!("handled by dispatch_command"),
     }
 }
 
 fn run_job_cli(plugin_args: &mesh_distill::cli::PluginArgs, action: JobCmd) -> Result<()> {
-    let store = JobStore::open(&plugin_args.jobs_dir).context("open JobStore")?;
+    let store = JobStore::open(plugin_args.resolved_jobs_dir()).context("open JobStore")?;
     match action {
         JobCmd::Plan(args) => {
             let mut spec = JobSpec::new(args.base_model, args.train_sft, args.output_dir);
@@ -498,6 +575,14 @@ fn run_job_cli(plugin_args: &mesh_distill::cli::PluginArgs, action: JobCmd) -> R
                 promote_base_report: args.promote_base_report,
                 promote_tuned_report: args.promote_tuned_report,
                 promote_eval_url: args.promote_eval_url,
+                promote_auto_serve: args.promote_auto_serve,
+                promote_mesh_llm_bin: if args.promote_auto_serve
+                    && plugin_args.mesh_llm != "mesh-llm"
+                {
+                    Some(std::path::PathBuf::from(&plugin_args.mesh_llm))
+                } else {
+                    None
+                },
                 promote_tasks: args.promote_tasks,
                 promote_slot_dir: args.promote_slot_dir,
             })?;
@@ -565,6 +650,7 @@ fn run_standalone_job(
             plugin_args.worker_script.clone(),
             policy,
         );
+        sup.set_mesh_llm_bin(plugin_args.mesh_llm.clone());
         if plugin_args.auto_resume_idle_secs > 0 {
             sup.set_auto_resume_cooldown(Some(Duration::from_secs(
                 plugin_args.auto_resume_idle_secs,

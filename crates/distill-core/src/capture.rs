@@ -13,7 +13,6 @@ use crate::manifest::PrepareManifest;
 use crate::schema::{
     ChatMessage, ParseJsonOutcome, SchemaError, Task, TaskSpec, index_tasks_by_prompt, load_tasks,
     normalize_outer_thinking, normalize_prompt, parse_strict_json_object, strip_outer_thinking,
-    strip_thinking,
 };
 
 /// Errors produced during `#3298` capture dataset preparation.
@@ -212,7 +211,7 @@ fn canonicalize_verified_exec<F>(task: &Task, raw_text: &str, evaluate_fn: &mut 
 where
     F: FnMut(&Task, &str) -> GradeVerdict,
 {
-    let cleaned = strip_thinking(raw_text);
+    let cleaned = strip_outer_thinking(raw_text);
     let verdict = evaluate_fn(task, &cleaned);
     if verdict.strict_pass
         || !matches!(task.spec, TaskSpec::Exec { .. })
@@ -389,7 +388,7 @@ where
         if is_draft_truncated(draft_obj) {
             continue;
         }
-        let draft_text = strip_thinking(
+        let draft_text = strip_outer_thinking(
             draft_obj
                 .get("text")
                 .and_then(Value::as_str)
@@ -550,7 +549,7 @@ impl PrepAccumulator {
             stats.skipped_missing_user_or_final += 1;
             return;
         };
-        let initial_final = strip_thinking(final_raw_content);
+        let initial_final = strip_outer_thinking(final_raw_content);
         if user_prompt.is_empty() || initial_final.is_empty() {
             stats.skipped_missing_user_or_final += 1;
             return;

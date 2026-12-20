@@ -8,7 +8,43 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::paths::{resolve_effective_worker_python, resolve_mesh_llm_bin};
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PYTHON_DEPS_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Detected Python ML training dependency readiness in the effective `worker_python` environment.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "serialized JSON preflight probe reports independent Python package presence flags"
+)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerDepsProbe {
+    /// Effective Python executable path probed (including auto-detected managed venv).
+    pub resolved_python: String,
+    /// Detected `torch.__version__` if importable.
+    pub torch_version: Option<String>,
+    /// Whether `torch.cuda.is_available()` returned `True`.
+    pub cuda_available: bool,
+    /// Whether `peft` is importable.
+    pub peft_found: bool,
+    /// Whether `trl` is importable.
+    pub trl_found: bool,
+    /// Whether `bitsandbytes` is importable.
+    pub bitsandbytes_found: bool,
+    /// Whether `transformers` is importable.
+    pub transformers_found: bool,
+    /// Whether `datasets` is importable.
+    pub datasets_found: bool,
+    /// Whether `accelerate` is importable.
+    pub accelerate_found: bool,
+    /// Whether `mlx_lm` is importable.
+    pub mlx_lm_found: bool,
+    /// Whether the platform's default training backend (`mlx` on macOS arm64, `cuda` elsewhere) has all required imports.
+    pub ready_to_train: bool,
+    /// Missing packages needed for `ready_to_train == true` on this platform.
+    pub missing_deps: Vec<String>,
+}
 
 /// Detected GPU device summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +95,12 @@ pub struct PreflightReport {
     /// Whether `mlx_lm` is importable in `worker_python` (Apple Silicon `mlx-lora` backend).
     #[serde(default)]
     pub mlx_lm_found: bool,
+    /// Resolved host `mesh-llm` executable path used for preflight and auto-serve gating.
+    #[serde(default)]
+    pub resolved_mesh_llm_bin: String,
+    /// Detailed ML package readiness probe for the resolved `worker_python` interpreter.
+    #[serde(default)]
+    pub worker_deps: WorkerDepsProbe,
 }
 
 fn parse_meminfo_kb(contents: &str, key: &str) -> Option<u64> {
@@ -108,6 +150,14 @@ fn kill_probe_group(child: &mut std::process::Child) {
 }
 
 fn run_probe_stdout(program: &str, args: &[&str]) -> Option<String> {
+    run_probe_stdout_with_timeout(program, args, PROBE_TIMEOUT)
+}
+
+fn run_probe_stdout_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -131,7 +181,7 @@ fn run_probe_stdout(program: &str, args: &[&str]) -> Option<String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) if start.elapsed() >= PROBE_TIMEOUT => {
+            Ok(None) if start.elapsed() >= timeout => {
                 kill_probe_group(&mut child);
                 let _ = rx.recv_timeout(Duration::from_millis(50));
                 return None;
@@ -143,7 +193,7 @@ fn run_probe_stdout(program: &str, args: &[&str]) -> Option<String> {
             }
         }
     };
-    let remaining = PROBE_TIMEOUT
+    let remaining = timeout
         .saturating_sub(start.elapsed())
         .max(Duration::from_millis(50));
     let Ok(bytes) = rx.recv_timeout(remaining) else {
@@ -235,7 +285,11 @@ fn probe_jetson_ina3221_mw() -> Option<u64> {
     fallback
 }
 
-fn probe_nvidia_gpus(jetson_tegra: bool, mem_total_mib: Option<u64>) -> Vec<GpuDeviceInfo> {
+fn probe_nvidia_gpus(
+    jetson_tegra: bool,
+    mem_total_mib: Option<u64>,
+    mem_available_mib: Option<u64>,
+) -> Vec<GpuDeviceInfo> {
     let Some(stdout) = run_probe_stdout(
         "nvidia-smi",
         &[
@@ -255,7 +309,14 @@ fn probe_nvidia_gpus(jetson_tegra: bool, mem_total_mib: Option<u64>) -> Vec<GpuD
             .get(1)
             .and_then(|s| s.parse::<u64>().ok())
             .or(if jetson_tegra { mem_total_mib } else { None });
-        let free = parts.get(2).and_then(|s| s.parse::<u64>().ok());
+        let free = parts
+            .get(2)
+            .and_then(|s| s.parse::<u64>().ok())
+            .or(if jetson_tegra {
+                mem_available_mib
+            } else {
+                None
+            });
         gpus.push(GpuDeviceInfo {
             name: parts[0].to_string(),
             vram_total_mib: total,
@@ -266,9 +327,105 @@ fn probe_nvidia_gpus(jetson_tegra: bool, mem_total_mib: Option<u64>) -> Vec<GpuD
     gpus
 }
 
+const PYTHON_DEPS_PROBE_SCRIPT: &str = concat!(
+    "import importlib.util, json\n",
+    "mods = ['peft', 'trl', 'bitsandbytes', 'transformers', 'datasets', 'accelerate', 'mlx_lm']\n",
+    "out = {m: (importlib.util.find_spec(m) is not None) for m in mods}\n",
+    "torch_ver = None\n",
+    "cuda_ok = False\n",
+    "if importlib.util.find_spec('torch') is not None:\n",
+    "    try:\n",
+    "        import torch\n",
+    "        torch_ver = str(getattr(torch, '__version__', 'unknown'))\n",
+    "        cuda_ok = bool(torch.cuda.is_available())\n",
+    "    except Exception:\n",
+    "        pass\n",
+    "out['torch_version'] = torch_ver\n",
+    "out['cuda_available'] = cuda_ok\n",
+    "print(json.dumps(out))\n",
+);
+
+fn probe_worker_deps(resolved_python: &str, apple_silicon: bool) -> WorkerDepsProbe {
+    let mut probe = WorkerDepsProbe {
+        resolved_python: resolved_python.to_string(),
+        ..WorkerDepsProbe::default()
+    };
+    if let Some(raw) = run_probe_stdout_with_timeout(
+        resolved_python,
+        &["-I", "-c", PYTHON_DEPS_PROBE_SCRIPT],
+        PYTHON_DEPS_PROBE_TIMEOUT,
+    ) && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw.trim())
+    {
+        probe.torch_version = parsed
+            .get("torch_version")
+            .and_then(serde_json::Value::as_str)
+            .map(ToString::to_string);
+        probe.cuda_available = parsed
+            .get("cuda_available")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        probe.peft_found = parsed
+            .get("peft")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        probe.trl_found = parsed
+            .get("trl")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        probe.bitsandbytes_found = parsed
+            .get("bitsandbytes")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        probe.transformers_found = parsed
+            .get("transformers")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        probe.datasets_found = parsed
+            .get("datasets")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        probe.accelerate_found = parsed
+            .get("accelerate")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        probe.mlx_lm_found = parsed
+            .get("mlx_lm")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+    }
+
+    if apple_silicon {
+        if !probe.mlx_lm_found {
+            probe.missing_deps.push("mlx_lm".to_string());
+        }
+    } else {
+        if probe.torch_version.is_none() {
+            probe.missing_deps.push("torch".to_string());
+        }
+        for (name, present) in [
+            ("transformers", probe.transformers_found),
+            ("peft", probe.peft_found),
+            ("trl", probe.trl_found),
+            ("bitsandbytes", probe.bitsandbytes_found),
+            ("datasets", probe.datasets_found),
+            ("accelerate", probe.accelerate_found),
+        ] {
+            if !present {
+                probe.missing_deps.push(name.to_string());
+            }
+        }
+    }
+    probe.ready_to_train = probe.missing_deps.is_empty();
+    probe
+}
+
 /// Probe host RAM, swap, GPU/Jetson/Apple Silicon topology, INA3221 power telemetry, and required CLI tools.
 #[must_use]
 pub fn run_preflight(mesh_llm_bin: &str, worker_python: &str) -> PreflightReport {
+    let resolved_mesh = resolve_mesh_llm_bin(mesh_llm_bin);
+    let resolved_py = resolve_effective_worker_python(Path::new(worker_python))
+        .display()
+        .to_string();
     let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let mem_total_mib = parse_meminfo_kb(&meminfo, "MemTotal:")
         .map(|k| k / 1024)
@@ -292,12 +449,12 @@ pub fn run_preflight(mesh_llm_bin: &str, worker_python: &str) -> PreflightReport
     } else {
         None
     };
-    let mut gpus = probe_nvidia_gpus(jetson_tegra, mem_total_mib);
+    let mut gpus = probe_nvidia_gpus(jetson_tegra, mem_total_mib, mem_available_mib);
+    let apple_silicon = std::env::consts::OS == "macos" && std::env::consts::ARCH == "aarch64";
     if gpus.is_empty() {
         gpus = probe_apple_silicon_gpus(mem_total_mib);
     }
-    let mlx_lm_found = run_probe_stdout(worker_python, &["-I", "-c", "import mlx_lm; print('ok')"])
-        .is_some_and(|out| out.trim() == "ok");
+    let worker_deps = probe_worker_deps(&resolved_py, apple_silicon);
 
     PreflightReport {
         os: std::env::consts::OS.to_string(),
@@ -308,12 +465,14 @@ pub fn run_preflight(mesh_llm_bin: &str, worker_python: &str) -> PreflightReport
         jetson_tegra,
         board_power_mw,
         gpus,
-        mesh_llm_version: cmd_first_line(mesh_llm_bin, &["--version"]),
+        mesh_llm_version: cmd_first_line(&resolved_mesh, &["--version"]),
         jq_version: cmd_first_line("jq", &["--version"]),
         skippy_quantize_found: cmd_exists("skippy-quantize", "--help"),
         llama_quantize_found: cmd_exists("llama-quantize", "--help"),
-        worker_python_version: cmd_first_line(worker_python, &["--version"]),
-        mlx_lm_found,
+        worker_python_version: cmd_first_line(&resolved_py, &["--version"]),
+        mlx_lm_found: worker_deps.mlx_lm_found,
+        resolved_mesh_llm_bin: resolved_mesh,
+        worker_deps,
     }
 }
 

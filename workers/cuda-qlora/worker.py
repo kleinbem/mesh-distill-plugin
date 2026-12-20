@@ -224,7 +224,15 @@ def main() -> int:
         print("missing worker job envelope on stdin", file=sys.stderr)
         return 2
     envelope = json.loads(line)
-    run_worker_job(envelope)
+    try:
+        run_worker_job(envelope)
+    except ModuleNotFoundError as exc:
+        missing = exc.name or str(exc)
+        print(
+            f"missing Python dependency '{missing}'; run 'mesh-distill setup-worker --backend cuda' or set worker_python",
+            file=sys.stderr,
+        )
+        return 3
     return 0
 
 

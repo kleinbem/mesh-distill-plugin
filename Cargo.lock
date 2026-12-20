@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "distill-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hex",
  "regex",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "distill-export"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "distill-core",
  "distill-verify",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "distill-plugin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -303,6 +303,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "ureq",
@@ -311,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "distill-verify"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "distill-core",
  "hex",
@@ -1853,7 +1854,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",

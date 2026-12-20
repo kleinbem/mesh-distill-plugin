@@ -4,6 +4,9 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::paths::resolve_jobs_dir;
+use crate::setup_worker::SetupBackend;
+
 /// Top-level CLI for `mesh-distill`.
 #[derive(Debug, Parser)]
 #[command(
@@ -38,14 +41,9 @@ pub const DEFAULT_WORKER_SCRIPT: &str = if cfg!(all(target_os = "macos", target_
 /// Shared daemon/plugin configuration options.
 #[derive(Debug, Clone, Args)]
 pub struct PluginArgs {
-    /// Directory storing atomic restart-safe job JSON records.
-    #[arg(
-        long,
-        global = true,
-        env = "MESH_DISTILL_JOBS_DIR",
-        default_value = ".mesh-distill/jobs"
-    )]
-    pub jobs_dir: PathBuf,
+    /// Directory storing atomic restart-safe job JSON records (defaults to `$XDG_STATE_HOME/mesh-distill/jobs`).
+    #[arg(long, global = true, env = "MESH_DISTILL_JOBS_DIR")]
+    pub jobs_dir: Option<PathBuf>,
 
     /// Python interpreter used for isolated `QLoRA`/DPO GPU worker subprocesses.
     #[arg(
@@ -88,6 +86,14 @@ pub struct PluginArgs {
     pub auto_resume_idle_secs: u64,
 }
 
+impl PluginArgs {
+    /// Resolve `jobs_dir`, defaulting to `$XDG_STATE_HOME/mesh-distill/jobs` when unset.
+    #[must_use]
+    pub fn resolved_jobs_dir(&self) -> PathBuf {
+        resolve_jobs_dir(self.jobs_dir.as_deref())
+    }
+}
+
 /// Subcommands supported by `mesh-distill`.
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -102,6 +108,32 @@ pub enum Command {
         /// Emit structured JSON instead of human-readable text.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Print a ready-to-paste `[[plugin]]` configuration block for `~/.mesh-llm/config.toml`.
+    InitConfig {
+        /// Idle-GPU auto-resume cooldown in seconds written to `[plugin.settings]`.
+        #[arg(long, default_value_t = 90)]
+        auto_resume_idle_secs: u64,
+    },
+
+    /// Create or update the managed isolated Python virtual environment for CUDA or MLX training workers.
+    SetupWorker {
+        /// Target training backend (`auto` selects `mlx` on Apple Silicon, `cuda` elsewhere).
+        #[arg(long, value_enum, default_value_t = SetupBackend::Auto)]
+        backend: SetupBackend,
+        /// Destination virtual environment directory (defaults to `$XDG_DATA_HOME/mesh-distill/venv`).
+        #[arg(long)]
+        venv_dir: Option<PathBuf>,
+        /// Optional base Python executable used to create the venv.
+        #[arg(long)]
+        python: Option<PathBuf>,
+        /// Optional extra `PyTorch` wheel index URL (e.g. `https://download.pytorch.org/whl/cu124`).
+        #[arg(long)]
+        torch_index_url: Option<String>,
+        /// Print the JSON setup plan without creating or modifying any files.
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Verify all `reference_solution` entries in a benchmark JSONL suite (`score == 100`).
@@ -225,9 +257,9 @@ pub enum Command {
         /// Candidate evaluation report JSON.
         #[arg(long)]
         tuned_report: PathBuf,
-        /// Directory holding `active.json` promotion state.
-        #[arg(long, default_value = ".mesh-distill/promoted")]
-        slot_dir: PathBuf,
+        /// Directory holding `active.json` promotion state (defaults to `$XDG_STATE_HOME/mesh-distill/promoted`).
+        #[arg(long)]
+        slot_dir: Option<PathBuf>,
         /// Allow promoting when `tuned_report` does not carry a `model_sha256` digest.
         #[arg(long)]
         allow_unverified_digest: bool,
@@ -235,9 +267,9 @@ pub enum Command {
 
     /// Atomically roll back `slot_dir/active.json` to the previous verified GGUF.
     Rollback {
-        /// Directory holding `active.json` promotion state.
-        #[arg(long, default_value = ".mesh-distill/promoted")]
-        slot_dir: PathBuf,
+        /// Directory holding `active.json` promotion state (defaults to `$XDG_STATE_HOME/mesh-distill/promoted`).
+        #[arg(long)]
+        slot_dir: Option<PathBuf>,
     },
 
     /// Stage sanitized, leak-checked Hugging Face Dataset or Model directories locally.
@@ -377,7 +409,10 @@ pub struct JobPlanArgs {
     /// Optional live `OpenAI`-compatible `/v1` endpoint URL to grade during post-export promotion.
     #[arg(long)]
     pub promote_eval_url: Option<String>,
-    /// Optional benchmark `tasks.jsonl` path used with `--promote-eval-url`.
+    /// Spawn a temporary local `mesh-llm serve --local-model-only --gguf <candidate>` server for hands-free `#2575` gating.
+    #[arg(long)]
+    pub promote_auto_serve: bool,
+    /// Optional benchmark `tasks.jsonl` path used with `--promote-eval-url` or `--promote-auto-serve`.
     #[arg(long)]
     pub promote_tasks: Option<PathBuf>,
     /// Optional pre-computed tuned evaluation report JSON used when `--promote-eval-url` is omitted.

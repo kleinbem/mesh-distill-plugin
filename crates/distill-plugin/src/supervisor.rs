@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -17,7 +17,14 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-const REAP_TIMEOUT: Duration = Duration::from_secs(3);
+use crate::paths::{resolve_effective_worker_python, resolve_mesh_llm_bin};
+use crate::worker_log::{open_worker_log, read_worker_error_tail};
+use crate::worker_proc::reap_process_group;
+pub use crate::worker_proc::{
+    TerminationOutcome, is_recorded_worker_live, probe_worker_start_marker,
+    resolve_worker_script_path, resolve_worker_script_path_from, terminate_recorded_worker_group,
+};
+
 const INITIAL_SNAPSHOT_WAIT: Duration = Duration::from_secs(2);
 
 /// Errors returned by [`TrainerSupervisor`] job admission and cancellation operations.
@@ -122,6 +129,7 @@ struct RuntimeConfig {
     store: Option<JobStore>,
     worker_python: PathBuf,
     worker_script: PathBuf,
+    mesh_llm_bin: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,12 +139,20 @@ enum ObservationFreshness {
     Live,
 }
 
+#[derive(Clone)]
+struct PostTrainControl {
+    cancel_flag: Arc<AtomicBool>,
+    preempt_flag: Arc<AtomicBool>,
+    auto_serve: bool,
+}
+
 struct RunningWorker {
     job_id: JobId,
     claim_token: Option<String>,
     spec: JobSpec,
     pid: Option<u32>,
     child: Child,
+    worker_log: Option<(PathBuf, u64)>,
 }
 
 struct ExitedWorker {
@@ -144,7 +160,8 @@ struct ExitedWorker {
     claim_token: Option<String>,
     spec: JobSpec,
     exit_status: std::process::ExitStatus,
-    post_train_cancel: Option<Arc<AtomicBool>>,
+    worker_log: Option<(PathBuf, u64)>,
+    post_train_ctrl: Option<PostTrainControl>,
 }
 
 #[derive(Debug, Clone)]
@@ -164,7 +181,7 @@ struct SupervisorInner {
     running: Option<RunningWorker>,
     admitting: Option<JobId>,
     finalizing: BTreeSet<JobId>,
-    post_train_cancels: BTreeMap<JobId, Arc<AtomicBool>>,
+    post_train_cancels: BTreeMap<JobId, PostTrainControl>,
     pending_completions: BTreeMap<JobId, PendingTransition>,
     auto_resume_deferred: BTreeMap<JobId, u64>,
     cancel_admitting: bool,
@@ -182,6 +199,7 @@ pub struct TrainerSupervisor {
     inner: Arc<Mutex<SupervisorInner>>,
     finalizing_notify: Arc<tokio::sync::Notify>,
     snapshot_notify: Arc<tokio::sync::Notify>,
+    status_notify: Arc<tokio::sync::Notify>,
 }
 
 const _: () = {
@@ -218,6 +236,7 @@ impl TrainerSupervisor {
                 store: Some(store),
                 worker_python,
                 worker_script,
+                mesh_llm_bin: "mesh-llm".to_string(),
             },
             preempt_policy,
         )
@@ -238,6 +257,7 @@ impl TrainerSupervisor {
                 store: None,
                 worker_python,
                 worker_script,
+                mesh_llm_bin: "mesh-llm".to_string(),
             },
             preempt_policy,
         )
@@ -266,7 +286,26 @@ impl TrainerSupervisor {
             })),
             finalizing_notify: Arc::new(tokio::sync::Notify::new()),
             snapshot_notify: Arc::new(tokio::sync::Notify::new()),
+            status_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Return a handle notified whenever supervisor status changes (used by `plugin_status.v1`).
+    #[must_use]
+    pub fn status_notifier(&self) -> Arc<tokio::sync::Notify> {
+        self.status_notify.clone()
+    }
+
+    /// Override the default `mesh-llm` executable path used for ephemeral `auto_serve` gating.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal configuration lock was poisoned.
+    pub fn set_mesh_llm_bin(&self, bin: impl Into<String>) {
+        self.config
+            .write()
+            .expect("supervisor config lock poisoned")
+            .mesh_llm_bin = resolve_mesh_llm_bin(&bin.into());
     }
 
     /// Return the configured jobs directory path without touching the filesystem.
@@ -602,9 +641,12 @@ impl TrainerSupervisor {
             guard.active_inferences.clear();
             guard.saw_started_during_admit = true;
             guard.auto_resume_generation = guard.auto_resume_generation.wrapping_add(1);
-            guard.preempt_policy == PreemptPolicy::PreemptOnInference && guard.running.is_some()
+            let has_auto_serve = guard.post_train_cancels.values().any(|c| c.auto_serve);
+            guard.preempt_policy == PreemptPolicy::PreemptOnInference
+                && (guard.running.is_some() || has_auto_serve)
         };
         self.snapshot_notify.notify_waiters();
+        self.status_notify.notify_waiters();
         if should_preempt {
             let _ = self
                 .preempt_active("observation stream closed; yielding GPU until fresh snapshot")
@@ -691,12 +733,22 @@ impl TrainerSupervisor {
             .and_then(|w| w.child.try_wait().ok().flatten())?;
         let done = guard.running.take()?;
         guard.finalizing.insert(done.job_id.clone());
-        let post_train_cancel = if finished_status.success() && done.spec.post_train.is_some() {
-            let flag = Arc::new(AtomicBool::new(guard.shutting_down));
+        let post_train_ctrl = if finished_status.success() && done.spec.post_train.is_some() {
+            let auto_serve = done
+                .spec
+                .post_train
+                .as_ref()
+                .and_then(|pt| pt.promote.as_ref())
+                .is_some_and(|p| p.auto_serve);
+            let ctrl = PostTrainControl {
+                cancel_flag: Arc::new(AtomicBool::new(guard.shutting_down)),
+                preempt_flag: Arc::new(AtomicBool::new(false)),
+                auto_serve,
+            };
             guard
                 .post_train_cancels
-                .insert(done.job_id.clone(), flag.clone());
-            Some(flag)
+                .insert(done.job_id.clone(), ctrl.clone());
+            Some(ctrl)
         } else {
             None
         };
@@ -705,7 +757,8 @@ impl TrainerSupervisor {
             claim_token: done.claim_token,
             spec: done.spec,
             exit_status: finished_status,
-            post_train_cancel,
+            worker_log: done.worker_log,
+            post_train_ctrl,
         })
     }
 
@@ -715,22 +768,26 @@ impl TrainerSupervisor {
             claim_token,
             spec,
             exit_status,
-            post_train_cancel,
+            worker_log,
+            post_train_ctrl,
         } = exited;
         if exit_status.success()
             && let Some(pipeline) = spec.post_train.clone()
         {
             match self.open_store() {
                 Ok(store) => {
-                    let cancel_flag =
-                        post_train_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                    let ctrl = post_train_ctrl.unwrap_or_else(|| PostTrainControl {
+                        cancel_flag: Arc::new(AtomicBool::new(false)),
+                        preempt_flag: Arc::new(AtomicBool::new(false)),
+                        auto_serve: pipeline.promote.as_ref().is_some_and(|p| p.auto_serve),
+                    });
                     self.spawn_post_train_finalization(
                         store,
                         job_id,
                         claim_token,
                         spec,
                         pipeline,
-                        cancel_flag,
+                        ctrl,
                     )
                     .await;
                     return;
@@ -753,10 +810,25 @@ impl TrainerSupervisor {
                 "isolated trainer worker completed".to_string(),
             )
         } else {
-            (
-                JobPhase::Failed,
-                format!("trainer worker exited with {exit_status}"),
-            )
+            let tail = worker_log
+                .as_ref()
+                .and_then(|(path, offset)| read_worker_error_tail(path, *offset));
+            let detail = match (tail, worker_log.as_ref()) {
+                (Some(msg), Some((path, _))) => {
+                    format!(
+                        "trainer worker exited with {exit_status}: {msg} (log: {})",
+                        path.display()
+                    )
+                }
+                (None, Some((path, _))) => {
+                    format!(
+                        "trainer worker exited with {exit_status} (log: {})",
+                        path.display()
+                    )
+                }
+                _ => format!("trainer worker exited with {exit_status}"),
+            };
+            (JobPhase::Failed, detail)
         };
         self.run_detached_finalization(job_id, claim_token, phase, detail)
             .await;
@@ -769,9 +841,15 @@ impl TrainerSupervisor {
         claim_token: Option<String>,
         spec: JobSpec,
         pipeline: distill_core::PostTrainPipeline,
-        cancel_flag: Arc<AtomicBool>,
+        ctrl: PostTrainControl,
     ) {
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let mesh_llm_bin = self
+            .config
+            .read()
+            .expect("supervisor config lock poisoned")
+            .mesh_llm_bin
+            .clone();
         let sup = self.clone();
         tokio::spawn(async move {
             let id_for_block = job_id.clone();
@@ -784,7 +862,9 @@ impl TrainerSupervisor {
                     tok_for_block.as_deref(),
                     &spec,
                     &pipeline,
-                    &cancel_flag,
+                    &mesh_llm_bin,
+                    &ctrl.cancel_flag,
+                    &ctrl.preempt_flag,
                     move || {
                         if let Some(tx) = tx_opt.take() {
                             let _ = tx.send(());
@@ -798,6 +878,15 @@ impl TrainerSupervisor {
                     crate::post_train::PostTrainOutcome::AlreadyPersisted
                     | crate::post_train::PostTrainOutcome::Superseded,
                 ) => None,
+                Ok(crate::post_train::PostTrainOutcome::Preempted { detail }) => {
+                    Some(PendingTransition {
+                        claim_token,
+                        phase: JobPhase::Preempted,
+                        detail,
+                        promoted_gguf: None,
+                        is_rollback: false,
+                    })
+                }
                 Ok(crate::post_train::PostTrainOutcome::PromotedPending { gguf_path, detail }) => {
                     Some(PendingTransition {
                         claim_token,
@@ -848,6 +937,20 @@ impl TrainerSupervisor {
             sup.clear_finalizing(&job_id).await;
         });
         let _ = entered_rx.await;
+        self.status_notify.notify_waiters();
+    }
+
+    async fn wait_for_admitting_clear(&self, id: &JobId) {
+        loop {
+            let notified = self.finalizing_notify.notified();
+            {
+                let guard = self.inner.lock().await;
+                if guard.admitting.as_ref() != Some(id) {
+                    return;
+                }
+            }
+            notified.await;
+        }
     }
 
     async fn wait_for_finalizing(&self, id: &JobId) {
@@ -894,6 +997,7 @@ impl TrainerSupervisor {
             guard.post_train_cancels.remove(id);
         }
         self.finalizing_notify.notify_waiters();
+        self.status_notify.notify_waiters();
         self.schedule_auto_resume_if_idle().await;
     }
 
@@ -905,6 +1009,7 @@ impl TrainerSupervisor {
             guard.saw_started_during_admit = false;
         }
         self.finalizing_notify.notify_waiters();
+        self.status_notify.notify_waiters();
         self.schedule_auto_resume_if_idle().await;
     }
 
@@ -930,12 +1035,14 @@ impl TrainerSupervisor {
             if !guard.active_inferences.is_empty() {
                 guard.saw_started_during_admit = true;
             }
+            let has_auto_serve = guard.post_train_cancels.values().any(|c| c.auto_serve);
             let preempt = !guard.active_inferences.is_empty()
                 && guard.preempt_policy == PreemptPolicy::PreemptOnInference
-                && guard.running.is_some();
+                && (guard.running.is_some() || has_auto_serve);
             (preempt, guard.active_inferences.is_empty())
         };
         self.snapshot_notify.notify_waiters();
+        self.status_notify.notify_waiters();
         if should_preempt {
             let _ = self
                 .preempt_active("host snapshot reported active local inference")
@@ -974,13 +1081,15 @@ impl TrainerSupervisor {
                 guard.saw_started_during_admit = true;
                 guard.auto_resume_generation = guard.auto_resume_generation.wrapping_add(1);
             }
+            let has_auto_serve = guard.post_train_cancels.values().any(|c| c.auto_serve);
             let preempt = (saw_started || !guard.active_inferences.is_empty())
                 && guard.preempt_policy == PreemptPolicy::PreemptOnInference
-                && guard.running.is_some();
+                && (guard.running.is_some() || has_auto_serve);
             let may_resume =
                 (was_busy || saw_started || has_resync) && guard.active_inferences.is_empty();
             (preempt, may_resume)
         };
+        self.status_notify.notify_waiters();
         if should_preempt {
             let _ = self
                 .preempt_active("preempted immediately for incoming local inference")
@@ -1062,22 +1171,43 @@ impl TrainerSupervisor {
         }
     }
 
-    /// Preempt any running GPU trainer worker, reclaiming 100% of VRAM and CUDA context.
+    /// Preempt any running GPU trainer worker (or ephemeral `auto_serve` GGUF evaluator),
+    /// reclaiming 100% of VRAM and CUDA context.
     pub async fn preempt_active(&self, reason: &str) -> Option<JobId> {
         self.reap_finished_if_any().await;
-        let worker = {
+        let (worker_opt, auto_serve_preempted) = {
             let mut guard = self.inner.lock().await;
             if let Some(exited) = Self::take_finished_locked(&mut guard) {
                 drop(guard);
                 self.finalize_exited_worker(exited).await;
                 return None;
             }
-            let w = guard.running.take()?;
-            guard.preemptions_total += 1;
-            guard.auto_resume_deferred.remove(&w.job_id);
-            guard.finalizing.insert(w.job_id.clone());
-            w
+            if let Some(w) = guard.running.take() {
+                guard.preemptions_total += 1;
+                guard.auto_resume_deferred.remove(&w.job_id);
+                guard.finalizing.insert(w.job_id.clone());
+                (Some(w), None)
+            } else if let Some((jid, ctrl)) = guard
+                .post_train_cancels
+                .iter()
+                .find(|(_, c)| c.auto_serve && !c.preempt_flag.load(Ordering::Relaxed))
+                .map(|(k, v)| (k.clone(), v.clone()))
+            {
+                guard.preemptions_total += 1;
+                guard.auto_resume_deferred.remove(&jid);
+                ctrl.preempt_flag.store(true, Ordering::SeqCst);
+                ctrl.cancel_flag.store(true, Ordering::SeqCst);
+                (None, Some(jid))
+            } else {
+                (None, None)
+            }
         };
+        if let Some(jid) = auto_serve_preempted {
+            self.wait_for_finalizing(&jid).await;
+            self.status_notify.notify_waiters();
+            return Some(jid);
+        }
+        let worker = worker_opt?;
         let job_id = worker.job_id;
         let claim_token = worker.claim_token;
         let pid = worker.pid;
@@ -1110,13 +1240,13 @@ impl TrainerSupervisor {
     /// Returns [`SupervisorError`] if the job does not exist or is already terminal.
     pub async fn cancel(&self, id: &JobId) -> Result<JobRecord, SupervisorError> {
         self.reap_finished_if_any().await;
-        let post_cancel_flag = {
+        let post_cancel_ctrl = {
             let mut guard = self.inner.lock().await;
             guard.auto_resume_deferred.remove(id);
             guard.post_train_cancels.get(id).cloned()
         };
-        if let Some(flag) = post_cancel_flag {
-            flag.store(true, Ordering::SeqCst);
+        if let Some(ctrl) = post_cancel_ctrl {
+            ctrl.cancel_flag.store(true, Ordering::SeqCst);
             if let Ok(store) = self.open_store() {
                 let id_req = id.clone();
                 let _ = tokio::task::spawn_blocking(move || {
@@ -1129,13 +1259,13 @@ impl TrainerSupervisor {
             }
         }
         self.wait_for_finalizing(id).await;
-        let active_match = {
+        let (active_match, was_admitting) = {
             let mut guard = self.inner.lock().await;
             if let Some(exited) = Self::take_finished_locked(&mut guard) {
                 if exited.job_id == *id
-                    && let Some(flag) = &exited.post_train_cancel
+                    && let Some(ctrl) = &exited.post_train_ctrl
                 {
-                    flag.store(true, Ordering::SeqCst);
+                    ctrl.cancel_flag.store(true, Ordering::SeqCst);
                 }
                 let matched_id = exited.job_id == *id;
                 drop(guard);
@@ -1151,19 +1281,24 @@ impl TrainerSupervisor {
                 }
                 self.finalize_exited_worker(exited).await;
                 self.wait_for_finalizing(id).await;
-                None
+                (None, false)
             } else {
-                if guard.admitting.as_ref() == Some(id) {
+                let admitting_self = guard.admitting.as_ref() == Some(id);
+                if admitting_self {
                     guard.cancel_admitting = true;
                 }
-                if guard.running.as_ref().is_some_and(|w| &w.job_id == id) {
+                let active = if guard.running.as_ref().is_some_and(|w| &w.job_id == id) {
                     guard.finalizing.insert(id.clone());
                     guard.running.take()
                 } else {
                     None
-                }
+                };
+                (active, admitting_self)
             }
         };
+        if was_admitting {
+            self.wait_for_admitting_clear(id).await;
+        }
         let had_active = active_match.is_some();
         if let Some(worker) = active_match {
             reap_process_group(worker.pid, worker.child).await;
@@ -1205,8 +1340,8 @@ impl TrainerSupervisor {
             let mut guard = self.inner.lock().await;
             guard.shutting_down = true;
             guard.auto_resume_generation = guard.auto_resume_generation.wrapping_add(1);
-            for flag in guard.post_train_cancels.values() {
-                flag.store(true, Ordering::SeqCst);
+            for ctrl in guard.post_train_cancels.values() {
+                ctrl.cancel_flag.store(true, Ordering::SeqCst);
             }
         }
         let _ = self.preempt_active("plugin shutting down").await;
@@ -1260,24 +1395,35 @@ impl TrainerSupervisor {
     async fn spawn_isolated_worker(
         &self,
         record: &JobRecord,
-    ) -> Result<(Option<u32>, Child), SupervisorError> {
-        let (worker_python, configured_script) = {
+    ) -> Result<(Option<u32>, Child, Option<(PathBuf, u64)>), SupervisorError> {
+        let (configured_python, configured_script) = {
             let cfg = self.config.read().expect("supervisor config lock poisoned");
             (cfg.worker_python.clone(), cfg.worker_script.clone())
         };
+        let worker_python = resolve_effective_worker_python(&configured_python);
         let worker_script = resolve_worker_script_path(&configured_script);
         let command_summary = format!(
             "{} -I -- {}",
             worker_python.display(),
             worker_script.display()
         );
+        let (stderr_cfg, worker_log) = match open_worker_log(&record.spec.output_dir, &record.id) {
+            Ok((file, path, offset)) => (Stdio::from(file), Some((path, offset))),
+            Err(err) => {
+                tracing::warn!(
+                    "failed opening worker log under {}: {err}; inheriting stderr",
+                    record.spec.output_dir.display()
+                );
+                (Stdio::inherit(), None)
+            }
+        };
         let mut cmd = Command::new(&worker_python);
         cmd.arg("-I")
             .arg("--")
             .arg(&worker_script)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(stderr_cfg)
             .kill_on_drop(true);
 
         #[cfg(unix)]
@@ -1313,7 +1459,7 @@ impl TrainerSupervisor {
                 });
             }
         }
-        Ok((pid, child))
+        Ok((pid, child, worker_log))
     }
 
     async fn cleanup_failed_launch(
@@ -1386,7 +1532,7 @@ impl TrainerSupervisor {
         let (claimed, prev_phase) = self.claim_startable_job(&store, id).await?;
         let claim_token = claimed.claim_token.clone();
 
-        let (pid, child) = match self.spawn_isolated_worker(&claimed).await {
+        let (pid, child, worker_log) = match self.spawn_isolated_worker(&claimed).await {
             Ok(pair) => pair,
             Err(err) => {
                 let detail = format!("worker spawn failed: {err}");
@@ -1444,8 +1590,16 @@ impl TrainerSupervisor {
             }
         };
 
-        self.publish_or_abort_admitted(claimed.id, claim_token, prev_phase, pid, child, updated)
-            .await
+        self.publish_or_abort_admitted(
+            claimed.id,
+            claim_token,
+            prev_phase,
+            pid,
+            child,
+            worker_log,
+            updated,
+        )
+        .await
     }
 
     async fn claim_startable_job(
@@ -1537,6 +1691,10 @@ impl TrainerSupervisor {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal admission completion transfers ownership of spawned worker, log cursor, and claim metadata"
+    )]
     async fn publish_or_abort_admitted(
         &self,
         job_id: JobId,
@@ -1544,6 +1702,7 @@ impl TrainerSupervisor {
         prev_phase: JobPhase,
         pid: Option<u32>,
         child: Child,
+        worker_log: Option<(PathBuf, u64)>,
         updated: JobRecord,
     ) -> Result<JobRecord, SupervisorError> {
         let outcome = {
@@ -1576,6 +1735,7 @@ impl TrainerSupervisor {
                     spec: updated.spec.clone(),
                     pid,
                     child,
+                    worker_log,
                 });
                 AdmitOutcome::Published
             }
@@ -1584,6 +1744,7 @@ impl TrainerSupervisor {
         match outcome {
             AdmitOutcome::Published => {
                 self.finalizing_notify.notify_waiters();
+                self.status_notify.notify_waiters();
                 Self::spawn_worker_exit_watcher(self.clone(), job_id);
                 Ok(updated)
             }
@@ -1651,254 +1812,4 @@ fn parse_nonempty_path(raw: Option<String>, key: &str) -> Result<Option<PathBuf>
         }
         None => Ok(None),
     }
-}
-
-/// Resolve a configured worker script path, preferring the packaged archive layout adjacent to the
-/// running `mesh-distill` executable when `configured` is relative and present there.
-#[must_use]
-pub fn resolve_worker_script_path(configured: &Path) -> PathBuf {
-    let exe = std::env::current_exe().ok();
-    resolve_worker_script_path_from(configured, exe.as_deref().and_then(Path::parent))
-}
-
-/// Resolve a configured worker script path relative to an explicit executable directory first,
-/// falling back to the current working directory.
-#[must_use]
-pub fn resolve_worker_script_path_from(configured: &Path, exe_dir: Option<&Path>) -> PathBuf {
-    if configured.is_absolute() {
-        return configured.to_path_buf();
-    }
-    if let Some(dir) = exe_dir {
-        let beside_exe = dir.join(configured);
-        if beside_exe.is_file() {
-            return beside_exe;
-        }
-    }
-    if configured.is_file()
-        && let Ok(abs) = std::path::absolute(configured)
-    {
-        return abs;
-    }
-    configured.to_path_buf()
-}
-
-/// Confirmed outcome of cross-process worker-group termination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TerminationOutcome {
-    /// Verified worker process group was signalled and exited.
-    Terminated,
-    /// Original worker had already exited (or its PID was recycled to an unrelated process).
-    AlreadyExited,
-}
-
-/// Probe an OS-specific process-start fingerprint for `pid` to prevent PID-reuse mis-targeting.
-#[must_use]
-pub fn probe_worker_start_marker(pid: u32) -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let (_, after_comm) = raw.rsplit_once(") ")?;
-        // Field 22 of `/proc/[pid]/stat` (`starttime`) is index 19 after `(comm) `.
-        after_comm
-            .split_whitespace()
-            .nth(19)
-            .map(str::to_string)
-            .filter(|s| !s.is_empty())
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        let out = std::process::Command::new("ps")
-            .args(["-o", "lstart=", "-p", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!s.is_empty()).then_some(s)
-    }
-    #[cfg(windows)]
-    {
-        windows_process_creation_time(pid).map(|t| t.to_string())
-    }
-    #[cfg(all(not(unix), not(windows)))]
-    {
-        let _ = pid;
-        None
-    }
-}
-
-#[cfg(windows)]
-fn windows_process_creation_time(pid: u32) -> Option<u64> {
-    #[repr(C)]
-    #[derive(Default)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> usize;
-        fn GetProcessTimes(
-            process: usize,
-            creation: *mut FileTime,
-            exit: *mut FileTime,
-            kernel: *mut FileTime,
-            user: *mut FileTime,
-        ) -> i32;
-        fn CloseHandle(object: usize) -> i32;
-    }
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` reads kernel metadata only.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle == 0 {
-        return None;
-    }
-    let mut creation = FileTime::default();
-    let mut exit = FileTime::default();
-    let mut kernel = FileTime::default();
-    let mut user = FileTime::default();
-    // SAFETY: `handle` is a valid process handle and all four `FileTime` pointers are valid stack locals.
-    let ok = unsafe {
-        GetProcessTimes(
-            handle,
-            &raw mut creation,
-            &raw mut exit,
-            &raw mut kernel,
-            &raw mut user,
-        )
-    };
-    // SAFETY: `handle` was returned by `OpenProcess` above and is closed once here.
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    if ok == 0 {
-        return None;
-    }
-    Some((u64::from(creation.high) << 32) | u64::from(creation.low))
-}
-
-/// Check whether a recorded `(worker_pgid, worker_start_marker)` still corresponds to a live worker.
-#[must_use]
-pub fn is_recorded_worker_live(pgid_or_pid: Option<u32>, expected_marker: Option<&str>) -> bool {
-    let Some(pid) = pgid_or_pid else {
-        return false;
-    };
-    match (probe_worker_start_marker(pid), expected_marker) {
-        (Some(actual), Some(expected)) => actual == expected,
-        (Some(_), None) => true,
-        (None, _) => {
-            #[cfg(unix)]
-            if let Ok(pgid) = i32::try_from(pid)
-                && pgid > 1
-            {
-                // SAFETY: signal 0 checks whether any descendant remains in process group `pgid`.
-                // POSIX reserves `pgid` against PID reuse until the entire group exits.
-                return unsafe { libc::kill(-pgid, 0) == 0 };
-            }
-            false
-        }
-    }
-}
-
-/// Verify and terminate an external worker process group recorded on disk (CLI `job cancel`).
-///
-/// # Errors
-///
-/// Returns [`std::io::Error`] if signalling fails (e.g. `EPERM`) or the group remains alive past
-/// the reap timeout so callers preserve `worker_pgid` for retry rather than falsely reporting cancellation.
-pub fn terminate_recorded_worker_group(
-    pgid_or_pid: u32,
-    expected_marker: Option<&str>,
-) -> std::io::Result<TerminationOutcome> {
-    if !is_recorded_worker_live(Some(pgid_or_pid), expected_marker) {
-        return Ok(TerminationOutcome::AlreadyExited);
-    }
-    #[cfg(unix)]
-    {
-        let Ok(pgid) = i32::try_from(pgid_or_pid) else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("invalid worker process group ID {pgid_or_pid}"),
-            ));
-        };
-        if pgid <= 1 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("refusing to signal reserved PGID {pgid}"),
-            ));
-        }
-        // SAFETY: `pgid` was verified against `expected_marker` and spawned with `process_group(0)`.
-        let rc = unsafe { libc::kill(-pgid, libc::SIGKILL) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(TerminationOutcome::AlreadyExited);
-            }
-            return Err(err);
-        }
-        let deadline = Instant::now() + REAP_TIMEOUT;
-        while Instant::now() < deadline {
-            // SAFETY: signal 0 probes whether any member of process group `pgid` still exists.
-            let alive = unsafe { libc::kill(-pgid, 0) == 0 };
-            if !alive {
-                return Ok(TerminationOutcome::Terminated);
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("worker process group {pgid} did not exit within {REAP_TIMEOUT:?}"),
-        ))
-    }
-    #[cfg(windows)]
-    {
-        let status = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pgid_or_pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        if status.success() || !is_recorded_worker_live(Some(pgid_or_pid), expected_marker) {
-            return Ok(TerminationOutcome::Terminated);
-        }
-        Err(std::io::Error::other(format!(
-            "taskkill exited with {status} for worker PID {pgid_or_pid}"
-        )))
-    }
-    #[cfg(all(not(unix), not(windows)))]
-    {
-        Ok(TerminationOutcome::AlreadyExited)
-    }
-}
-
-async fn reap_process_group(pid: Option<u32>, mut child: Child) {
-    #[cfg(windows)]
-    if let Some(raw_pid) = pid {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &raw_pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-    }
-    #[cfg(all(not(unix), not(windows)))]
-    let _ = pid;
-    #[cfg(unix)]
-    if let Some(raw_pid) = pid
-        && let Ok(pgid) = i32::try_from(raw_pid)
-        && pgid > 1
-    {
-        // SAFETY: `child` was spawned with `process_group(0)`, so `pgid == raw_pid` names the
-        // isolated worker's dedicated process group; sending SIGKILL to `-pgid` terminates both
-        // the Python coordinator and any CUDA child workers without signalling our own group.
-        unsafe {
-            let _ = libc::kill(-pgid, libc::SIGKILL);
-        }
-    }
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(REAP_TIMEOUT, child.wait()).await;
 }

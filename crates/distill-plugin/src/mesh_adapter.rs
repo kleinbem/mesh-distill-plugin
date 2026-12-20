@@ -3,13 +3,17 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use distill_core::{
-    DraftRecovery, JobId, JobSpec, PrepareOptions, VerificationMode, prepare_dataset,
+    DraftRecovery, JobId, JobSpec, PrepareOptions, Split, VerificationMode, prepare_dataset,
     prepare_open_traffic_dataset,
+};
+use distill_export::{
+    ExportBackend, build_export_plan, promote_verified_if_go, rollback_promotion,
 };
 use distill_verify::{
     EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go,
@@ -30,7 +34,9 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::cli::{DEFAULT_WORKER_PYTHON, DEFAULT_WORKER_SCRIPT, PluginArgs};
+use crate::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
 use crate::hw_probe::run_preflight;
+use crate::paths::default_promoted_slot_dir;
 use crate::post_train::{PostTrainOptions, build_post_train_pipeline};
 use crate::supervisor::{PreemptPolicy, TrainerSupervisor};
 
@@ -41,19 +47,19 @@ pub const DEFAULT_PLUGIN_NAME: &str = "mesh-distill";
 
 struct ObservationTask {
     stop_tx: tokio::sync::watch::Sender<bool>,
-    handle: Option<JoinHandle<()>>,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl Drop for ObservationTask {
     fn drop(&mut self) {
         let _ = self.stop_tx.send(true);
-        if let Some(handle) = self.handle.take() {
+        for handle in self.handles.drain(..) {
             handle.abort();
         }
     }
 }
 
-/// Handle owning the background `local_inference_observation.v1` subscription task.
+/// Handle owning the background `local_inference_observation.v1` and `plugin_status.v1` tasks.
 #[derive(Clone, Default)]
 pub struct ObservationHandle(Arc<Mutex<Option<ObservationTask>>>);
 
@@ -69,32 +75,34 @@ impl fmt::Debug for ObservationHandle {
 }
 
 impl ObservationHandle {
-    /// Stop reading new observation items, wait for any in-flight preemption to finish persisting,
-    /// and clear the task handle.
+    /// Stop reading new observation items, wait for in-flight preemption and status withdrawal
+    /// to finish, and clear all task handles.
     pub async fn shutdown(&self) {
         let task = self.0.lock().await.take();
         if let Some(mut obs) = task {
             let _ = obs.stop_tx.send(true);
-            if let Some(mut handle) = obs.handle.take()
-                && tokio::time::timeout(Duration::from_secs(5), &mut handle)
+            for mut handle in obs.handles.drain(..) {
+                if tokio::time::timeout(Duration::from_secs(5), &mut handle)
                     .await
                     .is_err()
-            {
-                handle.abort();
+                {
+                    handle.abort();
+                }
             }
         }
     }
 
-    /// Immediately abort and clear any active background observation task.
+    /// Immediately abort and clear any active background observation/status tasks.
     pub async fn abort(&self) {
         let _ = self.0.lock().await.take();
     }
 
-    async fn install(&self, stop_tx: tokio::sync::watch::Sender<bool>, handle: JoinHandle<()>) {
-        *self.0.lock().await = Some(ObservationTask {
-            stop_tx,
-            handle: Some(handle),
-        });
+    async fn install(
+        &self,
+        stop_tx: tokio::sync::watch::Sender<bool>,
+        handles: Vec<JoinHandle<()>>,
+    ) {
+        *self.0.lock().await = Some(ObservationTask { stop_tx, handles });
     }
 }
 
@@ -154,6 +162,8 @@ struct PlanJobOpArgs {
     #[serde(default)]
     promote_eval_base_url: Option<String>,
     #[serde(default)]
+    promote_auto_serve: bool,
+    #[serde(default)]
     promote_tasks_path: Option<String>,
     #[serde(default)]
     promote_slot_dir: Option<String>,
@@ -180,19 +190,76 @@ struct CompareOpArgs {
     tuned_report_path: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ExportPlanOpArgs {
+    base_model: String,
+    adapter_dir: String,
+    work_dir: String,
+    #[serde(default = "default_quant_type")]
+    quant_type: String,
+}
+
+fn default_quant_type() -> String {
+    JobSpec::DEFAULT_QUANT_TYPE.to_string()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PromoteOpArgs {
+    candidate_gguf: String,
+    base_report_path: String,
+    tuned_report_path: String,
+    #[serde(default)]
+    slot_dir: Option<String>,
+    #[serde(default)]
+    allow_unverified_digest: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct RollbackOpArgs {
+    #[serde(default)]
+    slot_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct GradeOpArgs {
+    base_url: String,
+    model: String,
+    tasks_path: String,
+    out_path: String,
+    #[serde(default)]
+    model_gguf: Option<String>,
+    #[serde(default = "default_grade_splits")]
+    splits: String,
+    #[serde(default = "default_max_tokens")]
+    max_tokens: u32,
+    #[serde(default = "default_timeout_secs")]
+    timeout_secs: u64,
+}
+
+fn default_grade_splits() -> String {
+    "eval,control".to_string()
+}
+const fn default_max_tokens() -> u32 {
+    1024
+}
+const fn default_timeout_secs() -> u64 {
+    180
+}
+
 /// Build the Mesh-LLM v3 `PluginManifest` for `mesh-distill`.
 #[must_use]
 pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
     let schema = config_schema(plugin_name)
         .setting(
             config_setting("jobs_dir", config_path())
-                .description("Directory storing durable atomic job state JSON records.")
-                .default_value(&json!(".mesh-distill/jobs")),
+                .description(
+                    "Directory storing durable atomic job state JSON records (defaults to $XDG_STATE_HOME/mesh-distill/jobs).",
+                ),
         )
         .setting(
             config_setting("worker_python", config_string())
                 .description(
-                    "Python interpreter with peft/trl/bitsandbytes for isolated worker runs.",
+                    "Python interpreter with peft/trl/bitsandbytes or mlx_lm (auto-detects managed setup-worker venv when default).",
                 )
                 .default_value(&json!(DEFAULT_WORKER_PYTHON)),
         )
@@ -228,7 +295,7 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
         ))
         .item(operation::<EmptyArgs>(
             "check",
-            "Probe host RAM, swap, GPU/Jetson unified memory, INA3221 power rail, and distillation toolchains.",
+            "Probe host RAM, swap, GPU/Jetson unified memory, INA3221 power rail, ML packages, and distillation toolchains.",
         ))
         .item(operation::<PrepareOpArgs>(
             "prepare",
@@ -236,11 +303,15 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
         ))
         .item(operation::<PlanJobOpArgs>(
             "plan_job",
-            "Create a durable restart-safe QLoRA SFT (+ optional #3298 DPO) job record.",
+            "Create a durable restart-safe QLoRA SFT (+ optional #3298 DPO and post-train export/gate) job record.",
+        ))
+        .item(operation::<JobIdOpArgs>(
+            "job_status",
+            "Return a single durable distillation job record by job_id.",
         ))
         .item(operation::<EmptyArgs>(
             "list_jobs",
-            "List all durable distillation jobs sorted by job ID.",
+            "List all durable distillation jobs sorted by creation time with job_id tie-breaker.",
         ))
         .item(operation::<JobIdOpArgs>(
             "run_job",
@@ -253,6 +324,22 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
         .item(operation::<CompareOpArgs>(
             "compare",
             "Evaluate Base vs. Tuned reports against pre-registered #2575 Go/No-Go gates.",
+        ))
+        .item(operation::<GradeOpArgs>(
+            "grade",
+            "Evaluate a live OpenAI-compatible inference endpoint on eval,control benchmark splits.",
+        ))
+        .item(operation::<ExportPlanOpArgs>(
+            "export_plan",
+            "Construct a deterministic SafeTensors -> BF16 GGUF -> quantized GGUF export plan.",
+        ))
+        .item(operation::<PromoteOpArgs>(
+            "promote",
+            "Atomically promote a candidate GGUF into slot_dir/active.json iff Base vs. Tuned passes #2575 Go/No-Go gates.",
+        ))
+        .item(operation::<RollbackOpArgs>(
+            "rollback",
+            "Atomically roll back slot_dir/active.json to the previous verified promoted GGUF.",
         ))
         .build()
 }
@@ -358,6 +445,65 @@ async fn resubscribe_observation(
             return Some(next);
         }
     }
+}
+
+const STATUS_FRESH_FOR: Duration = Duration::from_secs(60);
+const STATUS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const STATUS_MIN_PUBLISH_GAP: Duration = Duration::from_millis(1_200);
+
+fn spawn_status_publisher(
+    mut context: PluginContext<'static>,
+    supervisor: TrainerSupervisor,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let notify = supervisor.status_notifier();
+        let mut last_publish: Option<Instant> = None;
+        loop {
+            if *stop_rx.borrow() {
+                let _ = context.withdraw_status().await;
+                return;
+            }
+            if let Some(prev) = last_publish {
+                let wait = STATUS_MIN_PUBLISH_GAP.saturating_sub(prev.elapsed());
+                if !wait.is_zero() {
+                    tokio::select! {
+                        biased;
+                        () = wait_for_latched_stop(&mut stop_rx) => {
+                            let _ = context.withdraw_status().await;
+                            return;
+                        }
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                }
+            }
+            let st = supervisor.status().await;
+            let payload = json!({
+                "version": VERSION,
+                "observation_state": st.observation_state,
+                "idle_gpu": st.idle_gpu,
+                "active_inference_count": st.active_inference_count,
+                "active_job_id": st.active_job_id,
+                "active_worker_pid": st.active_worker_pid,
+                "preemptions_total": st.preemptions_total,
+                "auto_resume_idle_secs": st.auto_resume_idle_secs,
+            });
+            if let Err(err) = context.publish_status(&payload, STATUS_FRESH_FOR).await {
+                tracing::debug!("plugin_status.v1 publish skipped: {err}");
+            }
+            last_publish = Some(Instant::now());
+
+            tokio::select! {
+                biased;
+                () = wait_for_latched_stop(&mut stop_rx) => {
+                    let _ = context.withdraw_status().await;
+                    return;
+                }
+                () = notify.notified() => {}
+                () = tokio::time::sleep(STATUS_HEARTBEAT_INTERVAL) => {}
+            }
+        }
+    })
 }
 
 fn register_status_and_check_ops(
@@ -564,6 +710,8 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
                         promote_base_report: args.promote_base_report_path.map(PathBuf::from),
                         promote_tuned_report: args.promote_tuned_report_path.map(PathBuf::from),
                         promote_eval_url: args.promote_eval_base_url,
+                        promote_auto_serve: args.promote_auto_serve,
+                        promote_mesh_llm_bin: None,
                         promote_tasks: args.promote_tasks_path.map(PathBuf::from),
                         promote_slot_dir: args.promote_slot_dir.map(PathBuf::from),
                     })
@@ -585,10 +733,32 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
 
     {
         let sup = supervisor.clone();
+        router.add_json::<JobIdOpArgs, Value, _>(
+            json_schema_operation::<JobIdOpArgs>(
+                "job_status",
+                "Return a single durable distillation job record by job_id.",
+            ),
+            move |args, _ctx| {
+                let sup = sup.clone();
+                Box::pin(async move {
+                    let id = JobId::try_new(args.job_id)
+                        .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                    let rec = tokio::task::spawn_blocking(move || sup.open_store()?.load(&id))
+                        .await
+                        .map_err(|e| PluginError::internal(format!("job_status join failed: {e}")))?
+                        .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                    serde_json::to_value(rec).map_err(|e| PluginError::internal(e.to_string()))
+                })
+            },
+        );
+    }
+
+    {
+        let sup = supervisor.clone();
         router.add_json_default::<EmptyArgs, Value, _>(
             json_schema_operation::<EmptyArgs>(
                 "list_jobs",
-                "List all durable distillation jobs sorted by job ID.",
+                "List all durable distillation jobs sorted by creation time with job_id tie-breaker.",
             ),
             move |_args, _ctx| {
                 let sup = sup.clone();
@@ -649,6 +819,161 @@ fn register_run_and_cancel_job_ops(router: &mut OperationRouter, supervisor: Tra
     );
 }
 
+fn register_export_and_eval_ops(router: &mut OperationRouter) {
+    register_export_and_grade_ops(router);
+    register_promote_and_rollback_ops(router);
+}
+
+fn register_export_and_grade_ops(router: &mut OperationRouter) {
+    router.add_json::<ExportPlanOpArgs, Value, _>(
+        json_schema_operation::<ExportPlanOpArgs>(
+            "export_plan",
+            "Construct a deterministic SafeTensors -> BF16 GGUF -> quantized GGUF export plan.",
+        ),
+        move |args, _ctx| {
+            Box::pin(async move {
+                let plan = build_export_plan(
+                    &args.base_model,
+                    None,
+                    &PathBuf::from(args.adapter_dir),
+                    &PathBuf::from(args.work_dir),
+                    &args.quant_type,
+                    None,
+                    &ExportBackend::SkippyQuantize {
+                        bin: PathBuf::from("skippy-quantize"),
+                    },
+                );
+                serde_json::to_value(plan).map_err(|e| PluginError::internal(e.to_string()))
+            })
+        },
+    );
+
+    router.add_json::<GradeOpArgs, Value, _>(
+        json_schema_operation::<GradeOpArgs>(
+            "grade",
+            "Evaluate a live OpenAI-compatible inference endpoint on eval,control benchmark splits.",
+        ),
+        move |args, _ctx| {
+            Box::pin(async move {
+                if args.timeout_secs == 0 {
+                    return Err(PluginError::invalid_params("timeout_secs must be >= 1"));
+                }
+                let parsed_splits: Vec<Split> = args
+                    .splits
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(Split::from_str)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                if parsed_splits.is_empty() {
+                    return Err(PluginError::invalid_params(
+                        "splits must name at least one split",
+                    ));
+                }
+                let summary = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+                    let model_gguf = args.model_gguf.map(PathBuf::from);
+                    let tasks_path = PathBuf::from(args.tasks_path);
+                    let report = evaluate_endpoint(&GradeEndpointOptions {
+                        base_url: &args.base_url,
+                        model: &args.model,
+                        model_gguf: model_gguf.as_deref(),
+                        tasks_path: &tasks_path,
+                        splits: &parsed_splits,
+                        max_tokens: args.max_tokens,
+                        timeout_secs: args.timeout_secs,
+                        api_key: None,
+                    })
+                    .map_err(|e| e.to_string())?;
+                    write_eval_report(&report, PathBuf::from(&args.out_path))
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(&report.summary).map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| PluginError::internal(format!("grade join failed: {e}")))?
+                .map_err(PluginError::invalid_params)?;
+                Ok(summary)
+            })
+        },
+    );
+}
+
+fn register_promote_and_rollback_ops(router: &mut OperationRouter) {
+    router.add_json::<PromoteOpArgs, Value, _>(
+        json_schema_operation::<PromoteOpArgs>(
+            "promote",
+            "Atomically promote a candidate GGUF into slot_dir/active.json iff Base vs. Tuned passes #2575 Go/No-Go gates.",
+        ),
+        move |args, _ctx| {
+            Box::pin(async move {
+                let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+                    let base_raw = std::fs::read_to_string(&args.base_report_path)
+                        .map_err(|e| format!("read base report: {e}"))?;
+                    let tuned_raw = std::fs::read_to_string(&args.tuned_report_path)
+                        .map_err(|e| format!("read tuned report: {e}"))?;
+                    let base: EvalReport = serde_json::from_str(&base_raw)
+                        .map_err(|e| format!("parse base report: {e}"))?;
+                    let tuned: EvalReport = serde_json::from_str(&tuned_raw)
+                        .map_err(|e| format!("parse tuned report: {e}"))?;
+                    validate_matched_cohort(&base, &tuned)
+                        .map_err(|r| format!("cohort mismatch: {r}"))?;
+                    if !args.allow_unverified_digest {
+                        if tuned.tasks_sha256.is_none() {
+                            return Err("refusing promotion: reports lack tasks_sha256".to_string());
+                        }
+                        if tuned.model_sha256.is_none() {
+                            return Err("refusing promotion: tuned report lacks model_sha256".to_string());
+                        }
+                    }
+                    let verdict = evaluate_go_no_go(
+                        &base.summary,
+                        &tuned.summary,
+                        GateThresholds::default(),
+                    );
+                    let slot_dir = args
+                        .slot_dir
+                        .filter(|s| !s.trim().is_empty())
+                        .map_or_else(default_promoted_slot_dir, PathBuf::from);
+                    let slot = promote_verified_if_go(
+                        args.candidate_gguf,
+                        &verdict,
+                        tuned.model_sha256.as_deref(),
+                        slot_dir,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(json!({ "slot": slot, "verdict": verdict }))
+                })
+                .await
+                .map_err(|e| PluginError::internal(format!("promote join failed: {e}")))?
+                .map_err(PluginError::invalid_params)?;
+                Ok(res)
+            })
+        },
+    );
+
+    router.add_json_default::<RollbackOpArgs, Value, _>(
+        json_schema_operation::<RollbackOpArgs>(
+            "rollback",
+            "Atomically roll back slot_dir/active.json to the previous verified promoted GGUF.",
+        ),
+        move |args, _ctx| {
+            Box::pin(async move {
+                let slot = tokio::task::spawn_blocking(move || {
+                    let slot_dir = args
+                        .slot_dir
+                        .filter(|s| !s.trim().is_empty())
+                        .map_or_else(default_promoted_slot_dir, PathBuf::from);
+                    rollback_promotion(slot_dir)
+                })
+                .await
+                .map_err(|e| PluginError::internal(format!("rollback join failed: {e}")))?
+                .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                serde_json::to_value(slot).map_err(|e| PluginError::internal(e.to_string()))
+            })
+        },
+    );
+}
+
 /// Resolve the active plugin name from `MESH_LLM_PLUGIN_NAME`, treating empty or whitespace-only values as unset.
 #[must_use]
 pub fn resolved_plugin_name_from_env() -> String {
@@ -698,6 +1023,7 @@ pub fn build_plugin(
     register_prepare_op(&mut router);
     register_compare_op(&mut router);
     register_job_ops(&mut router, supervisor.clone());
+    register_export_and_eval_ops(&mut router);
 
     let init_caps = caps;
     let init_settings_sup = supervisor.clone();
@@ -736,12 +1062,22 @@ pub fn build_plugin(
             let obs = on_init_obs.clone();
             let owned = context.owned();
             Box::pin(async move {
+                let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+                let mut handles = Vec::new();
+                if owned.host_supports(host_capabilities::PLUGIN_STATUS) {
+                    handles.push(spawn_status_publisher(
+                        owned.clone(),
+                        sup.clone(),
+                        stop_rx.clone(),
+                    ));
+                }
                 if owned.host_supports(host_capabilities::LOCAL_INFERENCE_OBSERVATION) {
-                    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-                    let handle = spawn_observation_preemptor(owned, sup, stop_rx);
-                    obs.install(stop_tx, handle).await;
+                    handles.push(spawn_observation_preemptor(owned, sup, stop_rx));
                 } else {
                     sup.set_observation_state("host_unsupported").await;
+                }
+                if !handles.is_empty() {
+                    obs.install(stop_tx, handles).await;
                 }
                 Ok(())
             })
@@ -760,11 +1096,12 @@ pub async fn run_mesh_plugin(args: PluginArgs) -> Result<()> {
         PreemptPolicy::PreemptOnInference
     };
     let supervisor = TrainerSupervisor::new_deferred(
-        args.jobs_dir.clone(),
+        args.resolved_jobs_dir(),
         args.worker_python.clone(),
         args.worker_script.clone(),
         policy,
     );
+    supervisor.set_mesh_llm_bin(args.mesh_llm.clone());
     if args.auto_resume_idle_secs > 0 {
         supervisor
             .set_auto_resume_cooldown(Some(Duration::from_secs(args.auto_resume_idle_secs)))
@@ -775,7 +1112,7 @@ pub async fn run_mesh_plugin(args: PluginArgs) -> Result<()> {
 
     let res = tokio::select! {
         r = PluginRuntime::run(plugin) => r,
-        _ = tokio::signal::ctrl_c() => Ok(()),
+        sig = tokio::signal::ctrl_c() => sig.context("listen for Ctrl-C during plugin runtime"),
     };
 
     obs_handle.shutdown().await;
