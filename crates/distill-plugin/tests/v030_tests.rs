@@ -61,6 +61,8 @@ static PYTHON_BIN: LazyLock<PathBuf> = LazyLock::new(|| {
         let exts: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &[""] };
         for base in candidates {
             for dir in &dirs {
+                // Windows Store App Execution Aliases in WindowsApps look like python.exe on PATH
+                // but fail or open Microsoft Store instead of executing Python (upstream: python/cpython#85501).
                 if cfg!(windows)
                     && dir
                         .to_string_lossy()
@@ -466,6 +468,10 @@ async fn auto_serve_yields_on_host_inference() -> Result<()> {
         sleep(Duration::from_millis(30)).await;
     }
 
+    // Give the evaluator time to enter the 4s slow HTTP /v1/chat/completions call, then verify
+    // preemption kills the ephemeral server promptly instead of blocking for the full 4s delay.
+    sleep(Duration::from_millis(250)).await;
+    let preempt_start = Instant::now();
     sup.apply_observation_batch(proto::InferenceObservationBatch {
         host_generation: 1,
         watermark_unix_ns: 2_000_000,
@@ -487,8 +493,13 @@ async fn auto_serve_yields_on_host_inference() -> Result<()> {
     .await;
 
     let settled_preempt = sup.wait_until_settled(&preempt_id).await?;
+    let preempt_elapsed = preempt_start.elapsed();
     assert_eq!(settled_preempt.phase, JobPhase::Preempted);
     assert_eq!(sup.status().await.preemptions_total, 1);
+    assert!(
+        preempt_elapsed < Duration::from_secs(3),
+        "auto_serve preemption waited for blocked HTTP call ({preempt_elapsed:?})"
+    );
     Ok(())
 }
 

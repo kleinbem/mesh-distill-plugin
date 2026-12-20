@@ -1175,18 +1175,20 @@ impl TrainerSupervisor {
     /// reclaiming 100% of VRAM and CUDA context.
     pub async fn preempt_active(&self, reason: &str) -> Option<JobId> {
         self.reap_finished_if_any().await;
-        let (worker_opt, auto_serve_preempted) = {
+        let (worker_opt, auto_serve_preempted) = loop {
             let mut guard = self.inner.lock().await;
             if let Some(exited) = Self::take_finished_locked(&mut guard) {
                 drop(guard);
                 self.finalize_exited_worker(exited).await;
-                return None;
+                // Re-check immediately so a newly-started `auto_serve` post-train pipeline is
+                // also preempted instead of holding VRAM during incoming host inference.
+                continue;
             }
             if let Some(w) = guard.running.take() {
                 guard.preemptions_total += 1;
                 guard.auto_resume_deferred.remove(&w.job_id);
                 guard.finalizing.insert(w.job_id.clone());
-                (Some(w), None)
+                break (Some(w), None);
             } else if let Some((jid, ctrl)) = guard
                 .post_train_cancels
                 .iter()
@@ -1197,10 +1199,9 @@ impl TrainerSupervisor {
                 guard.auto_resume_deferred.remove(&jid);
                 ctrl.preempt_flag.store(true, Ordering::SeqCst);
                 ctrl.cancel_flag.store(true, Ordering::SeqCst);
-                (None, Some(jid))
-            } else {
-                (None, None)
+                break (None, Some(jid));
             }
+            break (None, None);
         };
         if let Some(jid) = auto_serve_preempted {
             self.wait_for_finalizing(&jid).await;

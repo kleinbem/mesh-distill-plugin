@@ -628,37 +628,19 @@ pub fn strip_thinking(text: &str) -> String {
     THINK_RE.replace_all(text, "").trim().to_string()
 }
 
-/// Remove `<think>...</think>` reasoning blocks outside JSON string literals while preserving
-/// literal `<think>` / `</think>` substrings inside JSON values.
+/// Remove `<think>...</think>` reasoning blocks outside valid JSON object/array literals while
+/// preserving literal `<think>` / `</think>` substrings inside valid JSON values.
 ///
 /// # Errors
 ///
 /// Returns an error message if an unclosed, nested, or unmatched `<think>` / `</think>` delimiter
-/// appears outside a JSON string literal.
+/// appears outside a valid JSON literal.
 pub fn normalize_outer_thinking(text: &str) -> Result<String, &'static str> {
     let mut out = String::with_capacity(text.len());
     let mut idx = 0_usize;
-    let mut brace_depth = 0_usize;
-    let mut bracket_depth = 0_usize;
-    let mut in_json_string = false;
-    let mut escaped = false;
 
     while idx < text.len() {
         let rest = &text[idx..];
-        let ch = rest.chars().next().unwrap_or('\0');
-        if in_json_string {
-            out.push(ch);
-            idx += ch.len_utf8();
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_json_string = false;
-            }
-            continue;
-        }
-
         if let Some(after_open) = rest.strip_prefix("<think>") {
             let Some(end_rel) = after_open.find("</think>") else {
                 return Err("unclosed <think> tag");
@@ -673,16 +655,19 @@ pub fn normalize_outer_thinking(text: &str) -> Result<String, &'static str> {
             return Err("unmatched </think> tag");
         }
 
-        match ch {
-            '{' => brace_depth += 1,
-            '}' => brace_depth = brace_depth.saturating_sub(1),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            '"' if brace_depth > 0 || bracket_depth > 0 => {
-                in_json_string = true;
+        if rest.starts_with('{') || rest.starts_with('[') {
+            let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+            if let Some(Ok(_)) = stream.next() {
+                let consumed = stream.byte_offset();
+                if consumed > 0 {
+                    out.push_str(&rest[..consumed]);
+                    idx += consumed;
+                    continue;
+                }
             }
-            _ => {}
         }
+
+        let ch = rest.chars().next().unwrap_or('\0');
         out.push(ch);
         idx += ch.len_utf8();
     }
@@ -838,4 +823,21 @@ pub fn index_tasks_by_prompt(
         }
     }
     (train, blocked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_think_preserves_json_strings_but_strips_quoted_prose_after_brackets() {
+        let json_payload = r#"{"text":"<think>keep</think>literal","ok":true}"#;
+        assert_eq!(strip_outer_thinking(json_payload), json_payload);
+
+        let prose_with_range = r#"Range [0, 1). "<think>503</think>502""#;
+        assert_eq!(
+            strip_outer_thinking(prose_with_range),
+            r#"Range [0, 1). "502""#
+        );
+    }
 }

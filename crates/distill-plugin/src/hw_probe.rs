@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::paths::{resolve_effective_worker_python, resolve_mesh_llm_bin};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const PYTHON_DEPS_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const PYTHON_DEPS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Detected Python ML training dependency readiness in the effective `worker_python` environment.
 #[expect(
@@ -328,18 +328,23 @@ fn probe_nvidia_gpus(
 }
 
 const PYTHON_DEPS_PROBE_SCRIPT: &str = concat!(
-    "import importlib.util, json\n",
+    "import importlib, json\n",
     "mods = ['peft', 'trl', 'bitsandbytes', 'transformers', 'datasets', 'accelerate', 'mlx_lm']\n",
-    "out = {m: (importlib.util.find_spec(m) is not None) for m in mods}\n",
+    "out = {}\n",
+    "for m in mods:\n",
+    "    try:\n",
+    "        importlib.import_module(m)\n",
+    "        out[m] = True\n",
+    "    except Exception:\n",
+    "        out[m] = False\n",
     "torch_ver = None\n",
     "cuda_ok = False\n",
-    "if importlib.util.find_spec('torch') is not None:\n",
-    "    try:\n",
-    "        import torch\n",
-    "        torch_ver = str(getattr(torch, '__version__', 'unknown'))\n",
-    "        cuda_ok = bool(torch.cuda.is_available())\n",
-    "    except Exception:\n",
-    "        pass\n",
+    "try:\n",
+    "    import torch\n",
+    "    torch_ver = str(getattr(torch, '__version__', 'unknown'))\n",
+    "    cuda_ok = bool(torch.cuda.is_available())\n",
+    "except Exception:\n",
+    "    pass\n",
     "out['torch_version'] = torch_ver\n",
     "out['cuda_available'] = cuda_ok\n",
     "print(json.dumps(out))\n",

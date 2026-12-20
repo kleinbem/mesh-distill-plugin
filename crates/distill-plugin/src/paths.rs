@@ -55,15 +55,38 @@ pub fn default_data_root() -> PathBuf {
 }
 
 /// Default durable job-store directory (`$XDG_STATE_HOME/mesh-distill/jobs` on Unix).
+///
+/// Logs an actionable migration warning if the new default directory does not yet exist while
+/// legacy pre-`0.3.0` `.mesh-distill/jobs` state is present in the current working directory.
 #[must_use]
 pub fn default_jobs_dir() -> PathBuf {
-    default_state_root().join("jobs")
+    let resolved = default_state_root().join("jobs");
+    warn_if_legacy_state_present("jobs", &resolved, "--jobs-dir");
+    resolved
 }
 
 /// Default promotion slot directory (`$XDG_STATE_HOME/mesh-distill/promoted` on Unix).
+///
+/// Logs an actionable migration warning if the new default directory does not yet exist while
+/// legacy pre-`0.3.0` `.mesh-distill/promoted` state is present in the current working directory.
 #[must_use]
 pub fn default_promoted_slot_dir() -> PathBuf {
-    default_state_root().join("promoted")
+    let resolved = default_state_root().join("promoted");
+    warn_if_legacy_state_present("promoted", &resolved, "--slot-dir");
+    resolved
+}
+
+fn warn_if_legacy_state_present(leaf: &str, resolved: &Path, cli_flag: &str) {
+    let legacy = Path::new(".mesh-distill").join(leaf);
+    if legacy != resolved && !resolved.exists() && legacy.is_dir() {
+        tracing::warn!(
+            "legacy pre-0.3.0 state found at {}; default path is now {}. Move it to {} or pass `{cli_flag} {}` to keep using it.",
+            legacy.display(),
+            resolved.display(),
+            resolved.display(),
+            legacy.display(),
+        );
+    }
 }
 
 /// Default managed Python virtual environment directory (`$XDG_DATA_HOME/mesh-distill/venv`).
@@ -188,10 +211,25 @@ auto_resume_idle_secs = {auto_resume_idle_secs}\n"
 }
 
 fn toml_escape_path(path: &Path) -> String {
-    path.display()
-        .to_string()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
+    let raw = path.display().to_string();
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\u{0008}' => escaped.push_str("\\b"),
+            '\t' => escaped.push_str("\\t"),
+            '\n' => escaped.push_str("\\n"),
+            '\u{000C}' => escaped.push_str("\\f"),
+            '\r' => escaped.push_str("\\r"),
+            c if c.is_control() => {
+                use std::fmt::Write;
+                let _ = write!(escaped, "\\u{:04X}", u32::from(c));
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 fn non_empty_env_path(key: &str) -> Option<PathBuf> {
@@ -238,6 +276,21 @@ mod tests {
         assert_eq!(
             plugin["settings"]["auto_resume_idle_secs"].as_integer(),
             Some(90)
+        );
+    }
+
+    #[test]
+    fn init_config_toml_escapes_control_characters_in_paths() {
+        let rendered = render_init_config_toml(
+            Path::new("/tmp/jobs\nline2\tdir"),
+            Path::new("/opt/venv/bin/python"),
+            Path::new(DEFAULT_WORKER_SCRIPT),
+            30,
+        );
+        let parsed: toml::Value = toml::from_str(&rendered).expect("valid escaped TOML");
+        assert_eq!(
+            parsed["plugin"][0]["settings"]["jobs_dir"].as_str(),
+            Some("/tmp/jobs\nline2\tdir")
         );
     }
 }

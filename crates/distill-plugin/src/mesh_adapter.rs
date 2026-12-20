@@ -477,6 +477,12 @@ fn spawn_status_publisher(
                     }
                 }
             }
+            // Register the waiter before reading/publishing so transitions arriving mid-publish
+            // wake the next select immediately instead of waiting for the heartbeat interval.
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let st = supervisor.status().await;
             let payload = json!({
                 "version": VERSION,
@@ -499,7 +505,7 @@ fn spawn_status_publisher(
                     let _ = context.withdraw_status().await;
                     return;
                 }
-                () = notify.notified() => {}
+                () = &mut notified => {}
                 () = tokio::time::sleep(STATUS_HEARTBEAT_INTERVAL) => {}
             }
         }

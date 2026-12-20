@@ -229,7 +229,9 @@ def main() -> int:
     except ModuleNotFoundError as exc:
         missing = exc.name or str(exc)
         print(
-            f"missing Python dependency '{missing}'; run 'mesh-distill setup-worker --backend cuda' or set worker_python",
+            f"missing Python dependency '{missing}'; run 'mesh-distill setup-worker --backend cuda' "
+            f"to install into the managed venv (and point worker_python to it if customized), "
+            f"or install '{missing}' into the configured worker_python",
             file=sys.stderr,
         )
         return 3

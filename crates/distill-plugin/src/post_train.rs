@@ -7,6 +7,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use distill_core::{
@@ -24,6 +25,7 @@ use crate::eval_client::{
     EvalClientError, GradeEndpointOptions, evaluate_verified_candidate_endpoint, write_eval_report,
 };
 use crate::paths::{default_promoted_slot_dir, resolve_mesh_llm_bin};
+use crate::worker_proc::probe_worker_start_marker;
 
 const DEFAULT_EXPORT_STEP_TIMEOUT: Duration = Duration::from_mins(30);
 const AUTO_SERVE_READY_TIMEOUT: Duration = Duration::from_mins(2);
@@ -286,10 +288,16 @@ fn enter_claimed_phase<'a>(
     phase: JobPhase,
     detail: &str,
     cancel_flag: &AtomicBool,
+    preempt_flag: &AtomicBool,
 ) -> Result<&'a str, PostTrainOutcome> {
     let Some(tok) = claim_token else {
         return Err(PostTrainOutcome::Superseded);
     };
+    if preempt_flag.load(Ordering::Relaxed) {
+        return Err(PostTrainOutcome::Preempted {
+            detail: "preempted post-training pipeline for incoming local inference".to_string(),
+        });
+    }
     if cancel_flag.load(Ordering::Relaxed) {
         let _ = store.transition_for_claim(
             job_id,
@@ -319,10 +327,16 @@ fn run_quantize_stage(
     spec: &JobSpec,
     quant_spec: &PostTrainQuantizeSpec,
     cancel_flag: &AtomicBool,
+    preempt_flag: &AtomicBool,
 ) -> Result<(ExportPlan, ArtifactManifest), PostTrainOutcome> {
     let plan = build_job_export_plan(job_id, spec, quant_spec);
     match execute_quantize_plan_cancellable(&plan, DEFAULT_EXPORT_STEP_TIMEOUT, cancel_flag) {
         Ok(manifest) => Ok((plan, manifest)),
+        Err(ExportError::Cancelled { .. }) if preempt_flag.load(Ordering::Relaxed) => {
+            Err(PostTrainOutcome::Preempted {
+                detail: "preempted GGUF export for incoming local inference".to_string(),
+            })
+        }
         Err(ExportError::Cancelled { .. }) => Err(PostTrainOutcome::Superseded),
         Err(err) => Err(PostTrainOutcome::Failed {
             detail: format!("GGUF quantization failed: {err}"),
@@ -330,53 +344,113 @@ fn run_quantize_stage(
     }
 }
 
+fn terminate_ephemeral_child(child_lock: &Mutex<Child>) {
+    let mut child = child_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    let pid = child.id();
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    if let Ok(pgid) = libc::pid_t::try_from(pid)
+        && pgid > 1
+    {
+        // SAFETY: child was spawned with `process_group(0)`, so `-pgid` signals its isolated group.
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGTERM);
+        }
+        let grace_end = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < grace_end {
+            if child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: child was spawned with `process_group(0)`, so `-pgid` signals its isolated group.
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 struct EphemeralEvalServerGuard {
-    child: Child,
+    child: Arc<Mutex<Child>>,
+    done: Arc<AtomicBool>,
+    stopper: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EphemeralEvalServerGuard {
+    fn new(child: Child, stop_flag: &Arc<AtomicBool>, preempt_flag: &Arc<AtomicBool>) -> Self {
+        let child = Arc::new(Mutex::new(child));
+        let done = Arc::new(AtomicBool::new(false));
+        let child_bg = Arc::clone(&child);
+        let done_bg = Arc::clone(&done);
+        let stop_bg = Arc::clone(stop_flag);
+        let preempt_bg = Arc::clone(preempt_flag);
+        // Stop the ephemeral server independently of any blocked HTTP call so preemption
+        // frees VRAM immediately and aborts the in-flight request via socket close.
+        let stopper = std::thread::Builder::new()
+            .name("mesh-distill-eval-stopper".to_string())
+            .spawn(move || {
+                while !done_bg.load(Ordering::Relaxed) {
+                    if preempt_bg.load(Ordering::Relaxed) || stop_bg.load(Ordering::Relaxed) {
+                        terminate_ephemeral_child(&child_bg);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            })
+            .ok();
+        Self {
+            child,
+            done,
+            stopper,
+        }
+    }
+
+    fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .try_wait()
+    }
 }
 
 impl Drop for EphemeralEvalServerGuard {
     fn drop(&mut self) {
-        let pid = self.child.id();
-        #[cfg(windows)]
-        {
-            let _ = Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.stopper.take() {
+            let _ = handle.join();
         }
-        #[cfg(unix)]
-        if let Ok(pgid) = libc::pid_t::try_from(pid)
-            && pgid > 1
-        {
-            // SAFETY: child was spawned with `process_group(0)`, so `-pgid` signals its isolated group.
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGTERM);
-            }
-            let grace_end = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < grace_end {
-                if self.child.try_wait().ok().flatten().is_some() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            // SAFETY: child was spawned with `process_group(0)`, so `-pgid` signals its isolated group.
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate_ephemeral_child(&self.child);
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ephemeral server spawn binds store claim, host binary, candidate path, log path, and stop/preempt flags"
+)]
 fn spawn_ephemeral_eval_server(
+    store: &JobStore,
+    job_id: &JobId,
+    active_tok: &str,
     mesh_llm_bin: &str,
     gguf_path: &Path,
     log_path: &Path,
-    stop_flag: &AtomicBool,
-    preempt_flag: &AtomicBool,
+    stop_flag: &Arc<AtomicBool>,
+    preempt_flag: &Arc<AtomicBool>,
 ) -> Result<(EphemeralEvalServerGuard, String), PostTrainOutcome> {
     let canon_gguf = fs::canonicalize(gguf_path).map_err(|err| PostTrainOutcome::Failed {
         detail: format!(
@@ -440,10 +514,26 @@ fn spawn_ephemeral_eval_server(
     let child = cmd.spawn().map_err(|err| PostTrainOutcome::Failed {
         detail: format!("failed spawning ephemeral `{mesh_llm_bin} serve`: {err}"),
     })?;
-    let mut guard = EphemeralEvalServerGuard { child };
+    let pid = child.id();
+    let guard = EphemeralEvalServerGuard::new(child, stop_flag, preempt_flag);
+    if let Err(JobError::NotStartable { .. }) = store.register_worker_for_claim(
+        job_id,
+        active_tok,
+        Some(pid),
+        probe_worker_start_marker(pid),
+    ) {
+        return Err(if preempt_flag.load(Ordering::Relaxed) {
+            PostTrainOutcome::Preempted {
+                detail: "preempted ephemeral GGUF evaluation server for incoming local inference"
+                    .to_string(),
+            }
+        } else {
+            PostTrainOutcome::Superseded
+        });
+    }
     let base_url = format!("http://127.0.0.1:{port}/v1");
     wait_for_ephemeral_eval_ready(
-        &mut guard,
+        &guard,
         mesh_llm_bin,
         &base_url,
         log_path,
@@ -454,7 +544,7 @@ fn spawn_ephemeral_eval_server(
 }
 
 fn wait_for_ephemeral_eval_ready(
-    guard: &mut EphemeralEvalServerGuard,
+    guard: &EphemeralEvalServerGuard,
     mesh_llm_bin: &str,
     base_url: &str,
     log_path: &Path,
@@ -480,7 +570,7 @@ fn wait_for_ephemeral_eval_ready(
         if stop_flag.load(Ordering::Relaxed) {
             return Err(PostTrainOutcome::Superseded);
         }
-        if let Ok(Some(status)) = guard.child.try_wait() {
+        if let Ok(Some(status)) = guard.try_wait() {
             return Err(PostTrainOutcome::Failed {
                 detail: format!(
                     "ephemeral `{mesh_llm_bin} serve` exited early with {status} (see {})",
@@ -515,16 +605,18 @@ fn wait_for_ephemeral_eval_ready(
     reason = "evaluation stage coordinates job spec, promotion config, export plan, host binary, and stop/preempt flags"
 )]
 fn obtain_tuned_eval_report(
+    store: &JobStore,
     job_id: &JobId,
+    active_tok: &str,
     spec: &JobSpec,
     prom: &PostTrainPromoteSpec,
     plan: &ExportPlan,
     manifest_sha: &str,
     default_mesh_llm_bin: &str,
-    cancel_flag: &AtomicBool,
-    preempt_flag: &AtomicBool,
+    cancel_flag: &Arc<AtomicBool>,
+    preempt_flag: &Arc<AtomicBool>,
 ) -> Result<EvalReport, PostTrainOutcome> {
-    let (_ephemeral_guard, resolved_live_url) = if prom.auto_serve {
+    let (ephemeral_guard, resolved_live_url) = if prom.auto_serve {
         let mesh_bin = prom.mesh_llm_bin.as_deref().map_or_else(
             || resolve_mesh_llm_bin(default_mesh_llm_bin),
             |p| p.display().to_string(),
@@ -534,6 +626,9 @@ fn obtain_tuned_eval_report(
             .join("export")
             .join(format!("eval-server-{job_id}.log"));
         let (guard, url) = spawn_ephemeral_eval_server(
+            store,
+            job_id,
+            active_tok,
             &mesh_bin,
             &plan.quant_gguf,
             &server_log,
@@ -576,18 +671,28 @@ fn obtain_tuned_eval_report(
             manifest_sha,
             cancel_flag,
         )
-        .map_err(|err| match err {
-            EvalClientError::Cancelled if preempt_flag.load(Ordering::Relaxed) => {
+        .map_err(|err| {
+            // Killing the ephemeral server on preemption/cancel aborts any in-flight HTTP call
+            // with a transport error, so inspect the flags before matching EvalClientError.
+            if preempt_flag.load(Ordering::Relaxed) {
                 PostTrainOutcome::Preempted {
                     detail: "preempted ephemeral GGUF evaluation for incoming local inference"
                         .to_string(),
                 }
+            } else if cancel_flag.load(Ordering::Relaxed)
+                || matches!(err, EvalClientError::Cancelled)
+            {
+                PostTrainOutcome::Superseded
+            } else {
+                PostTrainOutcome::Failed {
+                    detail: format!("live endpoint evaluation failed: {err}"),
+                }
             }
-            EvalClientError::Cancelled => PostTrainOutcome::Superseded,
-            other => PostTrainOutcome::Failed {
-                detail: format!("live endpoint evaluation failed: {other}"),
-            },
         })?;
+        drop(ephemeral_guard);
+        if prom.auto_serve {
+            let _ = store.register_worker_for_claim(job_id, active_tok, None, None);
+        }
         let report_out = spec
             .output_dir
             .join("export")
@@ -619,8 +724,8 @@ fn run_promote_stage(
     plan: &ExportPlan,
     manifest: &ArtifactManifest,
     default_mesh_llm_bin: &str,
-    cancel_flag: &AtomicBool,
-    preempt_flag: &AtomicBool,
+    cancel_flag: &Arc<AtomicBool>,
+    preempt_flag: &Arc<AtomicBool>,
 ) -> PostTrainOutcome {
     let Some(manifest_sha) = manifest.quant_gguf_sha256.as_deref() else {
         return PostTrainOutcome::Failed {
@@ -632,7 +737,9 @@ fn run_promote_stage(
         Err(detail) => return PostTrainOutcome::Failed { detail },
     };
     let tuned_rep = match obtain_tuned_eval_report(
+        store,
         job_id,
+        active_tok,
         spec,
         prom,
         plan,
@@ -734,8 +841,8 @@ pub(crate) fn execute_post_train<F>(
     spec: &JobSpec,
     pipeline: &PostTrainPipeline,
     default_mesh_llm_bin: &str,
-    cancel_flag: &AtomicBool,
-    preempt_flag: &AtomicBool,
+    cancel_flag: &Arc<AtomicBool>,
+    preempt_flag: &Arc<AtomicBool>,
     on_phase_entered: F,
 ) -> PostTrainOutcome
 where
@@ -755,6 +862,7 @@ where
         JobPhase::ExportingGguf,
         "converting and quantizing fused SafeTensors to GGUF",
         cancel_flag,
+        preempt_flag,
     );
     on_phase_entered();
     let active_tok = match enter_res {
@@ -762,10 +870,11 @@ where
         Err(outcome) => return outcome,
     };
 
-    let (plan, manifest) = match run_quantize_stage(job_id, spec, quant_spec, cancel_flag) {
-        Ok(pair) => pair,
-        Err(outcome) => return outcome,
-    };
+    let (plan, manifest) =
+        match run_quantize_stage(job_id, spec, quant_spec, cancel_flag, preempt_flag) {
+            Ok(pair) => pair,
+            Err(outcome) => return outcome,
+        };
 
     let Some(prom_spec) = &pipeline.promote else {
         return PostTrainOutcome::Completed {
@@ -780,6 +889,7 @@ where
         JobPhase::EvaluatingGate,
         "evaluating #2575 Go/No-Go gate on candidate GGUF",
         cancel_flag,
+        preempt_flag,
     ) {
         return outcome;
     }

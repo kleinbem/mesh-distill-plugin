@@ -132,14 +132,9 @@ pub fn build_setup_worker_plan(opts: &SetupWorkerOptions, uv_available: bool) ->
         |p| p.display().to_string(),
     );
 
-    let (installer, commands) = if uv_available {
-        let mut create_cmd = vec!["uv".to_string(), "venv".to_string()];
-        if opts.base_python.is_some() {
-            create_cmd.push("--python".to_string());
-            create_cmd.push(base_py);
-        }
-        create_cmd.push(venv_dir.display().to_string());
+    let venv_exists = venv_python.is_file() && venv_dir.join("pyvenv.cfg").is_file();
 
+    let (installer, commands) = if uv_available {
         let mut install_cmd = vec![
             "uv".to_string(),
             "pip".to_string(),
@@ -156,14 +151,18 @@ pub fn build_setup_worker_plan(opts: &SetupWorkerOptions, uv_available: bool) ->
             install_cmd.push(index.trim().to_string());
         }
         install_cmd.extend(packages.iter().cloned());
-        ("uv".to_string(), vec![create_cmd, install_cmd])
+        if venv_exists {
+            ("uv".to_string(), vec![install_cmd])
+        } else {
+            let mut create_cmd = vec!["uv".to_string(), "venv".to_string()];
+            if opts.base_python.is_some() {
+                create_cmd.push("--python".to_string());
+                create_cmd.push(base_py);
+            }
+            create_cmd.push(venv_dir.display().to_string());
+            ("uv".to_string(), vec![create_cmd, install_cmd])
+        }
     } else {
-        let create_cmd = vec![
-            base_py,
-            "-m".to_string(),
-            "venv".to_string(),
-            venv_dir.display().to_string(),
-        ];
         let mut install_cmd = vec![
             venv_python.display().to_string(),
             "-m".to_string(),
@@ -180,7 +179,17 @@ pub fn build_setup_worker_plan(opts: &SetupWorkerOptions, uv_available: bool) ->
             install_cmd.push(index.trim().to_string());
         }
         install_cmd.extend(packages.iter().cloned());
-        ("venv+pip".to_string(), vec![create_cmd, install_cmd])
+        if venv_exists {
+            ("venv+pip".to_string(), vec![install_cmd])
+        } else {
+            let create_cmd = vec![
+                base_py,
+                "-m".to_string(),
+                "venv".to_string(),
+                venv_dir.display().to_string(),
+            ];
+            ("venv+pip".to_string(), vec![create_cmd, install_cmd])
+        }
     };
 
     SetupWorkerPlan {
@@ -282,5 +291,31 @@ mod tests {
         assert_eq!(mlx_pip.installer, "venv+pip");
         assert_eq!(mlx_pip.commands[0][0], "/opt/bin/python3");
         assert!(mlx_pip.packages.iter().any(|p| p.starts_with("mlx-lm>=")));
+    }
+
+    #[test]
+    fn setup_worker_plan_reuses_existing_valid_venv() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let venv = dir.path().join("existing-venv");
+        let py = managed_venv_python(&venv);
+        std::fs::create_dir_all(py.parent().expect("bin dir")).expect("mkdir");
+        std::fs::write(&py, b"stub").expect("write py");
+        std::fs::write(venv.join("pyvenv.cfg"), b"home = /usr/bin\n").expect("write cfg");
+
+        let opts = SetupWorkerOptions {
+            backend: SetupBackend::Cuda,
+            venv_dir: Some(venv),
+            base_python: None,
+            torch_index_url: None,
+            dry_run: true,
+        };
+        let uv_plan = build_setup_worker_plan(&opts, true);
+        assert_eq!(uv_plan.commands.len(), 1);
+        assert_eq!(uv_plan.commands[0][0], "uv");
+        assert_eq!(uv_plan.commands[0][1], "pip");
+
+        let pip_plan = build_setup_worker_plan(&opts, false);
+        assert_eq!(pip_plan.commands.len(), 1);
+        assert_eq!(pip_plan.commands[0][0], py.display().to_string());
     }
 }

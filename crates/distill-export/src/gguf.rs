@@ -979,6 +979,24 @@ fn write_bytes_atomic(
     Ok(())
 }
 
+fn lock_slot_dir(slot_dir: &Path) -> Result<File, ExportError> {
+    let lock_path = slot_dir.join(".slot.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|source| ExportError::Io {
+            path: lock_path.display().to_string(),
+            source,
+        })?;
+    lock_file.lock().map_err(|source| ExportError::Io {
+        path: lock_path.display().to_string(),
+        source,
+    })?;
+    Ok(lock_file)
+}
+
 fn write_slot_atomic(
     slot_dir: &Path,
     active_json_path: &Path,
@@ -1043,6 +1061,7 @@ pub fn promote_verified_if_go(
         path: slot_dir.display().to_string(),
         source,
     })?;
+    let _slot_lock = lock_slot_dir(slot_dir)?;
 
     let active_json_path = slot_dir.join("active.json");
     let previous = if active_json_path.is_file() {
@@ -1087,6 +1106,16 @@ pub fn promote_verified_if_go(
 pub fn rollback_promotion(slot_dir: impl AsRef<Path>) -> Result<PromotedSlot, ExportError> {
     let slot_dir = slot_dir.as_ref();
     let active_json_path = slot_dir.join("active.json");
+    if !active_json_path.is_file() {
+        return Err(ExportError::Io {
+            path: active_json_path.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "active.json not found in slot directory",
+            ),
+        });
+    }
+    let _slot_lock = lock_slot_dir(slot_dir)?;
     let raw = fs::read_to_string(&active_json_path).map_err(|source| ExportError::Io {
         path: active_json_path.display().to_string(),
         source,

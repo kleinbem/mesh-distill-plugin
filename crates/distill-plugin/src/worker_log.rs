@@ -37,9 +37,9 @@ pub fn open_worker_log(output_dir: &Path, job_id: &JobId) -> std::io::Result<(Fi
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let _ = writeln!(file, "=== job {job_id} worker run (unix={now}) ===");
-    let _ = file.flush();
-    let start_offset = file.metadata().map_or(0, |m| m.len());
+    writeln!(file, "=== job {job_id} worker run (unix={now}) ===")?;
+    file.flush()?;
+    let start_offset = file.metadata()?.len();
     Ok((file, log_path, start_offset))
 }
 

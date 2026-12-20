@@ -14,6 +14,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -248,6 +249,32 @@ def build_mlx_lora_config(
     return cfg
 
 
+_MISSING_MODULE_RE = re.compile(
+    r"ModuleNotFoundError:\s+No module named ['\"]([^'\"]+)['\"]"
+)
+
+
+def _run_mlx_subprocess(cmd: list[str]) -> int:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    missing_mod: str | None = None
+    assert proc.stderr is not None
+    for line in proc.stderr:
+        sys.stderr.write(line)
+        sys.stderr.flush()
+        match = _MISSING_MODULE_RE.search(line)
+        if match is not None:
+            missing_mod = match.group(1)
+    rc = proc.wait()
+    if rc != 0 and missing_mod is not None:
+        raise ModuleNotFoundError(f"No module named '{missing_mod}'", name=missing_mod)
+    return rc
+
+
 def _mlx_module_cmd(subcommand: str) -> list[str]:
     if importlib.util.find_spec(f"mlx_lm.{subcommand}") is not None:
         return [sys.executable, "-m", f"mlx_lm.{subcommand}"]
@@ -256,7 +283,7 @@ def _mlx_module_cmd(subcommand: str) -> list[str]:
 
 def run_mlx_lora(config_path: Path) -> int:
     cmd = [*_mlx_module_cmd("lora"), "--config", str(config_path)]
-    return subprocess.run(cmd, check=False, stdin=subprocess.DEVNULL).returncode
+    return _run_mlx_subprocess(cmd)
 
 
 def run_mlx_fuse(base_model: str, adapter_dir: Path, fused_dir: Path) -> int:
@@ -273,7 +300,7 @@ def run_mlx_fuse(base_model: str, adapter_dir: Path, fused_dir: Path) -> int:
         str(fused_dir),
         "--de-quantize",
     ]
-    return subprocess.run(cmd, check=False, stdin=subprocess.DEVNULL).returncode
+    return _run_mlx_subprocess(cmd)
 
 
 def _ensure_compat_adapter_filenames(adapter_dir: Path) -> None:
@@ -456,7 +483,9 @@ def main() -> int:
     except ModuleNotFoundError as exc:
         missing = exc.name or str(exc)
         print(
-            f"missing Python dependency '{missing}'; run 'mesh-distill setup-worker --backend mlx' or set worker_python",
+            f"missing Python dependency '{missing}'; run 'mesh-distill setup-worker --backend mlx' "
+            f"to install into the managed venv (and point worker_python to it if customized), "
+            f"or install '{missing}' into the configured worker_python",
             file=sys.stderr,
         )
         return 3

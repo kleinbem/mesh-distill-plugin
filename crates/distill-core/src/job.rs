@@ -1127,8 +1127,10 @@ impl JobStore {
     ) -> Result<JobRecord, JobError> {
         let _locks = self.acquire_locks()?;
         let mut record = self.load(id)?;
-        if record.phase != JobPhase::RunningSft
-            || record.cancel_requested
+        if !matches!(
+            record.phase,
+            JobPhase::RunningSft | JobPhase::EvaluatingGate
+        ) || record.cancel_requested
             || record.claim_token.as_deref() != Some(claim_token)
         {
             let effective_phase = if record.cancel_requested {
