@@ -310,9 +310,37 @@ async fn write_failing_baseline_report(tasks_path: &Path, out_path: &Path) -> Re
             };
             tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = [0_u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                // Drain full HTTP headers + Content-Length body before responding and closing;
+                // on Windows, closing a socket with unread request bytes triggers TCP RST (10053).
+                let mut raw = Vec::with_capacity(4096);
+                let mut tmp = [0_u8; 1024];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if expected_total.is_none()
+                        && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(hdr_end + 4 + content_len);
+                    }
+                    if expected_total.is_some_and(|need| raw.len() >= need) {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
                 let ans = if req.contains("plain text") {
                     "A deterministic plain-text answer."
                 } else {
@@ -330,6 +358,7 @@ async fn write_failing_baseline_report(tasks_path: &Path, out_path: &Path) -> Re
                     body
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
             });
         }
     });
