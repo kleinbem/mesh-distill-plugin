@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-15
+          - windows-latest
+          - windows-11-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Ensure jq on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Get-Command jq -ErrorAction SilentlyContinue) {
+            jq --version
+            exit 0
+          }
+          if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
+            $asset = "jq-windows-arm64.exe"
+            $expected = "083b5377392bc57cf27052b6d20a2d927770683bca844632901ff38b4b7b0ac7"
+          } else {
+            $asset = "jq-windows-amd64.exe"
+            $expected = "a6fc67fedaf9128a3309a1e2ebb8b986aeccf70122ee46d2cb4849e423f0c627"
+          }
+          $binDir = Join-Path $env:RUNNER_TEMP "jq-bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $dest = Join-Path $binDir "jq.exe"
+          Invoke-WebRequest -Uri "https://github.com/jqlang/jq/releases/download/jq-1.8.2/$asset" -OutFile $dest
+          $actual = (Get-FileHash -Path $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "jq SHA-256 mismatch: expected $expected, got $actual"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build
+        run: cargo build --workspace --locked
+
+      - name: Verify version sync, source bounds, rustdoc, and benchmark suites
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo xtask check-versions
+          cargo xtask check-loc
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --locked
+          for suite in \
+            benchmarks/gate0/prompts/fleet_sql_tasks.jsonl \
+            benchmarks/gate0/prompts/jq_exec_tasks.jsonl \
+            benchmarks/gate0/prompts/exec_tasks.jsonl; do
+            cargo run --locked -p distill-plugin -- verify-suite --tasks "$suite"
+          done
+
+  python:
+    name: Python
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Ruff lint
+        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
+        with:
+          args: "check workers benchmarks/gate0/src benchmarks/gate0/tests"
+
+      - name: Ruff format
+        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
+        with:
+          args: "format --check workers benchmarks/gate0/src benchmarks/gate0/tests"
+
+      - name: Type check (Pyright & Mypy)
+        run: |
+          python -m pip install --disable-pip-version-check "benchmarks/gate0[typecheck]"
+          (cd benchmarks/gate0 && pyright && mypy src)
+          pyright workers
+
+      - name: Unit tests
+        run: PYTHONPATH=benchmarks/gate0/src python -m unittest discover -s benchmarks/gate0/tests -v
+
+  check:
+    name: check
+    needs: [rust, python]
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      RUST_RESULT: ${{ needs.rust.result }}
+      PYTHON_RESULT: ${{ needs.python.result }}
+    steps:
+      - name: Require all platform and language checks
+        run: test "$RUST_RESULT" = "success" && test "$PYTHON_RESULT" = "success"
