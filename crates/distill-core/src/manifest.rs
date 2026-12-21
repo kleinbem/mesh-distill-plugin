@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::capture::{PrepareOptions, PrepareStats, VerificationMode};
+use crate::redact::SecretPolicy;
 
 /// Compute lowercase hex SHA-256 of an in-memory byte slice.
 #[must_use]
@@ -115,6 +116,12 @@ pub struct PrepareFilters {
     pub min_score: u32,
     /// Whether verified `#3298` worker drafts were eligible to rescue unverified reducer finals.
     pub recover_verified_drafts: bool,
+    /// Credential/secret handling policy applied during preparation.
+    #[serde(default)]
+    pub secret_policy: SecretPolicy,
+    /// Whether email addresses were additionally scrubbed/checked during preparation.
+    #[serde(default)]
+    pub redact_emails: bool,
 }
 
 /// Sanitized output filenames inside [`PrepareManifest`].
@@ -167,6 +174,8 @@ impl PrepareManifest {
                 require_grade_pass,
                 min_score,
                 recover_verified_drafts: options.draft_recovery.is_enabled(),
+                secret_policy: options.secret_policy,
+                redact_emails: options.redact_emails,
             },
             stats,
             outputs: PrepareOutputs {

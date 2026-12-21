@@ -80,6 +80,9 @@ pub struct PreflightReport {
     pub jetson_tegra: bool,
     /// Instantaneous Jetson INA3221 board power draw in milliwatts.
     pub board_power_mw: Option<u64>,
+    /// Maximum detected GPU or Linux `SoC` thermal-zone temperature in degrees Celsius.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_temp_celsius: Option<u32>,
     /// Probed NVIDIA GPU devices.
     pub gpus: Vec<GpuDeviceInfo>,
     /// Detected `mesh-llm --version` banner.
@@ -262,6 +265,61 @@ fn read_channel_mw(dir: &Path, ch: u8) -> Option<u64> {
         .and_then(|s| s.trim().parse::<i64>().ok())
         .map(|i| u64::try_from(i.max(0)).unwrap_or(0))?;
     Some(mv.saturating_mul(ma) / 1_000)
+}
+
+fn parse_thermal_millidegrees(raw: &str) -> Option<u32> {
+    let val = raw.trim().parse::<i64>().ok()?;
+    let celsius = if val >= 1_000 { val / 1_000 } else { val };
+    (0..=150)
+        .contains(&celsius)
+        .then(|| u32::try_from(celsius).unwrap_or(0))
+}
+
+fn probe_linux_thermal_zones_max_celsius() -> Option<u32> {
+    let base = Path::new("/sys/class/thermal");
+    let entries = fs::read_dir(base).ok()?;
+    let mut best: Option<u32> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("thermal_zone") {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(entry.path().join("temp"))
+            && let Some(c) = parse_thermal_millidegrees(&raw)
+        {
+            best = Some(best.map_or(c, |prev| prev.max(c)));
+        }
+    }
+    best
+}
+
+fn probe_nvidia_gpu_max_temp_celsius() -> Option<u32> {
+    let stdout = run_probe_stdout(
+        "nvidia-smi",
+        &[
+            "--query-gpu=temperature.gpu",
+            "--format=csv,noheader,nounits",
+        ],
+    )?;
+    stdout
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .filter(|&c| c <= 150)
+        .max()
+}
+
+/// Probe the maximum live GPU or Linux thermal-zone temperature in degrees Celsius.
+#[must_use]
+pub fn probe_max_temp_celsius() -> Option<u32> {
+    match (
+        probe_nvidia_gpu_max_temp_celsius(),
+        probe_linux_thermal_zones_max_celsius(),
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 fn probe_jetson_ina3221_mw() -> Option<u64> {
@@ -595,6 +653,7 @@ pub fn run_preflight(mesh_llm_bin: &str, worker_python: &str) -> PreflightReport
     } else {
         None
     };
+    let max_temp_celsius = probe_max_temp_celsius();
     let mut gpus = probe_nvidia_gpus(jetson_tegra, mem_total_mib, mem_available_mib);
     let apple_silicon = std::env::consts::OS == "macos" && std::env::consts::ARCH == "aarch64";
     if gpus.is_empty() {
@@ -610,6 +669,7 @@ pub fn run_preflight(mesh_llm_bin: &str, worker_python: &str) -> PreflightReport
         swap_free_mib,
         jetson_tegra,
         board_power_mw,
+        max_temp_celsius,
         gpus,
         mesh_llm_version: cmd_first_line(&resolved_mesh, &["--version"]),
         jq_version: cmd_first_line("jq", &["--version"]),
@@ -693,5 +753,14 @@ mod tests {
         let unknown = evaluate_auto_serve_memory_budget(2500 * 1024 * 1024, 4096, None, true)
             .expect("unknown availability must pass");
         assert!(unknown.available_mib.is_none());
+    }
+
+    #[test]
+    fn thermal_millidegrees_parser_handles_millidegrees_degrees_and_bounds() {
+        assert_eq!(parse_thermal_millidegrees("48500\n"), Some(48));
+        assert_eq!(parse_thermal_millidegrees("62"), Some(62));
+        assert_eq!(parse_thermal_millidegrees("-1000"), None);
+        assert_eq!(parse_thermal_millidegrees("250000"), None);
+        assert_eq!(parse_thermal_millidegrees("not-a-number"), None);
     }
 }

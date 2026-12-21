@@ -340,6 +340,7 @@ fn prepare_open_traffic_dataset_rescues_verified_drafts_mines_dpo_and_blocks_hol
         min_drafts: 2,
         verification: VerificationMode::RequireScore { min_score: 100 },
         draft_recovery: DraftRecovery::RecoverVerified,
+        ..PrepareOptions::default()
     };
     let manifest = prepare_open_traffic_dataset(
         &[capture_path],

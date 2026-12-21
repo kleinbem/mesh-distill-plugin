@@ -1139,3 +1139,89 @@ pub fn rollback_promotion(slot_dir: impl AsRef<Path>) -> Result<PromotedSlot, Ex
     write_slot_atomic(slot_dir, &active_json_path, &restored)?;
     Ok(restored)
 }
+
+/// Inspection snapshot of a promotion slot directory (`active.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotedSlotStatus {
+    /// Promotion slot directory inspected.
+    pub slot_dir: PathBuf,
+    /// Whether `active.json` exists and points to a promoted GGUF.
+    pub has_active: bool,
+    /// Active promoted GGUF path, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_gguf: Option<PathBuf>,
+    /// Recorded SHA-256 of `active_gguf`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sha256: Option<String>,
+    /// Whether `active_gguf` currently exists on disk as a regular file.
+    pub active_file_exists: bool,
+    /// Size of `active_gguf` in bytes when present on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_file_bytes: Option<u64>,
+    /// `Some(true)`/`Some(false)` when whole-file SHA-256 verification was requested; `None` when skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sha256_verified: Option<bool>,
+    /// Recorded rollback target path, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_gguf: Option<PathBuf>,
+    /// Whether a rollback target is recorded and currently exists on disk.
+    pub rollback_available: bool,
+}
+
+/// Inspect `slot_dir/active.json` (optionally verifying whole-file SHA-256 of `active_gguf`).
+///
+/// # Errors
+///
+/// Returns [`ExportError`] if `active.json` exists but cannot be read or parsed.
+pub fn inspect_promoted_slot(
+    slot_dir: impl AsRef<Path>,
+    verify_sha256: bool,
+) -> Result<PromotedSlotStatus, ExportError> {
+    let slot_dir = slot_dir.as_ref();
+    let active_json_path = slot_dir.join("active.json");
+    if !active_json_path.exists() {
+        return Ok(PromotedSlotStatus {
+            slot_dir: slot_dir.to_path_buf(),
+            has_active: false,
+            active_gguf: None,
+            active_sha256: None,
+            active_file_exists: false,
+            active_file_bytes: None,
+            active_sha256_verified: None,
+            previous_gguf: None,
+            rollback_available: false,
+        });
+    }
+    let raw = fs::read_to_string(&active_json_path).map_err(|source| ExportError::Io {
+        path: active_json_path.display().to_string(),
+        source,
+    })?;
+    let slot: PromotedSlot = serde_json::from_str(&raw)?;
+    let meta = fs::metadata(&slot.active_gguf).ok();
+    let active_file_exists = meta.as_ref().is_some_and(fs::Metadata::is_file);
+    let active_file_bytes = meta.filter(fs::Metadata::is_file).map(|m| m.len());
+    let active_sha256_verified = if verify_sha256 {
+        Some(
+            active_file_exists
+                && sha256_file(&slot.active_gguf)
+                    .is_ok_and(|actual| actual.eq_ignore_ascii_case(&slot.active_sha256)),
+        )
+    } else {
+        None
+    };
+    let rollback_available = slot
+        .previous_gguf
+        .as_ref()
+        .is_some_and(|p| fs::metadata(p).is_ok_and(|m| m.is_file()));
+    Ok(PromotedSlotStatus {
+        slot_dir: slot_dir.to_path_buf(),
+        has_active: true,
+        active_gguf: Some(slot.active_gguf),
+        active_sha256: Some(slot.active_sha256),
+        active_file_exists,
+        active_file_bytes,
+        active_sha256_verified,
+        previous_gguf: slot.previous_gguf,
+        rollback_available,
+    })
+}

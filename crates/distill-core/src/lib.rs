@@ -3,6 +3,7 @@
 mod capture;
 mod job;
 mod manifest;
+mod redact;
 mod schema;
 
 pub use capture::{
@@ -17,6 +18,10 @@ pub use job::{
 pub use manifest::{
     BundleManifest, PrepareFilters, PrepareManifest, PrepareOutputs, hash_directory, sha256_bytes,
     sha256_file,
+};
+pub use redact::{
+    CaptureInspection, CapturePruneSummary, SecretPolicy, inspect_capture_file,
+    messages_have_secrets, prune_capture_file, redact_messages, redact_text, text_has_secrets,
 };
 pub use schema::{
     CLI_SYSTEM_PROMPT, CONTROL_SYSTEM_PROMPT, ChatMessage, CliCategory, CliTool,

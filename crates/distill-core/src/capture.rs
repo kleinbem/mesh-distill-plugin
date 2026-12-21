@@ -10,6 +10,9 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::manifest::PrepareManifest;
+use crate::redact::{
+    SecretPolicy, messages_have_secrets, redact_messages, redact_text, text_has_secrets,
+};
 use crate::schema::{
     ChatMessage, ParseJsonOutcome, SchemaError, Task, TaskSpec, index_tasks_by_prompt, load_tasks,
     normalize_outer_thinking, normalize_prompt, parse_strict_json_object, strip_outer_thinking,
@@ -100,6 +103,12 @@ pub struct PrepareOptions {
     pub verification: VerificationMode,
     /// `#3298` worker-draft recovery policy.
     pub draft_recovery: DraftRecovery,
+    /// Credential/secret handling policy applied to prepared SFT and DPO outputs (`Redact` by default).
+    #[serde(default)]
+    pub secret_policy: SecretPolicy,
+    /// Also scrub or drop email addresses in addition to credentials/secrets.
+    #[serde(default)]
+    pub redact_emails: bool,
 }
 
 impl Default for PrepareOptions {
@@ -108,6 +117,8 @@ impl Default for PrepareOptions {
             min_drafts: 1,
             verification: VerificationMode::default(),
             draft_recovery: DraftRecovery::Disabled,
+            secret_policy: SecretPolicy::Redact,
+            redact_emails: false,
         }
     }
 }
@@ -145,6 +156,12 @@ pub struct PrepareStats {
     pub kept_recovered_drafts: usize,
     /// Total `#3298` worker-draft preference pairs written to `train_dpo.jsonl`.
     pub kept_dpo_pairs: usize,
+    /// Turns skipped because they contained secrets under `SecretPolicy::Drop`.
+    #[serde(default)]
+    pub skipped_secret_turns: usize,
+    /// Kept turns that had one or more secrets/emails scrubbed under `SecretPolicy::Redact`.
+    #[serde(default)]
+    pub redacted_turns: usize,
 }
 
 /// One chat-format SFT row (`train_sft.jsonl`).
@@ -484,11 +501,47 @@ impl PrepAccumulator {
     fn store_or_upgrade(
         &mut self,
         norm: String,
-        new_sft: PreparedSftRow,
-        new_meta: PreparedProvenanceRow,
-        dpo_pair: Option<PreparedDpoRow>,
+        mut new_sft: PreparedSftRow,
+        mut new_meta: PreparedProvenanceRow,
+        mut dpo_pair: Option<PreparedDpoRow>,
+        options: &PrepareOptions,
         stats: &mut PrepareStats,
     ) {
+        match options.secret_policy {
+            SecretPolicy::Off => {}
+            SecretPolicy::Drop => {
+                let sft_secret = messages_have_secrets(&new_sft.messages, options.redact_emails);
+                let dpo_secret = dpo_pair.as_ref().is_some_and(|d| {
+                    messages_have_secrets(&d.prompt_messages, options.redact_emails)
+                        || text_has_secrets(&d.chosen, options.redact_emails)
+                        || text_has_secrets(&d.rejected, options.redact_emails)
+                });
+                if sft_secret || dpo_secret {
+                    stats.skipped_secret_turns += 1;
+                    return;
+                }
+            }
+            SecretPolicy::Redact => {
+                let mut hits = redact_messages(&mut new_sft.messages, options.redact_emails);
+                let _ = redact_messages(&mut new_meta.messages, options.redact_emails);
+                if let Some(dpo) = dpo_pair.as_mut() {
+                    hits += redact_messages(&mut dpo.prompt_messages, options.redact_emails);
+                    let (chosen, c_hits) = redact_text(&dpo.chosen, options.redact_emails);
+                    if c_hits > 0 {
+                        dpo.chosen = chosen;
+                        hits += c_hits;
+                    }
+                    let (rejected, r_hits) = redact_text(&dpo.rejected, options.redact_emails);
+                    if r_hits > 0 {
+                        dpo.rejected = rejected;
+                        hits += r_hits;
+                    }
+                }
+                if hits > 0 {
+                    stats.redacted_turns += 1;
+                }
+            }
+        }
         if let Some(&prev_idx) = self.seen_index.get(&norm) {
             stats.skipped_duplicate_prompt += 1;
             if let (Some(new_s), Some(prev_s)) = (
@@ -622,7 +675,7 @@ impl PrepAccumulator {
             sft_messages,
         );
 
-        self.store_or_upgrade(norm, new_sft, new_meta, dpo_pair, stats);
+        self.store_or_upgrade(norm, new_sft, new_meta, dpo_pair, options, stats);
     }
 }
 
@@ -1159,7 +1212,7 @@ impl PrepAccumulator {
         );
         new_meta.task_id = Some(synthetic_id);
         new_meta.split = Some("open_traffic".to_string());
-        self.store_or_upgrade(dedup_key, new_sft, new_meta, dpo_pair, stats);
+        self.store_or_upgrade(dedup_key, new_sft, new_meta, dpo_pair, options, stats);
     }
 }
 

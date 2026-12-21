@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use distill_core::{
-    DraftRecovery, JobId, JobSpec, PrepareOptions, Split, VerificationMode, prepare_dataset,
-    prepare_open_traffic_dataset,
+    DraftRecovery, JobId, JobPhase, JobSpec, PrepareOptions, SecretPolicy, Split, VerificationMode,
+    inspect_capture_file, prepare_dataset, prepare_open_traffic_dataset, prune_capture_file,
 };
 use distill_export::{
-    ExportBackend, build_export_plan, promote_verified_if_go, rollback_promotion,
+    ExportBackend, build_export_plan, inspect_promoted_slot, promote_verified_if_go,
+    rollback_promotion,
 };
 use distill_verify::{
     EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go,
@@ -36,10 +37,11 @@ use tokio::task::JoinHandle;
 
 use crate::cli::{DEFAULT_WORKER_PYTHON, DEFAULT_WORKER_SCRIPT, PluginArgs};
 use crate::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
-use crate::hw_probe::run_preflight;
+use crate::hw_probe::{probe_max_temp_celsius, run_preflight};
 use crate::paths::default_promoted_slot_dir;
 use crate::post_train::{PostTrainOptions, build_post_train_pipeline};
 use crate::supervisor::{PreemptPolicy, TrainerSupervisor};
+use crate::worker_log::read_job_logs;
 
 /// Crate version exposed in plugin server metadata.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -132,6 +134,49 @@ struct PrepareOpArgs {
     open_traffic: bool,
     #[serde(default)]
     holdout_tasks_path: Option<String>,
+    #[serde(default)]
+    secret_policy: Option<String>,
+    #[serde(default)]
+    redact_emails: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CaptureInspectOpArgs {
+    path: String,
+    #[serde(default)]
+    check_emails: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CapturePruneOpArgs {
+    path: String,
+    #[serde(default)]
+    max_age_days: Option<u64>,
+    #[serde(default)]
+    drop_secrets: bool,
+    #[serde(default)]
+    check_emails: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct SlotStatusOpArgs {
+    #[serde(default)]
+    slot_dir: Option<String>,
+    #[serde(default)]
+    no_verify_sha256: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct JobLogsOpArgs {
+    job_id: String,
+    #[serde(default = "default_log_lines")]
+    lines: usize,
+}
+
+const fn default_log_lines() -> usize {
+    100
 }
 
 const fn default_two() -> usize {
@@ -249,10 +294,8 @@ const fn default_timeout_secs() -> u64 {
     180
 }
 
-/// Build the Mesh-LLM v3 `PluginManifest` for `mesh-distill`.
-#[must_use]
-pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
-    let schema = config_schema(plugin_name)
+fn build_config_schema(plugin_name: &str) -> mesh_llm_plugin::PluginConfigSchemaBuilder {
+    config_schema(plugin_name)
         .setting(
             config_setting("jobs_dir", config_path())
                 .description(
@@ -284,7 +327,20 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
                     "Automatically resume Preempted training jobs once local inference stays idle for this many seconds (0 disables).",
                 )
                 .default_value(&json!(0)),
-        );
+        )
+        .setting(
+            config_setting("max_temp_celsius", config_integer())
+                .description(
+                    "Optional GPU/SoC thermal ceiling in degrees Celsius (0 disables, or 40..=110) before deferring training admission.",
+                )
+                .default_value(&json!(0)),
+        )
+}
+
+/// Build the Mesh-LLM v3 `PluginManifest` for `mesh-distill`.
+#[must_use]
+pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
+    let schema = build_config_schema(plugin_name);
 
     plugin_manifest()
         .item(capability("model-trainer.v1"))
@@ -302,7 +358,15 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
         ))
         .item(operation::<PrepareOpArgs>(
             "prepare",
-            "Ingest #3298 MESH_MOA_CAPTURE_PATH JSONL logs into verified, leak-free SFT and DPO datasets.",
+            "Ingest #3298 MESH_MOA_CAPTURE_PATH JSONL logs into verified, secret-scrubbed, leak-free SFT and DPO datasets.",
+        ))
+        .item(operation::<CaptureInspectOpArgs>(
+            "capture_inspect",
+            "Inspect turn counts, timestamps, and secret hits in a #3298 capture JSONL log.",
+        ))
+        .item(operation::<CapturePruneOpArgs>(
+            "capture_prune",
+            "Atomically prune old or secret-bearing turns from a #3298 capture JSONL log.",
         ))
         .item(operation::<PlanJobOpArgs>(
             "plan_job",
@@ -324,6 +388,10 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
             "cancel_job",
             "Immediately reap any running GPU worker process group for job_id and mark it Cancelled.",
         ))
+        .item(operation::<JobLogsOpArgs>(
+            "job_logs",
+            "Return bounded trailing lines of worker.log and eval-server-<job_id>.log for job_id.",
+        ))
         .item(operation::<CompareOpArgs>(
             "compare",
             "Evaluate Base vs. Tuned reports against pre-registered #2575 Go/No-Go gates.",
@@ -343,6 +411,10 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
         .item(operation::<RollbackOpArgs>(
             "rollback",
             "Atomically roll back slot_dir/active.json to the previous verified promoted GGUF.",
+        ))
+        .item(operation::<SlotStatusOpArgs>(
+            "slot_status",
+            "Inspect active promoted GGUF metadata, SHA-256 verification, and rollback availability.",
         ))
         .build()
 }
@@ -454,6 +526,69 @@ const STATUS_FRESH_FOR: Duration = Duration::from_secs(60);
 const STATUS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const STATUS_MIN_PUBLISH_GAP: Duration = Duration::from_millis(1_200);
 
+fn collect_status_telemetry(supervisor: &TrainerSupervisor) -> (Value, Option<Value>, Option<u32>) {
+    let mut counts = json!({
+        "planned": 0_usize,
+        "running": 0_usize,
+        "preempted": 0_usize,
+        "succeeded": 0_usize,
+        "rejected": 0_usize,
+        "failed": 0_usize,
+        "cancelled": 0_usize,
+    });
+    if let Ok(store) = supervisor.open_store()
+        && let Ok(jobs) = store.list()
+    {
+        let (
+            mut planned,
+            mut running,
+            mut preempted,
+            mut succeeded,
+            mut rejected,
+            mut failed,
+            mut cancelled,
+        ) = (
+            0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize,
+        );
+        for j in jobs {
+            match j.phase {
+                JobPhase::Planned => planned += 1,
+                JobPhase::RunningSft
+                | JobPhase::RunningDpo
+                | JobPhase::ExportingGguf
+                | JobPhase::EvaluatingGate => running += 1,
+                JobPhase::Preempted => preempted += 1,
+                JobPhase::Succeeded => succeeded += 1,
+                JobPhase::RejectedByGate => rejected += 1,
+                JobPhase::Failed => failed += 1,
+                JobPhase::Cancelled => cancelled += 1,
+            }
+        }
+        counts = json!({
+            "planned": planned,
+            "running": running,
+            "preempted": preempted,
+            "succeeded": succeeded,
+            "rejected": rejected,
+            "failed": failed,
+            "cancelled": cancelled,
+        });
+    }
+    let slot_summary = inspect_promoted_slot(default_promoted_slot_dir(), false)
+        .ok()
+        .filter(|s| s.has_active)
+        .map(|s| {
+            json!({
+                "active_gguf": s.active_gguf,
+                "active_sha256": s.active_sha256,
+                "active_file_exists": s.active_file_exists,
+                "rollback_available": s.rollback_available,
+            })
+        });
+    let temp_c = probe_max_temp_celsius();
+    (counts, slot_summary, temp_c)
+}
+
 fn spawn_status_publisher(
     mut context: PluginContext<'static>,
     supervisor: TrainerSupervisor,
@@ -487,6 +622,11 @@ fn spawn_status_publisher(
             notified.as_mut().enable();
 
             let st = supervisor.status().await;
+            let sup_for_snap = supervisor.clone();
+            let (job_counts, promoted_slot, board_temp_celsius) =
+                tokio::task::spawn_blocking(move || collect_status_telemetry(&sup_for_snap))
+                    .await
+                    .unwrap_or_else(|_| (json!({}), None, None));
             let payload = json!({
                 "version": VERSION,
                 "observation_state": st.observation_state,
@@ -498,6 +638,10 @@ fn spawn_status_publisher(
                 "active_worker_pid": st.active_worker_pid,
                 "preemptions_total": st.preemptions_total,
                 "auto_resume_idle_secs": st.auto_resume_idle_secs,
+                "max_temp_celsius": st.max_temp_celsius,
+                "board_temp_celsius": board_temp_celsius,
+                "job_counts": job_counts,
+                "promoted_slot": promoted_slot,
             });
             if let Err(err) = context.publish_status(&payload, STATUS_FRESH_FOR).await {
                 tracing::debug!("plugin_status.v1 publish skipped: {err}");
@@ -617,6 +761,10 @@ fn register_prepare_op(router: &mut OperationRouter) {
                     }
                 }
 
+                let secret_policy = match args.secret_policy.as_deref() {
+                    Some(raw) => SecretPolicy::from_str(raw).map_err(PluginError::invalid_params)?,
+                    None => SecretPolicy::Redact,
+                };
                 let manifest = tokio::task::spawn_blocking(move || {
                     let opts = PrepareOptions {
                         min_drafts: args.min_drafts,
@@ -628,6 +776,8 @@ fn register_prepare_op(router: &mut OperationRouter) {
                         } else {
                             DraftRecovery::Disabled
                         },
+                        secret_policy,
+                        redact_emails: args.redact_emails,
                     };
                     if args.open_traffic {
                         prepare_open_traffic_dataset(
@@ -837,9 +987,35 @@ fn register_run_and_cancel_job_ops(router: &mut OperationRouter, supervisor: Tra
     );
 }
 
+fn register_job_logs_op(router: &mut OperationRouter, supervisor: TrainerSupervisor) {
+    router.add_json::<JobLogsOpArgs, Value, _>(
+        json_schema_operation::<JobLogsOpArgs>(
+            "job_logs",
+            "Return bounded trailing lines of worker.log and eval-server-<job_id>.log for job_id.",
+        ),
+        move |args, _ctx| {
+            let sup = supervisor.clone();
+            Box::pin(async move {
+                let id = JobId::try_new(args.job_id)
+                    .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                let lines = args.lines;
+                let snapshot = tokio::task::spawn_blocking(move || {
+                    let rec = sup.open_store()?.load(&id)?;
+                    Ok::<_, distill_core::JobError>(read_job_logs(&rec.spec.output_dir, &id, lines))
+                })
+                .await
+                .map_err(|e| PluginError::internal(format!("job_logs join failed: {e}")))?
+                .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                serde_json::to_value(snapshot).map_err(|e| PluginError::internal(e.to_string()))
+            })
+        },
+    );
+}
+
 fn register_export_and_eval_ops(router: &mut OperationRouter) {
     register_export_and_grade_ops(router);
     register_promote_and_rollback_ops(router);
+    register_capture_and_slot_ops(router);
 }
 
 fn register_export_and_grade_ops(router: &mut OperationRouter) {
@@ -996,6 +1172,77 @@ fn register_promote_and_rollback_ops(router: &mut OperationRouter) {
     );
 }
 
+fn register_capture_and_slot_ops(router: &mut OperationRouter) {
+    router.add_json_default::<SlotStatusOpArgs, Value, _>(
+        json_schema_operation::<SlotStatusOpArgs>(
+            "slot_status",
+            "Inspect active promoted GGUF metadata, SHA-256 verification, and rollback availability.",
+        ),
+        move |args, _ctx| {
+            Box::pin(async move {
+                let status = tokio::task::spawn_blocking(move || {
+                    let slot_dir = args
+                        .slot_dir
+                        .filter(|s| !s.trim().is_empty())
+                        .map_or_else(default_promoted_slot_dir, PathBuf::from);
+                    inspect_promoted_slot(slot_dir, !args.no_verify_sha256)
+                })
+                .await
+                .map_err(|e| PluginError::internal(format!("slot_status join failed: {e}")))?
+                .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                serde_json::to_value(status).map_err(|e| PluginError::internal(e.to_string()))
+            })
+        },
+    );
+
+    router.add_json::<CaptureInspectOpArgs, Value, _>(
+        json_schema_operation::<CaptureInspectOpArgs>(
+            "capture_inspect",
+            "Inspect turn counts, timestamps, and secret hits in a #3298 capture JSONL log.",
+        ),
+        move |args, _ctx| {
+            Box::pin(async move {
+                let summary = tokio::task::spawn_blocking(move || {
+                    inspect_capture_file(PathBuf::from(args.path), args.check_emails)
+                })
+                .await
+                .map_err(|e| PluginError::internal(format!("capture_inspect join failed: {e}")))?
+                .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                serde_json::to_value(summary).map_err(|e| PluginError::internal(e.to_string()))
+            })
+        },
+    );
+
+    router.add_json::<CapturePruneOpArgs, Value, _>(
+        json_schema_operation::<CapturePruneOpArgs>(
+            "capture_prune",
+            "Atomically prune old or secret-bearing turns from a #3298 capture JSONL log.",
+        ),
+        move |args, _ctx| {
+            Box::pin(async move {
+                if args.max_age_days.is_none() && !args.drop_secrets {
+                    return Err(PluginError::invalid_params(
+                        "specify at least one of max_age_days or drop_secrets",
+                    ));
+                }
+                let summary = tokio::task::spawn_blocking(move || {
+                    prune_capture_file(
+                        PathBuf::from(args.path),
+                        args.max_age_days,
+                        args.drop_secrets,
+                        args.check_emails,
+                        args.dry_run,
+                    )
+                })
+                .await
+                .map_err(|e| PluginError::internal(format!("capture_prune join failed: {e}")))?
+                .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                serde_json::to_value(summary).map_err(|e| PluginError::internal(e.to_string()))
+            })
+        },
+    );
+}
+
 /// Resolve the active plugin name from `MESH_LLM_PLUGIN_NAME`, treating empty or whitespace-only values as unset.
 #[must_use]
 pub fn resolved_plugin_name_from_env() -> String {
@@ -1045,6 +1292,7 @@ pub fn build_plugin(
     register_prepare_op(&mut router);
     register_compare_op(&mut router);
     register_job_ops(&mut router, supervisor.clone());
+    register_job_logs_op(&mut router, supervisor.clone());
     register_export_and_eval_ops(&mut router);
 
     let init_caps = caps;
@@ -1128,6 +1376,9 @@ pub async fn run_mesh_plugin(args: PluginArgs) -> Result<()> {
         supervisor
             .set_auto_resume_cooldown(Some(Duration::from_secs(args.auto_resume_idle_secs)))
             .await;
+    }
+    if args.max_temp_celsius.is_some() {
+        supervisor.set_max_temp_celsius(args.max_temp_celsius).await;
     }
     let obs_handle = ObservationHandle::default();
     let plugin = build_plugin(&args, supervisor.clone(), &obs_handle);

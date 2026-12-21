@@ -113,6 +113,7 @@ fn manifest_declares_model_trainer_observation_status_and_operations() {
         mesh_llm: "mesh-llm".to_string(),
         no_preempt: false,
         auto_resume_idle_secs: 0,
+        max_temp_celsius: None,
     };
     let sup = TrainerSupervisor::new(
         store,
@@ -139,6 +140,7 @@ fn manifest_declares_model_trainer_observation_status_and_operations() {
             .iter()
             .any(|s| s.key == "preempt_on_inference")
     );
+    assert!(schema.settings.iter().any(|s| s.key == "max_temp_celsius"));
     let worker_py_setting = schema
         .settings
         .iter()
@@ -155,16 +157,20 @@ fn manifest_declares_model_trainer_observation_status_and_operations() {
         "status",
         "check",
         "prepare",
+        "capture_inspect",
+        "capture_prune",
         "plan_job",
         "job_status",
         "list_jobs",
         "run_job",
         "cancel_job",
+        "job_logs",
         "compare",
         "grade",
         "export_plan",
         "promote",
         "rollback",
+        "slot_status",
     ] {
         assert!(
             manifest.operations.iter().any(|o| o.name == op),
@@ -592,7 +598,7 @@ async fn handshake_and_subscribe(stream: &mut LocalStream, settings_jobs_dir: &P
             .iter()
             .any(|c| c == "model-trainer.v1")
     );
-    assert_eq!(manifest.operations.len(), 13);
+    assert_eq!(manifest.operations.len(), 17);
 
     let sub_req = loop {
         let env = timeout(Duration::from_secs(10), read_envelope(stream)).await??;

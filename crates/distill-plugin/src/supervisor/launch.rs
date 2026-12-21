@@ -8,6 +8,7 @@ use distill_core::{JobError, JobId, JobPhase, JobRecord, JobStore};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
+use crate::hw_probe::probe_max_temp_celsius;
 use crate::paths::resolve_effective_worker_python;
 use crate::worker_log::open_worker_log;
 use crate::worker_proc::{
@@ -161,6 +162,24 @@ impl TrainerSupervisor {
         self.start_job_internal(id, None).await
     }
 
+    async fn enforce_thermal_ceiling(&self) -> Result<(), SupervisorError> {
+        let max_temp_c = { self.inner.lock().await.max_temp_celsius };
+        if let Some(max_c) = max_temp_c
+            && let Some(cur_c) = tokio::task::spawn_blocking(probe_max_temp_celsius)
+                .await
+                .ok()
+                .flatten()
+            && cur_c >= max_c
+        {
+            self.clear_admitting().await;
+            return Err(SupervisorError::ThermalThrottled {
+                current_celsius: cur_c,
+                max_celsius: max_c,
+            });
+        }
+        Ok(())
+    }
+
     pub(super) async fn start_job_internal(
         &self,
         id: &JobId,
@@ -170,6 +189,7 @@ impl TrainerSupervisor {
         self.wait_for_finalizing(id).await;
         self.wait_for_initial_snapshot_if_needed().await?;
         self.reserve_admission_slot(id, expected_auto_gen).await?;
+        self.enforce_thermal_ceiling().await?;
 
         let store = match self.open_store() {
             Ok(st) => st,

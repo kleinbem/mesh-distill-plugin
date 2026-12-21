@@ -1,0 +1,548 @@
+//! Deterministic credential/PII redaction and `#3298` capture retention/pruning (`#2575`).
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::LazyLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::capture::CapturePrepError;
+use crate::schema::ChatMessage;
+
+/// How `prepare` handles credentials/secrets detected in `#3298` capture turns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretPolicy {
+    /// Replace detected secrets in-place with `[REDACTED_SECRET]` (default).
+    #[default]
+    Redact,
+    /// Skip any turn whose messages or DPO drafts contain a detected secret.
+    Drop,
+    /// Disable secret scanning and pass text through unchanged.
+    Off,
+}
+
+impl SecretPolicy {
+    /// Canonical lowercase name used in CLI arguments and JSON manifests.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Redact => "redact",
+            Self::Drop => "drop",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl fmt::Display for SecretPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SecretPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "redact" => Ok(Self::Redact),
+            "drop" => Ok(Self::Drop),
+            "off" | "none" => Ok(Self::Off),
+            other => Err(format!(
+                "invalid secret_policy `{other}` (expected `redact`, `drop`, or `off`)"
+            )),
+        }
+    }
+}
+
+struct SecretRule {
+    regex: Regex,
+    replacement: &'static str,
+}
+
+static SECRET_RULES: LazyLock<Vec<SecretRule>> = LazyLock::new(|| {
+    let defs: &[(&str, &str)] = &[
+        (
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            "[REDACTED_PRIVATE_KEY]",
+        ),
+        (
+            r"(?i)\b(authorization\s*:\s*(?:bearer|basic)\s+)([A-Za-z0-9._~+/=-]{12,})",
+            "${1}[REDACTED_SECRET]",
+        ),
+        (
+            r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+            "[REDACTED_JWT]",
+        ),
+        (
+            r"\b(?:sk-ant-[A-Za-z0-9_-]{16,}|sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b",
+            "[REDACTED_SECRET]",
+        ),
+        (
+            r#"(?i)\b((?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd)\s*[:=]\s*["']?)([A-Za-z0-9_./+=-]{12,})(["']?)"#,
+            "${1}[REDACTED_SECRET]${3}",
+        ),
+    ];
+    defs.iter()
+        .map(|(pat, repl)| SecretRule {
+            regex: Regex::new(pat).expect("compiled static secret regex"),
+            replacement: repl,
+        })
+        .collect()
+});
+
+static EMAIL_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+        .expect("compiled static email regex")
+});
+
+/// Scrub high-confidence credentials (and optionally email addresses) from `input`.
+/// Returns `(scrubbed_text, match_count)`.
+#[must_use]
+pub fn redact_text(input: &str, redact_emails: bool) -> (String, usize) {
+    let mut current = input.to_string();
+    let mut total_hits = 0_usize;
+    for rule in SECRET_RULES.iter() {
+        let hits = rule.regex.find_iter(&current).count();
+        if hits > 0 {
+            total_hits += hits;
+            current = rule
+                .regex
+                .replace_all(&current, rule.replacement)
+                .into_owned();
+        }
+    }
+    if redact_emails {
+        let hits = EMAIL_REGEX.find_iter(&current).count();
+        if hits > 0 {
+            total_hits += hits;
+            current = EMAIL_REGEX
+                .replace_all(&current, "[REDACTED_EMAIL]")
+                .into_owned();
+        }
+    }
+    (current, total_hits)
+}
+
+/// Return `true` iff `input` matches any secret rule (or email rule when `check_emails == true`).
+#[must_use]
+pub fn text_has_secrets(input: &str, check_emails: bool) -> bool {
+    if SECRET_RULES.iter().any(|r| r.regex.is_match(input)) {
+        return true;
+    }
+    check_emails && EMAIL_REGEX.is_match(input)
+}
+
+/// Scrub all chat message contents in place and return the total number of redactions applied.
+pub fn redact_messages(messages: &mut [ChatMessage], redact_emails: bool) -> usize {
+    let mut total = 0_usize;
+    for msg in messages {
+        let (scrubbed, hits) = redact_text(&msg.content, redact_emails);
+        if hits > 0 {
+            msg.content = scrubbed;
+            total += hits;
+        }
+    }
+    total
+}
+
+/// Return `true` if any message in `messages` contains a detected secret (or email if enabled).
+#[must_use]
+pub fn messages_have_secrets(messages: &[ChatMessage], check_emails: bool) -> bool {
+    messages
+        .iter()
+        .any(|m| text_has_secrets(&m.content, check_emails))
+}
+
+/// Summary produced by [`inspect_capture_file`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureInspection {
+    /// Capture file path inspected.
+    pub path: String,
+    /// File size in bytes.
+    pub file_bytes: u64,
+    /// Total non-empty lines read.
+    pub total_lines: usize,
+    /// Valid JSON object lines.
+    pub valid_json_lines: usize,
+    /// Lines where `synthesized == true`.
+    pub synthesized_turns: usize,
+    /// Synthesized turns with at least 2 worker drafts.
+    pub multi_draft_turns: usize,
+    /// Valid lines matching secret (or email) patterns.
+    pub turns_with_secrets: usize,
+    /// Oldest parsed Unix timestamp (seconds), if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_ts_unix_secs: Option<u64>,
+    /// Newest parsed Unix timestamp (seconds), if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_ts_unix_secs: Option<u64>,
+}
+
+/// Summary produced by [`prune_capture_file`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturePruneSummary {
+    /// Capture file path pruned.
+    pub path: String,
+    /// Non-empty lines present before pruning.
+    pub lines_before: usize,
+    /// Lines retained after pruning.
+    pub lines_kept: usize,
+    /// Lines removed because their timestamp exceeded `max_age_days`.
+    pub lines_removed_age: usize,
+    /// Lines removed because they matched secret (or email) patterns.
+    pub lines_removed_secrets: usize,
+    /// Whether this invocation ran in `--dry-run` mode without modifying disk.
+    pub dry_run: bool,
+}
+
+fn reject_symlink(path: &Path) -> Result<(), CapturePrepError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CapturePrepError::Io {
+            path: path.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlinked capture file",
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn extract_ts_unix_secs(val: &Value) -> Option<u64> {
+    let raw = val.get("ts")?;
+    if let Some(n) = raw.as_u64() {
+        // Accept seconds or milliseconds since epoch.
+        return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+    }
+    if let Some(f) = raw.as_f64()
+        && f.is_finite()
+        && f >= 0.0
+    {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "f is verified finite and non-negative above; Unix timestamps fit in u64"
+        )]
+        let n = f as u64;
+        return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+    }
+    None
+}
+
+/// Inspect a `#3298` `MESH_MOA_CAPTURE_PATH` JSONL file without modifying it.
+///
+/// # Errors
+///
+/// Returns [`CapturePrepError::Io`] if `path` is a symlink or cannot be read.
+pub fn inspect_capture_file(
+    path: impl AsRef<Path>,
+    check_emails: bool,
+) -> Result<CaptureInspection, CapturePrepError> {
+    let path = path.as_ref();
+    reject_symlink(path)?;
+    let meta = fs::metadata(path).map_err(|source| CapturePrepError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let file = File::open(path).map_err(|source| CapturePrepError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut summary = CaptureInspection {
+        path: path.display().to_string(),
+        file_bytes: meta.len(),
+        total_lines: 0,
+        valid_json_lines: 0,
+        synthesized_turns: 0,
+        multi_draft_turns: 0,
+        turns_with_secrets: 0,
+        oldest_ts_unix_secs: None,
+        newest_ts_unix_secs: None,
+    };
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|source| CapturePrepError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+        if n == 0 {
+            break;
+        }
+        let Ok(raw) = std::str::from_utf8(&buf) else {
+            summary.total_lines += 1;
+            continue;
+        };
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        summary.total_lines += 1;
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if !val.is_object() {
+            continue;
+        }
+        summary.valid_json_lines += 1;
+        let synthesized = val.get("synthesized").and_then(Value::as_bool) == Some(true);
+        if synthesized {
+            summary.synthesized_turns += 1;
+            let drafts_len = val
+                .get("drafts")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            if drafts_len >= 2 {
+                summary.multi_draft_turns += 1;
+            }
+        }
+        if text_has_secrets(line, check_emails) {
+            summary.turns_with_secrets += 1;
+        }
+        if let Some(ts) = extract_ts_unix_secs(&val) {
+            summary.oldest_ts_unix_secs =
+                Some(summary.oldest_ts_unix_secs.map_or(ts, |old| old.min(ts)));
+            summary.newest_ts_unix_secs =
+                Some(summary.newest_ts_unix_secs.map_or(ts, |new| new.max(ts)));
+        }
+    }
+    Ok(summary)
+}
+
+fn write_private_atomic(path: &Path, payload: &[u8]) -> Result<(), CapturePrepError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_path = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().map_or_else(
+            || "capture".to_string(),
+            |n| n.to_string_lossy().into_owned()
+        ),
+        uuid::Uuid::new_v4()
+    ));
+    let write_res = || -> Result<(), std::io::Error> {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(payload)?;
+        f.sync_all()?;
+        Ok(())
+    };
+    if let Err(source) = write_res() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CapturePrepError::Io {
+            path: tmp_path.display().to_string(),
+            source,
+        });
+    }
+    fs::rename(&tmp_path, path).map_err(|source| {
+        let _ = fs::remove_file(&tmp_path);
+        CapturePrepError::Io {
+            path: path.display().to_string(),
+            source,
+        }
+    })?;
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Prune old or secret-bearing lines from a `#3298` capture JSONL file atomically under an OS lock.
+///
+/// # Errors
+///
+/// Returns [`CapturePrepError::Io`] if `path` is a symlink, cannot be locked/read, or atomic
+/// replacement fails.
+pub fn prune_capture_file(
+    path: impl AsRef<Path>,
+    max_age_days: Option<u64>,
+    drop_secrets: bool,
+    check_emails: bool,
+    dry_run: bool,
+) -> Result<CapturePruneSummary, CapturePrepError> {
+    let path = path.as_ref();
+    reject_symlink(path)?;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let cutoff = max_age_days.map(|days| now_secs.saturating_sub(days.saturating_mul(86_400)));
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    if !dry_run {
+        open_opts.write(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = open_opts
+        .open(path)
+        .map_err(|source| CapturePrepError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+    if !dry_run {
+        file.lock().map_err(|source| CapturePrepError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+    }
+
+    let mut reader = BufReader::new(&file);
+    let mut buf = Vec::new();
+    let mut kept_bytes = Vec::new();
+    let mut summary = CapturePruneSummary {
+        path: path.display().to_string(),
+        lines_before: 0,
+        lines_kept: 0,
+        lines_removed_age: 0,
+        lines_removed_secrets: 0,
+        dry_run,
+    };
+
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|source| CapturePrepError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+        if n == 0 {
+            break;
+        }
+        let Ok(raw) = std::str::from_utf8(&buf) else {
+            summary.lines_before += 1;
+            summary.lines_kept += 1;
+            kept_bytes.extend_from_slice(&buf);
+            if !buf.ends_with(b"\n") {
+                kept_bytes.push(b'\n');
+            }
+            continue;
+        };
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        summary.lines_before += 1;
+        if let Some(min_ts) = cutoff
+            && let Ok(val) = serde_json::from_str::<Value>(line)
+            && let Some(ts) = extract_ts_unix_secs(&val)
+            && ts < min_ts
+        {
+            summary.lines_removed_age += 1;
+            continue;
+        }
+        if drop_secrets && text_has_secrets(line, check_emails) {
+            summary.lines_removed_secrets += 1;
+            continue;
+        }
+        summary.lines_kept += 1;
+        kept_bytes.extend_from_slice(line.as_bytes());
+        kept_bytes.push(b'\n');
+    }
+
+    if !dry_run && (summary.lines_removed_age > 0 || summary.lines_removed_secrets > 0) {
+        write_private_atomic(path, &kept_bytes)?;
+    }
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_high_confidence_secrets_without_false_positives_on_benchmarks() {
+        let sample = "Authorization: Bearer sk-live-1234567890abcdefghij\n\
+                      ghp_abcdefghijklmnopqrstuvwxyz123456\n\
+                      AKIAIOSFODNN7EXAMPLE\n\
+                      api_key=\"supersecretvalue987654\"\n\
+                      -----BEGIN PRIVATE KEY-----\nMIIEvQIBADAN\n-----END PRIVATE KEY-----";
+        let (scrubbed, hits) = redact_text(sample, false);
+        assert!(hits >= 5, "expected >= 5 redactions, got {hits}");
+        assert!(!scrubbed.contains("sk-live-1234567890"));
+        assert!(!scrubbed.contains("ghp_abcdef"));
+        assert!(!scrubbed.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!scrubbed.contains("supersecretvalue987654"));
+        assert!(!scrubbed.contains("MIIEvQIBADAN"));
+        assert!(scrubbed.contains("[REDACTED_PRIVATE_KEY]"));
+
+        // Benchmark prompts must NOT trigger false positives when `redact_emails == false`.
+        let safe = "A sops-nix secret file at `/run/secrets/api_key` fails on root@orin-nano; \
+                    email example Alice@Example.COM and {\"pwd\":\"password\"}";
+        assert!(!text_has_secrets(safe, false));
+        assert!(text_has_secrets(safe, true));
+        let (email_scrubbed, email_hits) = redact_text(safe, true);
+        assert_eq!(email_hits, 1);
+        assert!(email_scrubbed.contains("[REDACTED_EMAIL]"));
+        assert!(email_scrubbed.contains("root@orin-nano"));
+    }
+
+    #[test]
+    fn inspect_and_prune_capture_file_enforces_age_and_secret_retention() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cap = dir.path().join("moa.jsonl");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_secs();
+        let old_ts = now.saturating_sub(40 * 86_400);
+        let lines = [
+            format!(
+                r#"{{"ts":{old_ts},"synthesized":true,"drafts":[{{"a":1}},{{"a":2}}],"messages":[{{"role":"user","content":"old"}}],"final":{{"content":"ok"}}}}"#
+            ),
+            format!(
+                r#"{{"ts":{now},"synthesized":true,"drafts":[{{"a":1}},{{"a":2}}],"messages":[{{"role":"user","content":"token ghp_abcdefghijklmnopqrstuvwxyz123456"}}],"final":{{"content":"ok"}}}}"#
+            ),
+            format!(
+                r#"{{"ts":{now},"synthesized":true,"drafts":[{{"a":1}},{{"a":2}}],"messages":[{{"role":"user","content":"clean"}}],"final":{{"content":"ok"}}}}"#
+            ),
+        ];
+        fs::write(&cap, format!("{}\n", lines.join("\n"))).expect("write capture");
+
+        let insp = inspect_capture_file(&cap, false).expect("inspect");
+        assert_eq!(insp.total_lines, 3);
+        assert_eq!(insp.synthesized_turns, 3);
+        assert_eq!(insp.multi_draft_turns, 3);
+        assert_eq!(insp.turns_with_secrets, 1);
+        assert_eq!(insp.oldest_ts_unix_secs, Some(old_ts));
+
+        let dry = prune_capture_file(&cap, Some(30), true, false, true).expect("dry prune");
+        assert_eq!(dry.lines_before, 3);
+        assert_eq!(dry.lines_removed_age, 1);
+        assert_eq!(dry.lines_removed_secrets, 1);
+        assert_eq!(dry.lines_kept, 1);
+        // Dry run leaves file untouched.
+        assert_eq!(inspect_capture_file(&cap, false).unwrap().total_lines, 3);
+
+        let real = prune_capture_file(&cap, Some(30), true, false, false).expect("real prune");
+        assert_eq!(real.lines_kept, 1);
+        let after = inspect_capture_file(&cap, false).expect("inspect after");
+        assert_eq!(after.total_lines, 1);
+        assert_eq!(after.turns_with_secrets, 0);
+    }
+}

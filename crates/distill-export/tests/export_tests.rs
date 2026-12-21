@@ -4,9 +4,9 @@ use std::fs;
 use std::path::Path;
 
 use distill_export::{
-    DatasetStageSpec, ExportBackend, ExportError, ModelStageSpec, build_export_plan, promote_if_go,
-    promote_verified_if_go, rollback_promotion, stage_dataset_repo, stage_model_repo,
-    verify_gguf_header,
+    DatasetStageSpec, ExportBackend, ExportError, ModelStageSpec, build_export_plan,
+    inspect_promoted_slot, promote_if_go, promote_verified_if_go, rollback_promotion,
+    stage_dataset_repo, stage_model_repo, verify_gguf_header,
 };
 use distill_verify::{Decision, GateCheckResults, GateStatus, GoNoGoVerdict};
 use serde_json::json;
@@ -557,4 +557,43 @@ fn execute_quantize_plan_writes_atomic_manifest_and_rejects_symlinks() {
         execute_quantize_plan(&plan),
         Err(ExportError::Io { .. })
     ));
+}
+
+#[test]
+fn inspect_promoted_slot_reports_empty_verified_tampered_and_rollback_states() {
+    let dir = tempdir().expect("tempdir");
+    let slot_dir = dir.path().join("slot");
+
+    let empty = inspect_promoted_slot(&slot_dir, true).unwrap();
+    assert!(!empty.has_active);
+    assert!(!empty.active_file_exists);
+    assert_eq!(empty.active_sha256_verified, None);
+    assert!(!empty.rollback_available);
+
+    let go = dummy_verdict(Decision::Go);
+    let g1 = dir.path().join("m1.gguf");
+    let g2 = dir.path().join("m2.gguf");
+    write_minimal_gguf_v3(&g1, b"v1");
+    write_minimal_gguf_v3(&g2, b"v2");
+
+    promote_if_go(&g1, &go, &slot_dir).unwrap();
+    let after_first = inspect_promoted_slot(&slot_dir, true).unwrap();
+    assert!(after_first.has_active);
+    assert!(after_first.active_file_exists);
+    assert!(after_first.active_file_bytes.is_some_and(|n| n > 0));
+    assert_eq!(after_first.active_sha256_verified, Some(true));
+    assert!(!after_first.rollback_available);
+
+    promote_if_go(&g2, &go, &slot_dir).unwrap();
+    let after_second = inspect_promoted_slot(&slot_dir, false).unwrap();
+    assert!(after_second.has_active);
+    assert!(after_second.rollback_available);
+    assert_eq!(after_second.active_sha256_verified, None);
+
+    // Tamper with active GGUF bytes and verify SHA-256 check catches it.
+    let mut bytes = fs::read(&g2).unwrap();
+    bytes.push(0xFF);
+    fs::write(&g2, &bytes).unwrap();
+    let tampered = inspect_promoted_slot(&slot_dir, true).unwrap();
+    assert_eq!(tampered.active_sha256_verified, Some(false));
 }

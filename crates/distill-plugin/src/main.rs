@@ -9,11 +9,12 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use distill_core::{
     DraftRecovery, JobId, JobPhase, JobSpec, JobStore, PrepareOptions, SchemaMode, Split, TaskSpec,
-    VerificationMode, load_tasks, prepare_dataset, prepare_open_traffic_dataset,
+    VerificationMode, inspect_capture_file, load_tasks, prepare_dataset,
+    prepare_open_traffic_dataset, prune_capture_file,
 };
 use distill_export::{
-    DatasetStageSpec, ExportBackend, ModelStageSpec, build_export_plan, promote_verified_if_go,
-    rollback_promotion, stage_dataset_repo, stage_model_repo,
+    DatasetStageSpec, ExportBackend, ModelStageSpec, build_export_plan, inspect_promoted_slot,
+    promote_verified_if_go, rollback_promotion, stage_dataset_repo, stage_model_repo,
 };
 use distill_verify::{
     EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go,
@@ -23,7 +24,7 @@ use distill_verify::{
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
-use mesh_distill::cli::{Cli, Command, JobCmd, StageHfCmd};
+use mesh_distill::cli::{CaptureCmd, Cli, Command, JobCmd, SlotCmd, StageHfCmd};
 use mesh_distill::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
 use mesh_distill::hw_probe::run_preflight;
 use mesh_distill::mesh_adapter::{build_manifest, resolved_plugin_name_from_env, run_mesh_plugin};
@@ -33,6 +34,7 @@ use mesh_distill::paths::{
 use mesh_distill::post_train::{PostTrainOptions, build_post_train_pipeline};
 use mesh_distill::setup_worker::{SetupWorkerOptions, execute_setup_worker};
 use mesh_distill::supervisor::{PreemptPolicy, TrainerSupervisor, terminate_recorded_worker_group};
+use mesh_distill::worker_log::read_job_logs;
 
 fn load_report(path: &Path) -> Result<EvalReport> {
     let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -95,13 +97,14 @@ fn cmd_check(plugin_args: &mesh_distill::cli::PluginArgs, json_out: bool) -> Res
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "mesh-distill check: os={}/{} mem_avail={:?}MiB swap_free={:?}MiB jetson={} power_mw={:?}",
+            "mesh-distill check: os={}/{} mem_avail={:?}MiB swap_free={:?}MiB jetson={} power_mw={:?} max_temp_c={:?}",
             report.os,
             report.arch,
             report.mem_available_mib,
             report.swap_free_mib,
             report.jetson_tegra,
             report.board_power_mw,
+            report.max_temp_celsius,
         );
         println!("  gpus: {}", report.gpus.len());
         for gpu in &report.gpus {
@@ -312,20 +315,13 @@ fn cmd_promote(
 
 const DEFAULT_TASKS_PATH: &str = "benchmarks/gate0/prompts/fleet_sql_tasks.jsonl";
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CLI subcommand handler directly receives parsed options from clap"
-)]
 fn cmd_prepare(
     captures: &[std::path::PathBuf],
     tasks: Option<&Path>,
     out_dir: &Path,
-    min_drafts: usize,
-    min_score: u32,
-    no_grade_filter: bool,
-    recover_verified_drafts: bool,
     open_traffic: bool,
     holdout_tasks: Option<&Path>,
+    opts: &PrepareOptions,
 ) -> Result<()> {
     if open_traffic && tasks.is_some() {
         bail!(
@@ -335,30 +331,42 @@ fn cmd_prepare(
     if !open_traffic && holdout_tasks.is_some() {
         bail!("--holdout-tasks requires --open-traffic");
     }
-    let opts = PrepareOptions {
-        min_drafts,
-        verification: if no_grade_filter {
-            VerificationMode::Unfiltered
-        } else {
-            VerificationMode::RequireScore { min_score }
-        },
-        draft_recovery: if recover_verified_drafts {
-            DraftRecovery::RecoverVerified
-        } else {
-            DraftRecovery::Disabled
-        },
-    };
     let manifest = if open_traffic {
-        prepare_open_traffic_dataset(captures, holdout_tasks, out_dir, &opts, |rec, raw| {
+        prepare_open_traffic_dataset(captures, holdout_tasks, out_dir, opts, |rec, raw| {
             let spec = infer_open_traffic_spec(rec);
             grade_open_traffic_candidate(&spec, raw)
         })?
     } else {
         let resolved_tasks = tasks.unwrap_or_else(|| Path::new(DEFAULT_TASKS_PATH));
-        prepare_dataset(captures, resolved_tasks, out_dir, &opts, grade_verdict)?
+        prepare_dataset(captures, resolved_tasks, out_dir, opts, grade_verdict)?
     };
     println!("{}", serde_json::to_string_pretty(&manifest.stats)?);
     Ok(())
+}
+
+fn cmd_capture(action: CaptureCmd) -> Result<()> {
+    match action {
+        CaptureCmd::Inspect { path, check_emails } => {
+            let summary = inspect_capture_file(&path, check_emails)?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        CaptureCmd::Prune {
+            path,
+            max_age_days,
+            drop_secrets,
+            check_emails,
+            dry_run,
+        } => {
+            if max_age_days.is_none() && !drop_secrets {
+                bail!("specify at least one of --max-age-days or --drop-secrets");
+            }
+            let summary =
+                prune_capture_file(&path, max_age_days, drop_secrets, check_emails, dry_run)?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+    }
 }
 
 fn cmd_export_plan(
@@ -479,17 +487,34 @@ fn dispatch_command(cli: Cli) -> Result<()> {
             recover_verified_drafts,
             open_traffic,
             holdout_tasks,
-        }) => cmd_prepare(
-            &captures,
-            tasks.as_deref(),
-            &out_dir,
-            min_drafts,
-            min_score,
-            no_grade_filter,
-            recover_verified_drafts,
-            open_traffic,
-            holdout_tasks.as_deref(),
-        ),
+            secret_policy,
+            redact_emails,
+        }) => {
+            let opts = PrepareOptions {
+                min_drafts,
+                verification: if no_grade_filter {
+                    VerificationMode::Unfiltered
+                } else {
+                    VerificationMode::RequireScore { min_score }
+                },
+                draft_recovery: if recover_verified_drafts {
+                    DraftRecovery::RecoverVerified
+                } else {
+                    DraftRecovery::Disabled
+                },
+                secret_policy,
+                redact_emails,
+            };
+            cmd_prepare(
+                &captures,
+                tasks.as_deref(),
+                &out_dir,
+                open_traffic,
+                holdout_tasks.as_deref(),
+                &opts,
+            )
+        }
+        Some(Command::Capture { action }) => cmd_capture(action),
         Some(Command::Grade {
             base_url,
             model,
@@ -561,6 +586,19 @@ fn dispatch_artifact_or_job_command(
             println!("{}", serde_json::to_string_pretty(&slot)?);
             Ok(())
         }
+        Command::Slot { action } => match action {
+            SlotCmd::Status {
+                slot_dir,
+                no_verify_sha256,
+            } => {
+                let status = inspect_promoted_slot(
+                    slot_dir.unwrap_or_else(default_promoted_slot_dir),
+                    !no_verify_sha256,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&status)?);
+                Ok(())
+            }
+        },
         Command::StageHf { target } => cmd_stage_hf(*target),
         Command::Job { action } => run_job_cli(&plugin_args, action),
         Command::Plugin => run_async_plugin(plugin_args),
@@ -633,6 +671,13 @@ fn run_job_cli(plugin_args: &mesh_distill::cli::PluginArgs, action: JobCmd) -> R
             Ok(())
         }
         JobCmd::Run { job_id } => run_standalone_job(&store, plugin_args, &job_id),
+        JobCmd::Logs { job_id, lines } => {
+            let id = JobId::try_new(job_id)?;
+            let rec = store.load(&id)?;
+            let logs = read_job_logs(&rec.spec.output_dir, &id, usize::from(lines));
+            println!("{}", serde_json::to_string_pretty(&logs)?);
+            Ok(())
+        }
     }
 }
 
@@ -665,6 +710,9 @@ fn run_standalone_job(
                 plugin_args.auto_resume_idle_secs,
             )))
             .await;
+        }
+        if plugin_args.max_temp_celsius.is_some() {
+            sup.set_max_temp_celsius(plugin_args.max_temp_celsius).await;
         }
         let _ = sup.start_job(&id).await?;
         let sup_for_settle = sup.clone();

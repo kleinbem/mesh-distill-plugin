@@ -86,6 +86,7 @@ fn prepare_recovers_verified_drafts_mines_dpo_and_blocks_leaks() {
         min_drafts: 2,
         verification: VerificationMode::RequireScore { min_score: 100 },
         draft_recovery: DraftRecovery::RecoverVerified,
+        ..PrepareOptions::default()
     };
 
     let mut grader_calls = 0_usize;
@@ -231,6 +232,7 @@ fn prepare_skips_truncated_worker_drafts_in_rescue_and_dpo() {
         min_drafts: 2,
         verification: VerificationMode::RequireScore { min_score: 100 },
         draft_recovery: DraftRecovery::RecoverVerified,
+        ..PrepareOptions::default()
     };
     let manifest = prepare_dataset(&[capture_path], &tasks_path, &out_dir, &opts, |_t, raw| {
         grade_select_sql("SELECT 1", raw)
@@ -777,4 +779,61 @@ fn live_progress_updates_advance_dpo_and_ignore_stale_claims() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn prepare_enforces_secret_redact_and_drop_policies() {
+    let dir = tempdir().expect("tempdir");
+    let cap = dir.path().join("secret_turns.jsonl");
+    let line = concat!(
+        r#"{"synthesized":true,"refined":false,"ts":1700000000,"#,
+        r#""messages":[{"role":"user","content":"Debug token ghp_abcdefghijklmnopqrstuvwxyz123456 please"}],"#,
+        r#""final":{"content":"Check your token ghp_abcdefghijklmnopqrstuvwxyz123456 in env"},"#,
+        r#""drafts":[{"model":"m1","content":"ok1"},{"model":"m2","content":"ok2"}]}"#,
+    );
+    fs::write(&cap, format!("{line}\n")).unwrap();
+
+    let out_redact = dir.path().join("out-redact");
+    let redact_opts = PrepareOptions {
+        min_drafts: 2,
+        verification: VerificationMode::Unfiltered,
+        draft_recovery: DraftRecovery::Disabled,
+        secret_policy: distill_core::SecretPolicy::Redact,
+        redact_emails: false,
+    };
+    let man_redact = distill_core::prepare_open_traffic_dataset(
+        &[&cap],
+        None,
+        &out_redact,
+        &redact_opts,
+        |_, _| GradeVerdict {
+            score: 100,
+            strict_pass: true,
+            ..GradeVerdict::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(man_redact.stats.kept_examples, 1);
+    assert_eq!(man_redact.stats.redacted_turns, 1);
+    assert_eq!(man_redact.stats.skipped_secret_turns, 0);
+    let sft_txt = fs::read_to_string(out_redact.join("train_sft.jsonl")).unwrap();
+    assert!(!sft_txt.contains("ghp_abcdefghijklmnopqrstuvwxyz123456"));
+    assert!(sft_txt.contains("[REDACTED_SECRET]"));
+
+    let out_drop = dir.path().join("out-drop");
+    let drop_opts = PrepareOptions {
+        secret_policy: distill_core::SecretPolicy::Drop,
+        ..redact_opts
+    };
+    let man_drop =
+        distill_core::prepare_open_traffic_dataset(&[&cap], None, &out_drop, &drop_opts, |_, _| {
+            GradeVerdict {
+                score: 100,
+                strict_pass: true,
+                ..GradeVerdict::default()
+            }
+        })
+        .unwrap();
+    assert_eq!(man_drop.stats.kept_examples, 0);
+    assert_eq!(man_drop.stats.skipped_secret_turns, 1);
 }

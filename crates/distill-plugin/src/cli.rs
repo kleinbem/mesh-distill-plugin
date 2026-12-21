@@ -84,6 +84,15 @@ pub struct PluginArgs {
         default_value_t = 0
     )]
     pub auto_resume_idle_secs: u64,
+
+    /// Optional thermal ceiling in degrees Celsius (`40..=110`); defers training admission when GPU/SoC temperature meets or exceeds this limit.
+    #[arg(
+        long,
+        global = true,
+        env = "MESH_DISTILL_MAX_TEMP_CELSIUS",
+        value_parser = clap::value_parser!(u32).range(40..=110)
+    )]
+    pub max_temp_celsius: Option<u32>,
 }
 
 impl PluginArgs {
@@ -176,6 +185,19 @@ pub enum Command {
         /// Optional held-out evaluation `tasks.jsonl` suite whose `eval`/`control` prompts must still be blocked in `--open-traffic` mode.
         #[arg(long)]
         holdout_tasks: Option<PathBuf>,
+        /// How to handle credentials/secrets detected in captured turns (`redact`, `drop`, or `off`).
+        #[arg(long, default_value = "redact")]
+        secret_policy: distill_core::SecretPolicy,
+        /// Also scrub or drop email addresses in addition to credentials/secrets.
+        #[arg(long)]
+        redact_emails: bool,
+    },
+
+    /// Inspect or prune raw `#3298` `MESH_MOA_CAPTURE_PATH` JSONL logs (`inspect`, `prune`).
+    Capture {
+        /// Capture log maintenance action.
+        #[command(subcommand)]
+        action: CaptureCmd,
     },
 
     /// Evaluate a live `OpenAI`-compatible `mesh-llm serve` endpoint on `eval,control` splits.
@@ -270,6 +292,13 @@ pub enum Command {
         /// Directory holding `active.json` promotion state (defaults to `$XDG_STATE_HOME/mesh-distill/promoted`).
         #[arg(long)]
         slot_dir: Option<PathBuf>,
+    },
+
+    /// Inspect promoted GGUF slot status and rollback availability (`status`).
+    Slot {
+        /// Slot inspection action.
+        #[command(subcommand)]
+        action: SlotCmd,
     },
 
     /// Stage sanitized, leak-checked Hugging Face Dataset or Model directories locally.
@@ -447,5 +476,57 @@ pub enum JobCmd {
     Cancel {
         /// Target job identifier.
         job_id: String,
+    },
+    /// Show bounded tails of a job's `worker.log` and `eval-server-<id>.log`.
+    Logs {
+        /// Target job identifier.
+        job_id: String,
+        /// Maximum trailing lines to show per log file (`1..=500`).
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=500))]
+        lines: u16,
+    },
+}
+
+/// Subcommands under `mesh-distill capture`.
+#[derive(Debug, Subcommand)]
+pub enum CaptureCmd {
+    /// Inspect turn counts, timestamps, and detected secret count in a `#3298` capture file.
+    Inspect {
+        /// Path to the `#3298` `moa-turns.jsonl` capture file.
+        path: PathBuf,
+        /// Also count email addresses as secrets/PII.
+        #[arg(long)]
+        check_emails: bool,
+    },
+    /// Prune old or secret-bearing turns from a `#3298` capture file atomically.
+    Prune {
+        /// Path to the `#3298` `moa-turns.jsonl` capture file.
+        path: PathBuf,
+        /// Remove turns older than this many days (based on `ts`).
+        #[arg(long)]
+        max_age_days: Option<u64>,
+        /// Remove turns matching credential/secret patterns.
+        #[arg(long)]
+        drop_secrets: bool,
+        /// Also treat email addresses as secrets when `--drop-secrets` is set.
+        #[arg(long)]
+        check_emails: bool,
+        /// Preview prune counts without modifying the capture file.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+/// Subcommands under `mesh-distill slot`.
+#[derive(Debug, Subcommand)]
+pub enum SlotCmd {
+    /// Show active promoted GGUF metadata, SHA-256 verification status, and rollback availability.
+    Status {
+        /// Directory holding `active.json` promotion state (defaults to `$XDG_STATE_HOME/mesh-distill/promoted`).
+        #[arg(long)]
+        slot_dir: Option<PathBuf>,
+        /// Skip whole-file SHA-256 verification of the active GGUF file.
+        #[arg(long)]
+        no_verify_sha256: bool,
     },
 }
