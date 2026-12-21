@@ -55,11 +55,37 @@ pub fn sha256_file(path: impl AsRef<Path>) -> Result<String, std::io::Error> {
 pub fn hash_directory(root: impl AsRef<Path>) -> Result<BTreeMap<String, String>, std::io::Error> {
     let root = root.as_ref();
     let mut out = BTreeMap::new();
-    if !root.exists() {
-        return Ok(out);
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing non-directory or symlink root: {}", root.display()),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(err) => return Err(err),
     }
     walk_hash(root, root, &mut out)?;
     Ok(out)
+}
+
+fn sha256_regular_nofollow(path: &Path) -> Result<String, std::io::Error> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing non-regular file: {}", path.display()),
+        ));
+    }
+    sha256_reader(&mut file)
 }
 
 fn walk_hash(
@@ -96,7 +122,10 @@ fn walk_hash(
                 parts.push(s);
             }
             let rel = parts.join("/");
-            if out.insert(rel.clone(), sha256_file(&path)?).is_some() {
+            if out
+                .insert(rel.clone(), sha256_regular_nofollow(&path)?)
+                .is_some()
+            {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("duplicate normalized manifest path: {rel}"),
@@ -200,19 +229,63 @@ impl PrepareManifest {
     }
 }
 
+/// Observed training/export runtime telemetry recorded inside [`BundleManifest`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BundleRunTelemetry {
+    /// Total wall-clock seconds spent in the training run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_secs: Option<f64>,
+    /// Peak resident/GPU memory observed during training (MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_mem_mib: Option<u64>,
+    /// Mean trained tokens per second when reported by the backend worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_sec: Option<f64>,
+    /// Peak GPU/SoC temperature sampled during training (degrees Celsius).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_temp_celsius: Option<u32>,
+    /// Peak Jetson INA3221 board power sampled during training (milliwatts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_power_mw: Option<u64>,
+}
+
 /// Immutable training/export bundle manifest (`#1923` `bundle-manifest.json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BundleManifest {
-    /// Schema revision number (`1`).
+    /// Schema revision number (`2`).
     pub schema_version: u32,
+    /// Optional owning job identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    /// Typed recipe executed (`"sft-lora"` or `"sft-dpo-lora"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<String>,
     /// Base Hugging Face model ID (e.g., `"Qwen/Qwen3-4B"`).
     pub base_model: String,
     /// Optional upstream commit hash of `base_model`.
     pub model_revision: Option<String>,
+    /// Deterministic SHA-256 fingerprint of the tokenizer files used for training/fusion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer_sha256: Option<String>,
     /// SHA-256 of `train_sft.jsonl`.
     pub train_sft_sha256: Option<String>,
+    /// SHA-256 of optional held-out validation `val_sft.jsonl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub val_sft_sha256: Option<String>,
     /// SHA-256 of `train_dpo.jsonl` when Stage 2 DPO was run.
     pub train_dpo_sha256: Option<String>,
+    /// Deterministic PRNG seed used during training.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    /// Recorded training hyperparameters snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hyperparameters: Option<serde_json::Value>,
+    /// Pinned trainer/backend package versions (e.g., `torch`, `peft`, `trl`, `mlx_lm`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trainer_versions: BTreeMap<String, String>,
+    /// Observed wall time, memory, throughput, thermal, and power telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_telemetry: Option<BundleRunTelemetry>,
     /// Quantization scheme (e.g., `"Q4_K_M"`).
     pub quant_type: String,
     /// Basename of the exported GGUF artifact.
@@ -223,6 +296,15 @@ pub struct BundleManifest {
     pub quant_gguf_bytes: Option<u64>,
     /// Relative filename -> SHA-256 map for `SafeTensors` adapter files.
     pub adapter_hashes: BTreeMap<String, String>,
+    /// Relative filename -> SHA-256 map for fused `SafeTensors` checkpoint files.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fused_safetensors_hashes: BTreeMap<String, String>,
     /// `#2575` Go/No-Go verdict label (`"GO"` or `"NO-GO"`).
     pub gate_decision: Option<String>,
+    /// Whether this artifact was promoted into the active slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_slot_active: Option<bool>,
+    /// Optional SPDX license or provenance declaration for the trained artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
 }

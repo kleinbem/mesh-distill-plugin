@@ -36,6 +36,7 @@ def format_dpo_row(tokenizer: Any, row: dict[str, Any]) -> dict[str, str]:
 def run_dpo_training(
     *,
     base_model: str,
+    model_revision: str | None = None,
     sft_adapter_dir: Path,
     dpo_file: Path,
     output_dir: Path,
@@ -71,10 +72,12 @@ def run_dpo_training(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
+    rev_kwargs: dict[str, Any] = {"revision": model_revision} if model_revision else {}
     base = AutoModelForCausalLM.from_pretrained(
         base_model,
         quantization_config=quant_config,
         device_map="auto",
+        **rev_kwargs,
         **_pretrained_dtype_kwarg(AutoModelForCausalLM, compute_dtype),
     )
     base.config.use_cache = False
@@ -181,6 +184,7 @@ def run_dpo_training(
 
     telemetry = {
         "base_model": base_model,
+        "model_revision": model_revision,
         "sft_adapter_dir": str(sft_adapter_dir),
         "dpo_file": str(dpo_file),
         "dpo_file_sha256": sha256_file(dpo_file),
@@ -206,6 +210,7 @@ def run_dpo_training(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Bounded DPO refinement from #3298 MoA drafts")
     parser.add_argument("--base-model", required=True)
+    parser.add_argument("--model-revision", default=None)
     parser.add_argument("--sft-adapter-dir", type=Path, required=True)
     parser.add_argument("--dpo-file", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -220,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
 
     telemetry = run_dpo_training(
         base_model=args.base_model,
+        model_revision=args.model_revision,
         sft_adapter_dir=args.sft_adapter_dir,
         dpo_file=args.dpo_file,
         output_dir=args.output_dir,

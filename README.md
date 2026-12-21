@@ -26,10 +26,10 @@ Evaluated end-to-end through **unmodified `mesh-llm serve`** (`Q4_K_M`, `2.53 Gi
 ## Architecture (`layerstream` Coordinator Pattern)
 
 - **Rust Control Plane & Verifier (~10–15 MiB idle RSS, 0 MB GPU memory):**
-  - `crates/distill-core`: `#3298` `moa-turns.jsonl` ingestion (both benchmark-suite and `--open-traffic` modes), deterministic credential/secret redaction (`--secret-policy redact|drop|off`, optional `--redact-emails`), atomic `capture inspect` / `capture prune` retention, `--recover-verified-drafts` (`+58%` verified yield in Gate 0), `#3298` worker-draft DPO preference mining, closed-world prompt leak guard, SHA-256 `bundle-manifest.json`, and atomic (`temp + fsync + rename`) restart-safe `JobStore`.
+  - `crates/distill-core`: `#3298` `moa-turns.jsonl` ingestion (both benchmark-suite and `--open-traffic` modes), pure-Rust direct consented JSONL normalization (`ingest`: `chat`/`tools`/`completions`/`text` with train/val/test SHA-256s), deterministic credential/secret redaction (`--secret-policy redact|drop|off`, optional `--redact-emails`), writer-coordinated `capture inspect` / `capture prune`, typed recipes (`sft-lora`, `sft-dpo-lora`), `--recover-verified-drafts` (`+58%` verified yield in Gate 0), `#3298` worker-draft DPO preference mining, closed-world prompt leak guard, and atomic (`temp + fsync + rename`) restart-safe `JobStore`.
   - `crates/distill-verify`: In-memory read-only SQLite execution grader (`rusqlite`, `PRAGMA query_only = ON`), sandboxed `jq` runner, CLI regex & plain-text control graders, open-traffic JSON-Schema / `OpenAI` `tools` / multi-draft consensus verifier, and pre-registered `#2575` `GO / NO-GO` gate.
-  - `crates/distill-export`: `skippy-quantize` and `llama.cpp` GGUF export plans, gate-enforced atomic `promote` / `rollback` / `slot status` SHA-256 inspection, and host-path-free Hugging Face Dataset/Model staging.
-  - `crates/distill-plugin`: Dual-mode standalone `mesh-distill` CLI and native Mesh-LLM v3 plugin (`model-trainer.v1`) with optional post-training `ExportingGguf -> EvaluatingGate -> Promoted` automation, bounded `job logs`, and GPU/SoC thermal admission guardrail (`max_temp_celsius`).
+  - `crates/distill-export`: `skippy-quantize` and `llama.cpp` GGUF export plans, pure-Rust immutable `#1923` `bundle-manifest.json` assembly (model/tokenizer/data hashes, trainer versions, peak memory/temp/power telemetry, licenses), gate-enforced atomic `promote` / `rollback` / `slot status` SHA-256 inspection, and host-path-free Hugging Face Dataset/Model staging.
+  - `crates/distill-plugin`: Dual-mode standalone `mesh-distill` CLI and native Mesh-LLM v3 plugin (`model-trainer.v1`) with optional post-training `ExportingGguf -> EvaluatingGate -> Promoted` automation, `job promote`, bounded per-job `job logs`, and pure-Rust thermal (`max_temp_celsius`), free-disk (`min_free_disk_gib`), board-power (`max_power_mw`), and wall-time (`max_wall_secs`) admission/watchdog guardrails.
 - **Instant Inference Preemption, Idle Auto-Resume & Multi-Backend Workers (`CUDA` + Apple Silicon `MLX`):**
   - Subscribes to Mesh-LLM's `local_inference_observation.v1` stream.
   - Spawns GPU training (`workers/cuda-qlora/worker.py` on Linux/Windows CUDA, or `workers/mlx-lora/worker.py` on `macos-aarch64` Apple Silicon unified memory) inside a dedicated process group. The instant local inference begins, `TrainerSupervisor` terminates the worker group and reaps it synchronously so the OS kernel reclaims **100%** of VRAM / Metal unified memory (`JobPhase::Preempted`), then automatically resumes `Preempted` jobs once inference stays quiet for `auto_resume_idle_secs`.
@@ -49,7 +49,7 @@ mesh-distill setup-worker      # installs CUDA (torch/peft/trl/bitsandbytes) or 
 mesh-distill init-config       # prints [[plugin]] with allow_inference_observation = true & XDG jobs_dir
 ```
 
-Example `~/.mesh-llm/config.toml` stanza (all `17` plugin operations — `status`, `check`, `prepare`, `capture_inspect`, `capture_prune`, `plan_job`, `job_status`, `list_jobs`, `run_job`, `cancel_job`, `job_logs`, `compare`, `grade`, `export_plan`, `promote`, `rollback`, `slot_status` — are then callable via `mesh-llm plugins call mesh-distill <op>`, and live state including `job_counts`, `promoted_slot`, and `board_temp_celsius` is published to `GET /api/status` via `plugin_status.v1`):
+Example `~/.mesh-llm/config.toml` stanza (all `19` plugin operations — `status`, `check`, `prepare`, `ingest_dataset`, `capture_inspect`, `capture_prune`, `plan_job`, `job_status`, `list_jobs`, `run_job`, `cancel_job`, `job_logs`, `promote_job`, `compare`, `grade`, `export_plan`, `promote`, `rollback`, `slot_status` — are then callable via `mesh-llm plugins call mesh-distill <op>`, and live state including `job_counts`, `promoted_slot`, `board_temp_celsius`, and resource guardrails is published to `GET /api/status` via `plugin_status.v1`):
 
 ```toml
 [[plugin]]
@@ -62,6 +62,8 @@ jobs_dir = "/var/lib/mesh-llm/distill-jobs"
 preempt_on_inference = true
 auto_resume_idle_secs = 90
 max_temp_celsius = 82
+min_free_disk_gib = 8
+max_wall_secs = 7200
 ```
 
 > **Upgrading from `v0.1.x` / `v0.2.x`:** Default job and promotion state now lives under `$XDG_STATE_HOME/mesh-distill/{jobs,promoted}` (or OS equivalent) instead of `./.mesh-distill/{jobs,promoted}` so daemons with read-only working directories work out of the box. If you have existing jobs or promoted slots in `./.mesh-distill`, pass `--jobs-dir ./.mesh-distill/jobs` / `--slot-dir ./.mesh-distill/promoted` or move them to the XDG state path.
@@ -89,15 +91,18 @@ mesh-distill prepare \
   --secret-policy redact
 
 # 4. Plan and run an isolated bounded QLoRA/MLX LoRA + #3298 DPO job
-#    (add --export-gguf --promote-base-report results/base.json --promote-auto-serve --promote-tasks ...
-#     for hands-free ephemeral GGUF serving, #2575 Go/No-Go gating, and atomic slot promotion)
+#    (or ingest direct consented chat/tools/completions/text JSONL with `mesh-distill ingest`)
 mesh-distill job plan \
   --base-model Qwen/Qwen3-4B \
+  --recipe sft-dpo-lora \
   --train-sft data/prepared/train_sft.jsonl \
   --train-dpo data/prepared/train_dpo.jsonl \
   --output-dir artifacts/v41 \
+  --checkpoint-interval-steps 25 \
+  --max-wall-secs 7200 \
   --export-gguf
 mesh-distill job run <job-id>
+mesh-distill job promote <job-id> --base-report results/base.json --tuned-report results/tuned.json
 
 # 5. Evaluate Base vs. Tuned through real mesh-llm serve & enforce Go/No-Go promotion
 #    (first grade the unmodified baseline to results/base.json, and optionally teacher to results/teacher.json)

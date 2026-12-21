@@ -114,6 +114,9 @@ fn manifest_declares_model_trainer_observation_status_and_operations() {
         no_preempt: false,
         auto_resume_idle_secs: 0,
         max_temp_celsius: None,
+        min_free_disk_gib: None,
+        max_power_mw: None,
+        max_wall_secs: None,
     };
     let sup = TrainerSupervisor::new(
         store,
@@ -157,6 +160,7 @@ fn manifest_declares_model_trainer_observation_status_and_operations() {
         "status",
         "check",
         "prepare",
+        "ingest_dataset",
         "capture_inspect",
         "capture_prune",
         "plan_job",
@@ -165,6 +169,7 @@ fn manifest_declares_model_trainer_observation_status_and_operations() {
         "run_job",
         "cancel_job",
         "job_logs",
+        "promote_job",
         "compare",
         "grade",
         "export_plan",
@@ -598,7 +603,7 @@ async fn handshake_and_subscribe(stream: &mut LocalStream, settings_jobs_dir: &P
             .iter()
             .any(|c| c == "model-trainer.v1")
     );
-    assert_eq!(manifest.operations.len(), 17);
+    assert_eq!(manifest.operations.len(), 19);
 
     let sub_req = loop {
         let env = timeout(Duration::from_secs(10), read_envelope(stream)).await??;

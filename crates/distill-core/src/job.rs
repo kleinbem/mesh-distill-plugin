@@ -314,13 +314,64 @@ pub struct PostTrainPipeline {
     pub promote: Option<PostTrainPromoteSpec>,
 }
 
+/// Typed training recipe declared in [`JobSpec`] (`#1923`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrainRecipe {
+    /// Supervised `LoRA`/`QLoRA` fine-tuning (`train_sft_path` only).
+    #[default]
+    SftLora,
+    /// Two-stage `LoRA`/`QLoRA` SFT followed by `#3298` DPO preference refinement.
+    SftDpoLora,
+}
+
+impl TrainRecipe {
+    /// Canonical kebab-case recipe name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SftLora => "sft-lora",
+            Self::SftDpoLora => "sft-dpo-lora",
+        }
+    }
+}
+
+impl fmt::Display for TrainRecipe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TrainRecipe {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sft-lora" | "sft_lora" => Ok(Self::SftLora),
+            "sft-dpo-lora" | "sft_dpo_lora" => Ok(Self::SftDpoLora),
+            other => Err(format!(
+                "invalid recipe {other:?} (expected 'sft-lora' or 'sft-dpo-lora')"
+            )),
+        }
+    }
+}
+
 /// Declarative specification for a bounded `QLoRA` SFT (+ optional `#3298` DPO) training job.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobSpec {
     /// Upstream Hugging Face base model identifier (e.g., `"Qwen/Qwen3-4B"`).
     pub base_model: String,
+    /// Optional pinned upstream Hugging Face revision/commit SHA for `base_model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_model_revision: Option<String>,
+    /// Typed training recipe (`"sft-lora"` or `"sft-dpo-lora"`). Omitted in pre-`v0.7.0` records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<TrainRecipe>,
     /// Path to `train_sft.jsonl`.
     pub train_sft_path: PathBuf,
+    /// Optional held-out validation JSONL path (`val_sft.jsonl`) hashed into the bundle manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub val_sft_path: Option<PathBuf>,
     /// Optional path to `train_dpo.jsonl` for Stage 2 preference tuning.
     pub train_dpo_path: Option<PathBuf>,
     /// Output directory receiving adapter checkpoints and telemetry JSON.
@@ -343,6 +394,15 @@ pub struct JobSpec {
     pub dpo_epochs: u32,
     /// Target GGUF quantization type (e.g., `"Q4_K_M"`).
     pub quant_type: String,
+    /// Optional mid-epoch checkpoint save cadence in optimizer steps (`1..=10_000`) for step-level resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_interval_steps: Option<u32>,
+    /// Optional per-job wall-time ceiling in seconds (`60..=604_800`) before clean checkpoint preemption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wall_secs: Option<u64>,
+    /// Optional SPDX license or provenance declaration recorded in `bundle-manifest.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
     /// Optional post-training GGUF export, Go/No-Go gate evaluation, and atomic slot promotion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_train: Option<PostTrainPipeline>,
@@ -403,7 +463,10 @@ impl JobSpec {
     pub fn new(base_model: String, train_sft_path: PathBuf, output_dir: PathBuf) -> Self {
         Self {
             base_model,
+            base_model_revision: None,
+            recipe: None,
             train_sft_path,
+            val_sft_path: None,
             train_dpo_path: None,
             output_dir,
             max_seq_len: Self::DEFAULT_MAX_SEQ_LEN,
@@ -415,8 +478,104 @@ impl JobSpec {
             dpo_learning_rate: Self::DEFAULT_DPO_LEARNING_RATE,
             dpo_epochs: Self::DEFAULT_DPO_EPOCHS,
             quant_type: Self::DEFAULT_QUANT_TYPE.to_string(),
+            checkpoint_interval_steps: None,
+            max_wall_secs: None,
+            license: None,
             post_train: None,
         }
+    }
+
+    /// Return the effective [`TrainRecipe`], inferring `SftDpoLora` when `recipe` was omitted on
+    /// historical specs that specify `train_dpo_path`.
+    #[must_use]
+    pub const fn effective_recipe(&self) -> TrainRecipe {
+        if let Some(r) = self.recipe {
+            r
+        } else if self.train_dpo_path.is_some() {
+            TrainRecipe::SftDpoLora
+        } else {
+            TrainRecipe::SftLora
+        }
+    }
+
+    fn validate_paths_and_identifiers(&self) -> Result<(), JobError> {
+        if self.base_model.trim().is_empty() {
+            return Err(JobError::InvalidSpec(
+                "base_model cannot be empty".to_string(),
+            ));
+        }
+        let model_tail = self.base_model.rsplit('/').next().unwrap_or("");
+        if model_tail.is_empty()
+            || model_tail == "."
+            || model_tail == ".."
+            || model_tail.contains('\\')
+            || model_tail.contains('\0')
+        {
+            return Err(JobError::InvalidSpec(format!(
+                "base_model has invalid final path component: '{}'",
+                self.base_model
+            )));
+        }
+        if self.train_sft_path.as_os_str().is_empty() || self.output_dir.as_os_str().is_empty() {
+            return Err(JobError::InvalidSpec(
+                "train_sft_path and output_dir cannot be empty".to_string(),
+            ));
+        }
+        if self
+            .val_sft_path
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            return Err(JobError::InvalidSpec(
+                "val_sft_path cannot be empty when set".to_string(),
+            ));
+        }
+        if self
+            .train_dpo_path
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            return Err(JobError::InvalidSpec(
+                "train_dpo_path cannot be empty when set".to_string(),
+            ));
+        }
+        if let Some(rev) = &self.base_model_revision {
+            let valid_rev = !rev.is_empty()
+                && rev.len() <= 128
+                && !rev.starts_with('-')
+                && !rev.contains("..")
+                && rev
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'));
+            if !valid_rev {
+                return Err(JobError::InvalidSpec(
+                    "base_model_revision must be 1..=128 chars in [A-Za-z0-9._/-], without leading '-' or '..'".to_string(),
+                ));
+            }
+        }
+        if let Some(lic) = &self.license
+            && (lic.trim().is_empty() || lic.len() > 128)
+        {
+            return Err(JobError::InvalidSpec(
+                "license must be non-empty and <= 128 chars".to_string(),
+            ));
+        }
+        let valid_quant = !self.quant_type.is_empty()
+            && self.quant_type.len() <= 64
+            && !self.quant_type.starts_with('.')
+            && !self.quant_type.starts_with('-')
+            && !self.quant_type.contains("..")
+            && self
+                .quant_type
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+        if !valid_quant {
+            return Err(JobError::InvalidSpec(format!(
+                "quant_type must be 1..=64 safe filename chars [A-Za-z0-9._-] without path separators (got '{}')",
+                self.quant_type
+            )));
+        }
+        Ok(())
     }
 
     /// Validate hyperparameters before persisting a job record.
@@ -425,15 +584,35 @@ impl JobSpec {
     ///
     /// Returns [`JobError::InvalidSpec`] if any numeric or string parameter is out of range.
     pub fn validate(&self) -> Result<(), JobError> {
-        if self.base_model.trim().is_empty() {
-            return Err(JobError::InvalidSpec(
-                "base_model cannot be empty".to_string(),
-            ));
+        self.validate_paths_and_identifiers()?;
+        if let Some(recipe) = self.recipe {
+            match recipe {
+                TrainRecipe::SftDpoLora if self.train_dpo_path.is_none() => {
+                    return Err(JobError::InvalidSpec(
+                        "recipe 'sft-dpo-lora' requires train_dpo_path".to_string(),
+                    ));
+                }
+                TrainRecipe::SftLora if self.train_dpo_path.is_some() => {
+                    return Err(JobError::InvalidSpec(
+                        "recipe 'sft-lora' cannot be combined with train_dpo_path (use 'sft-dpo-lora')".to_string(),
+                    ));
+                }
+                _ => {}
+            }
         }
-        if self.quant_type.trim().is_empty() {
-            return Err(JobError::InvalidSpec(
-                "quant_type cannot be empty".to_string(),
-            ));
+        if let Some(steps) = self.checkpoint_interval_steps
+            && !(1..=10_000).contains(&steps)
+        {
+            return Err(JobError::InvalidSpec(format!(
+                "checkpoint_interval_steps must be in 1..=10000 (got {steps})"
+            )));
+        }
+        if let Some(secs) = self.max_wall_secs
+            && !(60..=604_800).contains(&secs)
+        {
+            return Err(JobError::InvalidSpec(format!(
+                "max_wall_secs must be in 60..=604800 (got {secs})"
+            )));
         }
         if self.max_seq_len == 0 || self.lora_r == 0 || self.lora_alpha == 0 || self.sft_epochs == 0
         {
@@ -1368,6 +1547,39 @@ impl JobStore {
         record.updated_at_unix_secs = now;
         self.write_record_atomic(&record)?;
         Ok(Some(record))
+    }
+
+    /// Record an explicit post-completion slot promotion for a `Succeeded` or `RejectedByGate` job.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError::InvalidTransition`] if the job is not in `Succeeded` or `RejectedByGate`,
+    /// or [`JobError::Io`] if persisting fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
+    pub fn record_promoted_gguf(
+        &self,
+        id: &JobId,
+        gguf_path: PathBuf,
+        detail: impl Into<String>,
+    ) -> Result<JobRecord, JobError> {
+        let _locks = self.acquire_locks()?;
+        let mut record = self.load(id)?;
+        if !matches!(record.phase, JobPhase::Succeeded | JobPhase::RejectedByGate) {
+            return Err(JobError::InvalidTransition {
+                id: id.clone(),
+                from: record.phase,
+                to: JobPhase::Succeeded,
+            });
+        }
+        record.phase = JobPhase::Succeeded;
+        record.promoted_gguf_path = Some(gguf_path);
+        record.last_detail = Some(detail.into());
+        record.updated_at_unix_secs = now_unix_secs();
+        self.write_record_atomic(&record)?;
+        Ok(record)
     }
 
     /// Record durable cross-process cancellation intent before signalling an active worker.

@@ -69,6 +69,28 @@ pub enum SupervisorError {
         /// Configured thermal ceiling in degrees Celsius.
         max_celsius: u32,
     },
+    /// Admission was refused because free disk space on the job output filesystem is below the configured headroom.
+    #[error(
+        "admission denied: free disk space on {path} is {available_mib} MiB (< required {min_required_mib} MiB)"
+    )]
+    InsufficientDisk {
+        /// Target job output path probed.
+        path: String,
+        /// Observed free disk space in MiB.
+        available_mib: u64,
+        /// Minimum required free disk headroom in MiB.
+        min_required_mib: u64,
+    },
+    /// Admission was refused because instantaneous board power exceeded the configured power ceiling.
+    #[error(
+        "admission denied: board power {current_mw} mW meets or exceeds power limit {max_mw} mW"
+    )]
+    PowerBudgetExceeded {
+        /// Observed board power in milliwatts.
+        current_mw: u64,
+        /// Configured power ceiling in milliwatts.
+        max_mw: u64,
+    },
     /// Spawning or feeding the isolated GPU worker subprocess failed.
     #[error("failed to launch isolated trainer worker `{command}`: {source}")]
     WorkerSpawn {
@@ -123,6 +145,15 @@ pub struct SupervisorStatus {
     /// Configured maximum host temperature in degrees Celsius before deferring training (`None` when disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_temp_celsius: Option<u32>,
+    /// Configured minimum free disk headroom in GiB required on `output_dir` (`None` when disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_disk_gib: Option<u32>,
+    /// Configured maximum Jetson INA3221 board power in milliwatts before deferring training (`None` when disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_power_mw: Option<u64>,
+    /// Configured default per-job wall-time ceiling in seconds (`None` when disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wall_secs: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -140,6 +171,9 @@ struct HostPluginSettings {
     preempt_on_inference: Option<bool>,
     auto_resume_idle_secs: Option<u64>,
     max_temp_celsius: Option<u32>,
+    min_free_disk_gib: Option<u32>,
+    max_power_mw: Option<u64>,
+    max_wall_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +199,50 @@ struct PostTrainControl {
     auto_serve: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct LiveRunTelemetry {
+    pub(super) started_at: std::time::Instant,
+    pub(super) peak_temp_celsius: Option<u32>,
+    pub(super) peak_power_mw: Option<u64>,
+}
+
+impl LiveRunTelemetry {
+    pub(super) fn new() -> Self {
+        Self {
+            started_at: std::time::Instant::now(),
+            peak_temp_celsius: None,
+            peak_power_mw: None,
+        }
+    }
+
+    pub(super) fn record_sample(&mut self, temp_c: Option<u32>, power_mw: Option<u64>) {
+        if let Some(c) = temp_c {
+            self.peak_temp_celsius = Some(self.peak_temp_celsius.map_or(c, |p| p.max(c)));
+        }
+        if let Some(mw) = power_mw {
+            self.peak_power_mw = Some(self.peak_power_mw.map_or(mw, |p| p.max(mw)));
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> (f64, Option<u32>, Option<u64>) {
+        (
+            self.started_at.elapsed().as_secs_f64(),
+            self.peak_temp_celsius,
+            self.peak_power_mw,
+        )
+    }
+}
+
+pub(super) struct WatchdogGuard(pub(super) Option<tokio::sync::watch::Sender<bool>>);
+
+impl Drop for WatchdogGuard {
+    fn drop(&mut self) {
+        if let Some(stop_tx) = self.0.take() {
+            let _ = stop_tx.send(true);
+        }
+    }
+}
+
 struct RunningWorker {
     job_id: JobId,
     claim_token: Option<String>,
@@ -172,6 +250,8 @@ struct RunningWorker {
     pid: Option<u32>,
     child: Child,
     worker_log: Option<(PathBuf, u64)>,
+    telemetry: Arc<std::sync::Mutex<LiveRunTelemetry>>,
+    watchdog: WatchdogGuard,
 }
 
 struct ExitedWorker {
@@ -180,6 +260,7 @@ struct ExitedWorker {
     spec: JobSpec,
     exit_status: std::process::ExitStatus,
     worker_log: Option<(PathBuf, u64)>,
+    telemetry: Arc<std::sync::Mutex<LiveRunTelemetry>>,
     post_train_ctrl: Option<PostTrainControl>,
 }
 
@@ -210,6 +291,9 @@ struct SupervisorInner {
     auto_resume_cooldown: Option<Duration>,
     auto_resume_generation: u64,
     max_temp_celsius: Option<u32>,
+    min_free_disk_gib: Option<u32>,
+    max_power_mw: Option<u64>,
+    max_wall_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -312,6 +396,9 @@ impl TrainerSupervisor {
                 auto_resume_cooldown: None,
                 auto_resume_generation: 0,
                 max_temp_celsius: None,
+                min_free_disk_gib: None,
+                max_power_mw: None,
+                max_wall_secs: None,
             })),
             active_progress: Arc::new(RwLock::new(None)),
             finalizing_notify: Arc::new(tokio::sync::Notify::new()),
@@ -444,16 +531,14 @@ impl TrainerSupervisor {
             }
         };
 
-        let new_max_temp = match parsed.max_temp_celsius {
-            Some(0) => Some(None),
-            Some(c) if (40..=110).contains(&c) => Some(Some(c)),
-            Some(bad) => {
-                return Err(format!(
-                    "plugin setting `max_temp_celsius` must be 0 (disabled) or in 40..=110 (got {bad})"
-                ));
-            }
-            None => None,
-        };
+        let new_max_temp =
+            validate_bounded_u32_setting(parsed.max_temp_celsius, "max_temp_celsius", 40, 110)?;
+        let new_min_disk =
+            validate_bounded_u32_setting(parsed.min_free_disk_gib, "min_free_disk_gib", 1, 10_000)?;
+        let new_max_power =
+            validate_bounded_u64_setting(parsed.max_power_mw, "max_power_mw", 1_000, 1_000_000)?;
+        let new_max_wall =
+            validate_bounded_u64_setting(parsed.max_wall_secs, "max_wall_secs", 60, 604_800)?;
         let new_python = parse_nonempty_path(parsed.worker_python, "worker_python")?;
         let new_script = parse_nonempty_path(parsed.worker_script, "worker_script")?;
 
@@ -483,21 +568,25 @@ impl TrainerSupervisor {
                 cfg.worker_script = sc;
             }
         }
-        if let Some(preempt) = parsed.preempt_on_inference {
+        {
             let mut guard = self.inner.lock().await;
-            guard.preempt_policy = if preempt {
-                PreemptPolicy::PreemptOnInference
-            } else {
-                PreemptPolicy::AllowConcurrent
-            };
-        }
-        if let Some(limit) = new_max_temp {
-            self.set_max_temp_celsius(limit).await;
+            if let Some(preempt) = parsed.preempt_on_inference {
+                guard.preempt_policy = if preempt {
+                    PreemptPolicy::PreemptOnInference
+                } else {
+                    PreemptPolicy::AllowConcurrent
+                };
+            }
+            new_max_temp.apply(&mut guard.max_temp_celsius);
+            new_min_disk.apply(&mut guard.min_free_disk_gib);
+            new_max_power.apply(&mut guard.max_power_mw);
+            new_max_wall.apply(&mut guard.max_wall_secs);
         }
         if let Some(secs) = parsed.auto_resume_idle_secs {
             self.set_auto_resume_cooldown((secs > 0).then(|| Duration::from_secs(secs)))
                 .await;
         }
+        self.status_notify.notify_waiters();
         Ok(())
     }
 
@@ -505,6 +594,24 @@ impl TrainerSupervisor {
     pub async fn set_max_temp_celsius(&self, max_celsius: Option<u32>) {
         let mut guard = self.inner.lock().await;
         guard.max_temp_celsius = max_celsius;
+    }
+
+    /// Configure minimum free disk space (in GiB) required on `output_dir` before admitting a job.
+    pub async fn set_min_free_disk_gib(&self, min_gib: Option<u32>) {
+        let mut guard = self.inner.lock().await;
+        guard.min_free_disk_gib = min_gib;
+    }
+
+    /// Configure maximum Jetson INA3221 board power (in milliwatts) before deferring job admission.
+    pub async fn set_max_power_mw(&self, max_mw: Option<u64>) {
+        let mut guard = self.inner.lock().await;
+        guard.max_power_mw = max_mw;
+    }
+
+    /// Configure default per-job wall-time ceiling (in seconds) before clean checkpoint preemption.
+    pub async fn set_max_wall_secs(&self, max_secs: Option<u64>) {
+        let mut guard = self.inner.lock().await;
+        guard.max_wall_secs = max_secs;
     }
 
     /// Configure automatic idle-GPU resumption of `Preempted` jobs (`None` or zero disables).
@@ -717,16 +824,26 @@ impl TrainerSupervisor {
         for rec in records {
             match self.start_job_internal(&rec.id, Some(active_gen)).await {
                 Ok(_) => return,
-                Err(SupervisorError::ThermalThrottled {
-                    current_celsius,
-                    max_celsius,
-                }) => {
+                Err(
+                    SupervisorError::ThermalThrottled { .. }
+                    | SupervisorError::PowerBudgetExceeded { .. },
+                ) => {
                     tracing::info!(
-                        "deferring auto-resume of {}: host temperature {current_celsius}C >= {max_celsius}C",
+                        "deferring auto-resume of {} due to host-wide resource guardrail",
                         rec.id
                     );
-                    // `enforce_thermal_ceiling` already released the admission slot and rescheduled auto-resume.
+                    // `enforce_resource_guardrails` already released admission and rescheduled auto-resume.
                     return;
+                }
+                Err(SupervisorError::InsufficientDisk { .. }) => {
+                    tracing::info!(
+                        "skipping auto-resume of {} due to insufficient free disk; trying remaining candidates",
+                        rec.id
+                    );
+                    let Some(next_gen) = self.current_auto_resume_gen().await else {
+                        return;
+                    };
+                    active_gen = next_gen;
                 }
                 Err(
                     SupervisorError::InvalidStartPhase { .. }
@@ -768,6 +885,12 @@ impl TrainerSupervisor {
         .unwrap_or(rec.updated_at_unix_secs);
         let mut guard = self.inner.lock().await;
         guard.auto_resume_deferred.insert(rec.id.clone(), stamp);
+        drop(guard);
+        self.current_auto_resume_gen().await
+    }
+
+    async fn current_auto_resume_gen(&self) -> Option<u64> {
+        let guard = self.inner.lock().await;
         let obs_ok = guard.freshness != ObservationFreshness::AwaitingSnapshot
             || guard.preempt_policy == PreemptPolicy::AllowConcurrent;
         (!guard.shutting_down
@@ -897,6 +1020,7 @@ impl TrainerSupervisor {
             .as_mut()
             .and_then(|w| w.child.try_wait().ok().flatten())?;
         let done = guard.running.take()?;
+        drop(done.watchdog);
         guard.finalizing.insert(done.job_id.clone());
         let post_train_ctrl = if finished_status.success() && done.spec.post_train.is_some() {
             let auto_serve = done
@@ -923,8 +1047,38 @@ impl TrainerSupervisor {
             spec: done.spec,
             exit_status: finished_status,
             worker_log: done.worker_log,
+            telemetry: done.telemetry,
             post_train_ctrl,
         })
+    }
+
+    async fn write_post_worker_bundle_manifest(
+        job_id: JobId,
+        spec: distill_core::JobSpec,
+        elapsed_secs: f64,
+        peak_temp_celsius: Option<u32>,
+        peak_power_mw: Option<u64>,
+    ) {
+        let _ = tokio::task::spawn_blocking(move || {
+            let adapter_dir = crate::post_train::resolve_trained_adapter_dir_pub(&job_id, &spec);
+            if let Err(err) = distill_export::assemble_and_write_bundle_manifest(
+                &distill_export::BundleAssemblyInput {
+                    job_id: &job_id,
+                    spec: &spec,
+                    adapter_dir: &adapter_dir,
+                    quant_gguf_path: None,
+                    quant_gguf_sha256: None,
+                    gate_decision: None,
+                    promoted_slot_active: None,
+                    supervisor_elapsed_secs: Some(elapsed_secs),
+                    peak_temp_celsius,
+                    peak_power_mw,
+                },
+            ) {
+                tracing::warn!("failed writing bundle-manifest.json for {job_id}: {err}");
+            }
+        })
+        .await;
     }
 
     async fn finalize_exited_worker(&self, exited: ExitedWorker) {
@@ -934,8 +1088,21 @@ impl TrainerSupervisor {
             spec,
             exit_status,
             worker_log,
+            telemetry,
             post_train_ctrl,
         } = exited;
+        let (elapsed_secs, peak_temp_celsius, peak_power_mw) =
+            telemetry.lock().map_or((0.0, None, None), |t| t.snapshot());
+        if exit_status.success() {
+            Self::write_post_worker_bundle_manifest(
+                job_id.clone(),
+                spec.clone(),
+                elapsed_secs,
+                peak_temp_celsius,
+                peak_power_mw,
+            )
+            .await;
+        }
         if exit_status.success()
             && let Some(pipeline) = spec.post_train.clone()
         {
@@ -1323,6 +1490,9 @@ impl TrainerSupervisor {
                 .auto_resume_cooldown
                 .map_or(0, |d| d.as_secs().max(u64::from(!d.is_zero()))),
             max_temp_celsius: guard.max_temp_celsius,
+            min_free_disk_gib: guard.min_free_disk_gib,
+            max_power_mw: guard.max_power_mw,
+            max_wall_secs: guard.max_wall_secs,
         }
     }
 
@@ -1376,26 +1546,44 @@ impl TrainerSupervisor {
     /// Preempt any running GPU trainer worker (or ephemeral `auto_serve` GGUF evaluator),
     /// reclaiming 100% of VRAM and CUDA context.
     pub async fn preempt_active(&self, reason: &str) -> Option<JobId> {
+        self.preempt_active_filtered(None, reason).await
+    }
+
+    pub(super) async fn preempt_active_filtered(
+        &self,
+        expected_claim: Option<(&JobId, Option<&str>)>,
+        reason: &str,
+    ) -> Option<JobId> {
         self.reap_finished_if_any().await;
         let (worker_opt, auto_serve_preempted) = loop {
             let mut guard = self.inner.lock().await;
             if let Some(exited) = Self::take_finished_locked(&mut guard) {
                 drop(guard);
                 self.finalize_exited_worker(exited).await;
+                if expected_claim.is_some() {
+                    // The watched claim already exited; do not disturb post-train or another job.
+                    return None;
+                }
                 // Re-check immediately so a newly-started `auto_serve` post-train pipeline is
                 // also preempted instead of holding VRAM during incoming host inference.
                 continue;
             }
-            if let Some(w) = guard.running.take() {
+            let running_matches = match (&guard.running, expected_claim) {
+                (Some(w), Some((jid, tok))) => &w.job_id == jid && w.claim_token.as_deref() == tok,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if running_matches && let Some(w) = guard.running.take() {
                 guard.preemptions_total += 1;
                 guard.auto_resume_deferred.remove(&w.job_id);
                 guard.finalizing.insert(w.job_id.clone());
                 break (Some(w), None);
-            } else if let Some((jid, ctrl)) = guard
-                .post_train_cancels
-                .iter()
-                .find(|(_, c)| c.auto_serve && !c.preempt_flag.load(Ordering::Relaxed))
-                .map(|(k, v)| (k.clone(), v.clone()))
+            } else if expected_claim.is_none()
+                && let Some((jid, ctrl)) = guard
+                    .post_train_cancels
+                    .iter()
+                    .find(|(_, c)| c.auto_serve && !c.preempt_flag.load(Ordering::Relaxed))
+                    .map(|(k, v)| (k.clone(), v.clone()))
             {
                 guard.preemptions_total += 1;
                 guard.auto_resume_deferred.remove(&jid);
@@ -1411,6 +1599,7 @@ impl TrainerSupervisor {
             return Some(jid);
         }
         let worker = worker_opt?;
+        drop(worker.watchdog);
         let job_id = worker.job_id;
         let claim_token = worker.claim_token;
         let pid = worker.pid;
@@ -1504,6 +1693,7 @@ impl TrainerSupervisor {
         }
         let had_active = active_match.is_some();
         if let Some(worker) = active_match {
+            drop(worker.watchdog);
             reap_process_group(worker.pid, worker.child).await;
         }
         let store_res = self.open_store();
@@ -1565,6 +1755,54 @@ impl TrainerSupervisor {
 }
 
 mod launch;
+
+enum SettingUpdate<T> {
+    Unchanged,
+    Disable,
+    Set(T),
+}
+
+impl<T> SettingUpdate<T> {
+    fn apply(self, slot: &mut Option<T>) {
+        match self {
+            Self::Unchanged => {}
+            Self::Disable => *slot = None,
+            Self::Set(v) => *slot = Some(v),
+        }
+    }
+}
+
+fn validate_bounded_u32_setting(
+    raw: Option<u32>,
+    key: &str,
+    min: u32,
+    max: u32,
+) -> Result<SettingUpdate<u32>, String> {
+    match raw {
+        Some(0) => Ok(SettingUpdate::Disable),
+        Some(v) if (min..=max).contains(&v) => Ok(SettingUpdate::Set(v)),
+        Some(bad) => Err(format!(
+            "plugin setting `{key}` must be 0 (disabled) or in {min}..={max} (got {bad})"
+        )),
+        None => Ok(SettingUpdate::Unchanged),
+    }
+}
+
+fn validate_bounded_u64_setting(
+    raw: Option<u64>,
+    key: &str,
+    min: u64,
+    max: u64,
+) -> Result<SettingUpdate<u64>, String> {
+    match raw {
+        Some(0) => Ok(SettingUpdate::Disable),
+        Some(v) if (min..=max).contains(&v) => Ok(SettingUpdate::Set(v)),
+        Some(bad) => Err(format!(
+            "plugin setting `{key}` must be 0 (disabled) or in {min}..={max} (got {bad})"
+        )),
+        None => Ok(SettingUpdate::Unchanged),
+    }
+}
 
 fn parse_nonempty_path(raw: Option<String>, key: &str) -> Result<Option<PathBuf>, String> {
     match raw {

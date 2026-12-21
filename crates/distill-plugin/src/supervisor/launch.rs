@@ -2,13 +2,14 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use distill_core::{JobError, JobId, JobPhase, JobRecord, JobStore};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
-use crate::hw_probe::probe_max_temp_celsius;
+use crate::hw_probe::{probe_board_power_mw, probe_free_disk_mib, probe_max_temp_celsius};
 use crate::paths::resolve_effective_worker_python;
 use crate::worker_log::open_worker_log;
 use crate::worker_proc::{
@@ -17,8 +18,9 @@ use crate::worker_proc::{
 };
 
 use super::{
-    INITIAL_SNAPSHOT_WAIT, ObservationFreshness, PendingTransition, PreemptPolicy, RunningWorker,
-    SupervisorError, TrainerSupervisor, WorkerJobEnvelope,
+    INITIAL_SNAPSHOT_WAIT, LiveRunTelemetry, ObservationFreshness, PendingTransition,
+    PreemptPolicy, RunningWorker, SupervisorError, TrainerSupervisor, WatchdogGuard,
+    WorkerJobEnvelope,
 };
 
 impl TrainerSupervisor {
@@ -162,8 +164,15 @@ impl TrainerSupervisor {
         self.start_job_internal(id, None).await
     }
 
-    async fn enforce_thermal_ceiling(&self) -> Result<(), SupervisorError> {
-        let max_temp_c = { self.inner.lock().await.max_temp_celsius };
+    async fn enforce_resource_guardrails(
+        &self,
+        store: &JobStore,
+        id: &JobId,
+    ) -> Result<(), SupervisorError> {
+        let (max_temp_c, min_disk_gib, max_power_mw) = {
+            let g = self.inner.lock().await;
+            (g.max_temp_celsius, g.min_free_disk_gib, g.max_power_mw)
+        };
         if let Some(max_c) = max_temp_c
             && let Some(cur_c) = tokio::task::spawn_blocking(probe_max_temp_celsius)
                 .await
@@ -177,6 +186,44 @@ impl TrainerSupervisor {
                 max_celsius: max_c,
             });
         }
+        if let Some(max_mw) = max_power_mw
+            && let Some(cur_mw) = tokio::task::spawn_blocking(probe_board_power_mw)
+                .await
+                .ok()
+                .flatten()
+            && cur_mw >= max_mw
+        {
+            self.clear_admitting().await;
+            return Err(SupervisorError::PowerBudgetExceeded {
+                current_mw: cur_mw,
+                max_mw,
+            });
+        }
+        if let Some(min_gib) = min_disk_gib {
+            let store_clone = store.clone();
+            let id_clone = id.clone();
+            if let Ok(Ok(rec)) =
+                tokio::task::spawn_blocking(move || store_clone.load(&id_clone)).await
+            {
+                let out_dir = rec.spec.output_dir.clone();
+                let out_for_probe = out_dir.clone();
+                let min_mib = u64::from(min_gib).saturating_mul(1024);
+                if let Some(avail_mib) =
+                    tokio::task::spawn_blocking(move || probe_free_disk_mib(&out_for_probe))
+                        .await
+                        .ok()
+                        .flatten()
+                    && avail_mib < min_mib
+                {
+                    self.clear_admitting().await;
+                    return Err(SupervisorError::InsufficientDisk {
+                        path: out_dir.display().to_string(),
+                        available_mib: avail_mib,
+                        min_required_mib: min_mib,
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -189,7 +236,6 @@ impl TrainerSupervisor {
         self.wait_for_finalizing(id).await;
         self.wait_for_initial_snapshot_if_needed().await?;
         self.reserve_admission_slot(id, expected_auto_gen).await?;
-        self.enforce_thermal_ceiling().await?;
 
         let store = match self.open_store() {
             Ok(st) => st,
@@ -198,6 +244,7 @@ impl TrainerSupervisor {
                 return Err(SupervisorError::Job(err));
             }
         };
+        self.enforce_resource_guardrails(&store, id).await?;
         if let Some(reconciled) = Self::reconcile_before_start(&store, id).await {
             self.clear_admitting().await;
             if reconciled.phase == JobPhase::Cancelled {
@@ -485,6 +532,81 @@ impl TrainerSupervisor {
         Ok(())
     }
 
+    fn spawn_telemetry_and_wall_watchdog(
+        sup: Self,
+        job_id: JobId,
+        claim_token: Option<String>,
+        telemetry: Arc<std::sync::Mutex<LiveRunTelemetry>>,
+        wall_limit_secs: Option<u64>,
+        mut stop_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let sample_interval = Duration::from_secs(15);
+            loop {
+                if *stop_rx.borrow() {
+                    return;
+                }
+                let sample = tokio::task::spawn_blocking(|| {
+                    (probe_max_temp_celsius(), probe_board_power_mw())
+                })
+                .await
+                .ok();
+                if let Some((temp_c, power_mw)) = sample
+                    && let Ok(mut guard) = telemetry.lock()
+                {
+                    guard.record_sample(temp_c, power_mw);
+                }
+                if let Some(limit) = wall_limit_secs {
+                    let limit_dur = Duration::from_secs(limit);
+                    if started.elapsed() >= limit_dur {
+                        sup.preempt_if_matching_claim(
+                            &job_id,
+                            claim_token.as_deref(),
+                            &format!(
+                                "wall-time budget ({limit}s) reached; checkpoint saved for resume"
+                            ),
+                        )
+                        .await;
+                        return;
+                    }
+                    let remaining = limit_dur.saturating_sub(started.elapsed());
+                    let wait = remaining.min(sample_interval);
+                    tokio::select! {
+                        biased;
+                        res = stop_rx.changed() => {
+                            if res.is_err() || *stop_rx.borrow() {
+                                return;
+                            }
+                        }
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        res = stop_rx.changed() => {
+                            if res.is_err() || *stop_rx.borrow() {
+                                return;
+                            }
+                        }
+                        () = tokio::time::sleep(sample_interval) => {}
+                    }
+                }
+            }
+        });
+    }
+
+    async fn preempt_if_matching_claim(
+        &self,
+        job_id: &JobId,
+        claim_token: Option<&str>,
+        reason: &str,
+    ) {
+        let _ = self
+            .preempt_active_filtered(Some((job_id, claim_token)), reason)
+            .await;
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal admission completion transfers ownership of spawned worker, log cursor, and claim metadata"
@@ -501,12 +623,15 @@ impl TrainerSupervisor {
     ) -> Result<JobRecord, SupervisorError> {
         let mut child = child;
         let child_stdout = child.stdout.take();
-        let outcome = {
+        let telemetry = Arc::new(std::sync::Mutex::new(LiveRunTelemetry::new()));
+        let (watchdog_stop_tx, watchdog_stop_rx) = tokio::sync::watch::channel(false);
+        let (outcome, effective_wall_secs) = {
             let mut guard = self.inner.lock().await;
+            let wall_secs = updated.spec.max_wall_secs.or(guard.max_wall_secs);
             let was_cancelled = guard.cancel_admitting;
             let is_shutting_down = guard.shutting_down;
             let saw_started = guard.saw_started_during_admit;
-            if was_cancelled {
+            let out = if was_cancelled {
                 AdmitOutcome::Cancelled(child)
             } else if is_shutting_down {
                 AdmitOutcome::ShuttingDown(child)
@@ -532,24 +657,24 @@ impl TrainerSupervisor {
                     pid,
                     child,
                     worker_log,
+                    telemetry: telemetry.clone(),
+                    watchdog: WatchdogGuard(Some(watchdog_stop_tx)),
                 });
                 AdmitOutcome::Published
-            }
+            };
+            (out, wall_secs)
         };
 
         match outcome {
             AdmitOutcome::Published => {
-                self.set_active_progress(&job_id, JobPhase::RunningSft, None);
-                self.finalizing_notify.notify_waiters();
-                if let Some(stdout) = child_stdout {
-                    Self::spawn_worker_progress_reader(
-                        self.clone(),
-                        job_id.clone(),
-                        claim_token,
-                        stdout,
-                    );
-                }
-                Self::spawn_worker_exit_watcher(self.clone(), job_id);
+                self.start_published_monitors(
+                    &job_id,
+                    claim_token,
+                    child_stdout,
+                    telemetry,
+                    effective_wall_secs,
+                    watchdog_stop_rx,
+                );
                 Ok(updated)
             }
             AdmitOutcome::Cancelled(raced_child) => {
@@ -575,27 +700,66 @@ impl TrainerSupervisor {
                 })
             }
             AdmitOutcome::Preempted(active_inferences, raced_child) => {
-                let sup = self.clone();
-                let handle = tokio::spawn(async move {
-                    reap_process_group(pid, raced_child).await;
-                    sup.persist_pending(
-                        job_id.clone(),
-                        PendingTransition {
-                            claim_token,
-                            phase: JobPhase::Preempted,
-                            detail: "preempted immediately for concurrent local inference"
-                                .to_string(),
-                            promoted_gguf: None,
-                            is_rollback: false,
-                        },
-                    )
+                self.reap_and_persist_raced_preemption(job_id, claim_token, pid, raced_child)
                     .await;
-                    sup.clear_finalizing(&job_id).await;
-                });
-                let _ = handle.await;
                 Err(SupervisorError::AdmissionDenied { active_inferences })
             }
         }
+    }
+
+    async fn reap_and_persist_raced_preemption(
+        &self,
+        job_id: JobId,
+        claim_token: Option<String>,
+        pid: Option<u32>,
+        raced_child: Child,
+    ) {
+        let sup = self.clone();
+        let handle = tokio::spawn(async move {
+            reap_process_group(pid, raced_child).await;
+            sup.persist_pending(
+                job_id.clone(),
+                PendingTransition {
+                    claim_token,
+                    phase: JobPhase::Preempted,
+                    detail: "preempted immediately for concurrent local inference".to_string(),
+                    promoted_gguf: None,
+                    is_rollback: false,
+                },
+            )
+            .await;
+            sup.clear_finalizing(&job_id).await;
+        });
+        let _ = handle.await;
+    }
+    fn start_published_monitors(
+        &self,
+        job_id: &JobId,
+        claim_token: Option<String>,
+        child_stdout: Option<tokio::process::ChildStdout>,
+        telemetry: Arc<std::sync::Mutex<LiveRunTelemetry>>,
+        effective_wall_secs: Option<u64>,
+        watchdog_stop_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        self.set_active_progress(job_id, JobPhase::RunningSft, None);
+        self.finalizing_notify.notify_waiters();
+        if let Some(stdout) = child_stdout {
+            Self::spawn_worker_progress_reader(
+                self.clone(),
+                job_id.clone(),
+                claim_token.clone(),
+                stdout,
+            );
+        }
+        Self::spawn_telemetry_and_wall_watchdog(
+            self.clone(),
+            job_id.clone(),
+            claim_token,
+            telemetry,
+            effective_wall_secs,
+            watchdog_stop_rx,
+        );
+        Self::spawn_worker_exit_watcher(self.clone(), job_id.clone());
     }
 }
 

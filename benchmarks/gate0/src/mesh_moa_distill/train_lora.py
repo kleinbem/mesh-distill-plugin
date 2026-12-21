@@ -284,9 +284,11 @@ def run_training(config: dict[str, Any]) -> dict[str, Any]:
     eval_dataset = None
     if config.get("eval_file"):
         raw_eval = load_dataset("json", data_files=config["eval_file"], split="train")
-        eval_dataset = raw_eval.map(_to_pc, remove_columns=list(raw_eval.column_names)).filter(
+        filtered_eval = raw_eval.map(_to_pc, remove_columns=list(raw_eval.column_names)).filter(
             _fits_eos_safe
         )
+        if len(filtered_eval) > 0:
+            eval_dataset = filtered_eval
 
     eff_batch = max(1, int(preset["batch_size"]) * int(preset["grad_accum"]))
     est_steps = max(1, math.ceil(len(train_dataset) / eff_batch) * int(preset["epochs"]))
@@ -300,6 +302,14 @@ def run_training(config: dict[str, Any]) -> dict[str, Any]:
         bias="none",
         task_type="CAUSAL_LM",
         target_modules=config["target_modules"],
+    )
+    save_steps_raw = config.get("save_steps")
+    save_steps = (
+        save_steps_raw
+        if isinstance(save_steps_raw, int)
+        and not isinstance(save_steps_raw, bool)
+        and save_steps_raw > 0
+        else None
     )
     sft_args = SFTConfig(
         output_dir=str(out_dir),
@@ -318,7 +328,9 @@ def run_training(config: dict[str, Any]) -> dict[str, Any]:
         warmup_steps=warmup_steps,
         logging_steps=5,
         eval_strategy="epoch" if eval_dataset is not None else "no",
-        save_strategy="epoch",
+        save_strategy="steps" if save_steps is not None else "epoch",
+        save_steps=save_steps if save_steps is not None else 500,
+        save_total_limit=2,
         seed=config["seed"],
         bf16=compute_dtype == torch.bfloat16,
         # With 4-bit NF4 on FP16-only GPUs (e.g. T4), bnb_4bit_compute_dtype=float16 already runs
@@ -365,7 +377,8 @@ def run_training(config: dict[str, Any]) -> dict[str, Any]:
         peft_config=peft_config,
         callbacks=callbacks,
     )
-    train_output = trainer.train()
+    resume_ckpt = config.get("resume_from_checkpoint")
+    train_output = trainer.train(resume_from_checkpoint=resume_ckpt)
     wall_secs = round(time.monotonic() - t0, 2)
 
     import shutil
@@ -442,6 +455,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional transformers attn_implementation override (e.g. eager or sdpa)",
     )
     parser.add_argument(
+        "--save-steps",
+        type=int,
+        default=None,
+        help="Optional optimizer-step checkpoint interval for mid-epoch preemption resume",
+    )
+    parser.add_argument(
+        "--resume-from-checkpoint",
+        default=None,
+        help="Optional checkpoint-* directory to resume interrupted SFT training",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate dataset and print resolved training config without requiring torch/CUDA",
@@ -469,6 +493,10 @@ def main(argv: list[str] | None = None) -> int:
         lora_alpha=args.lora_alpha,
     )
     config["attn_implementation"] = args.attn_implementation
+    if args.save_steps is not None and args.save_steps > 0:
+        config["save_steps"] = args.save_steps
+    if args.resume_from_checkpoint:
+        config["resume_from_checkpoint"] = args.resume_from_checkpoint
     config["train_examples"] = row_count
     config["eval_examples"] = eval_count
 

@@ -1170,7 +1170,9 @@ pub struct PromotedSlotStatus {
 
 const MAX_ACTIVE_SLOT_JSON_BYTES: u64 = 1024 * 1024;
 
-fn open_regular_readonly_nofollow(path: &Path) -> Result<(File, fs::Metadata), ExportError> {
+pub(crate) fn open_regular_readonly_nofollow(
+    path: &Path,
+) -> Result<(File, fs::Metadata), ExportError> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {

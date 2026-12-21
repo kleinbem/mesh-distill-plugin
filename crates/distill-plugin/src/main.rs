@@ -8,9 +8,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use distill_core::{
-    DraftRecovery, JobId, JobPhase, JobSpec, JobStore, PrepareOptions, SchemaMode, Split, TaskSpec,
-    VerificationMode, inspect_capture_file, load_tasks, prepare_dataset,
-    prepare_open_traffic_dataset, prune_capture_file,
+    DraftRecovery, IngestOptions, JobId, JobPhase, JobSpec, JobStore, PrepareOptions, SchemaMode,
+    Split, TaskSpec, VerificationMode, inspect_capture_file, load_tasks,
+    normalize_consented_dataset, prepare_dataset, prepare_open_traffic_dataset, prune_capture_file,
 };
 use distill_export::{
     DatasetStageSpec, ExportBackend, ModelStageSpec, build_export_plan, inspect_promoted_slot,
@@ -31,7 +31,7 @@ use mesh_distill::mesh_adapter::{build_manifest, resolved_plugin_name_from_env, 
 use mesh_distill::paths::{
     default_promoted_slot_dir, render_init_config_toml, resolve_effective_worker_python,
 };
-use mesh_distill::post_train::{PostTrainOptions, build_post_train_pipeline};
+use mesh_distill::post_train::{PostTrainOptions, build_post_train_pipeline, promote_job_artifact};
 use mesh_distill::setup_worker::{SetupWorkerOptions, execute_setup_worker};
 use mesh_distill::supervisor::{PreemptPolicy, TrainerSupervisor, terminate_recorded_worker_group};
 use mesh_distill::worker_log::read_job_logs;
@@ -452,6 +452,49 @@ fn cmd_setup_worker(opts: &SetupWorkerOptions) -> Result<()> {
     Ok(())
 }
 
+fn cmd_ingest(inputs: &[std::path::PathBuf], out_dir: &Path, opts: &IngestOptions) -> Result<()> {
+    let manifest = normalize_consented_dataset(inputs, out_dir, opts)?;
+    println!("{}", serde_json::to_string_pretty(&manifest)?);
+    Ok(())
+}
+
+fn cmd_job_plan(
+    store: &JobStore,
+    plugin_args: &mesh_distill::cli::PluginArgs,
+    args: mesh_distill::cli::JobPlanArgs,
+) -> Result<()> {
+    let mut spec = JobSpec::new(args.base_model, args.train_sft, args.output_dir);
+    spec.base_model_revision = args.base_model_revision;
+    spec.recipe = args.recipe;
+    spec.val_sft_path = args.val_sft;
+    spec.train_dpo_path = args.train_dpo;
+    spec.max_seq_len = args.max_seq_len;
+    spec.lora_r = args.lora_r;
+    spec.lora_alpha = args.lora_alpha;
+    spec.checkpoint_interval_steps = args.checkpoint_interval_steps;
+    spec.max_wall_secs = args.max_wall_secs;
+    spec.license = args.license;
+    spec.post_train = build_post_train_pipeline(PostTrainOptions {
+        export_gguf: args.export_gguf,
+        skippy_quantize_bin: args.skippy_quantize,
+        promote_base_report: args.promote_base_report,
+        promote_tuned_report: args.promote_tuned_report,
+        promote_eval_url: args.promote_eval_url,
+        promote_auto_serve: args.promote_auto_serve,
+        promote_eval_ctx_size: args.promote_eval_ctx_size,
+        promote_mesh_llm_bin: if args.promote_auto_serve && plugin_args.mesh_llm != "mesh-llm" {
+            Some(std::path::PathBuf::from(&plugin_args.mesh_llm))
+        } else {
+            None
+        },
+        promote_tasks: args.promote_tasks,
+        promote_slot_dir: args.promote_slot_dir,
+    })?;
+    let rec = store.plan(spec)?;
+    println!("{}", serde_json::to_string_pretty(&rec)?);
+    Ok(())
+}
+
 fn dispatch_command(cli: Cli) -> Result<()> {
     let plugin_args = cli.plugin_args;
     match cli.command {
@@ -514,7 +557,6 @@ fn dispatch_command(cli: Cli) -> Result<()> {
                 &opts,
             )
         }
-        Some(Command::Capture { action }) => cmd_capture(action),
         Some(Command::Grade {
             base_url,
             model,
@@ -555,6 +597,26 @@ fn dispatch_artifact_or_job_command(
     command: Command,
 ) -> Result<()> {
     match command {
+        Command::Ingest {
+            inputs,
+            format,
+            out_dir,
+            val,
+            test,
+            secret_policy,
+            redact_emails,
+        } => cmd_ingest(
+            &inputs,
+            &out_dir,
+            &IngestOptions {
+                format,
+                secret_policy,
+                redact_emails,
+                val_path: val,
+                test_path: test,
+            },
+        ),
+        Command::Capture { action } => cmd_capture(action),
         Command::ExportPlan {
             base_model,
             adapter_dir,
@@ -609,34 +671,7 @@ fn dispatch_artifact_or_job_command(
 fn run_job_cli(plugin_args: &mesh_distill::cli::PluginArgs, action: JobCmd) -> Result<()> {
     let store = JobStore::open(plugin_args.resolved_jobs_dir()).context("open JobStore")?;
     match action {
-        JobCmd::Plan(args) => {
-            let mut spec = JobSpec::new(args.base_model, args.train_sft, args.output_dir);
-            spec.train_dpo_path = args.train_dpo;
-            spec.max_seq_len = args.max_seq_len;
-            spec.lora_r = args.lora_r;
-            spec.lora_alpha = args.lora_alpha;
-            spec.post_train = build_post_train_pipeline(PostTrainOptions {
-                export_gguf: args.export_gguf,
-                skippy_quantize_bin: args.skippy_quantize,
-                promote_base_report: args.promote_base_report,
-                promote_tuned_report: args.promote_tuned_report,
-                promote_eval_url: args.promote_eval_url,
-                promote_auto_serve: args.promote_auto_serve,
-                promote_eval_ctx_size: args.promote_eval_ctx_size,
-                promote_mesh_llm_bin: if args.promote_auto_serve
-                    && plugin_args.mesh_llm != "mesh-llm"
-                {
-                    Some(std::path::PathBuf::from(&plugin_args.mesh_llm))
-                } else {
-                    None
-                },
-                promote_tasks: args.promote_tasks,
-                promote_slot_dir: args.promote_slot_dir,
-            })?;
-            let rec = store.plan(spec)?;
-            println!("{}", serde_json::to_string_pretty(&rec)?);
-            Ok(())
-        }
+        JobCmd::Plan(args) => cmd_job_plan(&store, plugin_args, *args),
         JobCmd::Status { job_id } => {
             let id = JobId::try_new(job_id)?;
             let rec = store.load(&id)?;
@@ -678,6 +713,33 @@ fn run_job_cli(plugin_args: &mesh_distill::cli::PluginArgs, action: JobCmd) -> R
             println!("{}", serde_json::to_string_pretty(&logs)?);
             Ok(())
         }
+        JobCmd::Promote {
+            job_id,
+            base_report,
+            tuned_report,
+            slot_dir,
+            allow_unverified_digest,
+        } => {
+            let id = JobId::try_new(job_id)?;
+            let (slot, verdict, bundle) = promote_job_artifact(
+                &store,
+                &id,
+                base_report.as_deref(),
+                tuned_report.as_deref(),
+                slot_dir.as_deref(),
+                allow_unverified_digest,
+            )
+            .map_err(anyhow::Error::msg)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "slot": slot,
+                    "verdict": verdict,
+                    "bundle": bundle,
+                }))?
+            );
+            Ok(())
+        }
     }
 }
 
@@ -707,6 +769,16 @@ fn run_standalone_job(
         sup.set_mesh_llm_bin(plugin_args.mesh_llm.clone());
         if plugin_args.max_temp_celsius.is_some() {
             sup.set_max_temp_celsius(plugin_args.max_temp_celsius).await;
+        }
+        if plugin_args.min_free_disk_gib.is_some() {
+            sup.set_min_free_disk_gib(plugin_args.min_free_disk_gib)
+                .await;
+        }
+        if plugin_args.max_power_mw.is_some() {
+            sup.set_max_power_mw(plugin_args.max_power_mw).await;
+        }
+        if plugin_args.max_wall_secs.is_some() {
+            sup.set_max_wall_secs(plugin_args.max_wall_secs).await;
         }
         if plugin_args.auto_resume_idle_secs > 0 {
             sup.set_auto_resume_cooldown(Some(Duration::from_secs(

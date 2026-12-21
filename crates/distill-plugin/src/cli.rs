@@ -93,6 +93,33 @@ pub struct PluginArgs {
         value_parser = clap::value_parser!(u32).range(40..=110)
     )]
     pub max_temp_celsius: Option<u32>,
+
+    /// Optional minimum free disk space in GiB (`1..=10000`) required on `output_dir` before admitting a job.
+    #[arg(
+        long,
+        global = true,
+        env = "MESH_DISTILL_MIN_FREE_DISK_GIB",
+        value_parser = clap::value_parser!(u32).range(1..=10_000)
+    )]
+    pub min_free_disk_gib: Option<u32>,
+
+    /// Optional maximum Jetson INA3221 board power in milliwatts (`1000..=1000000`) before deferring training admission.
+    #[arg(
+        long,
+        global = true,
+        env = "MESH_DISTILL_MAX_POWER_MW",
+        value_parser = clap::value_parser!(u64).range(1_000..=1_000_000)
+    )]
+    pub max_power_mw: Option<u64>,
+
+    /// Optional default per-job wall-time ceiling in seconds (`60..=604800`) before clean checkpoint preemption.
+    #[arg(
+        long,
+        global = true,
+        env = "MESH_DISTILL_MAX_WALL_SECS",
+        value_parser = clap::value_parser!(u64).range(60..=604_800)
+    )]
+    pub max_wall_secs: Option<u64>,
 }
 
 impl PluginArgs {
@@ -186,6 +213,31 @@ pub enum Command {
         #[arg(long)]
         holdout_tasks: Option<PathBuf>,
         /// How to handle credentials/secrets detected in captured turns (`redact`, `drop`, or `off`).
+        #[arg(long, default_value = "redact")]
+        secret_policy: distill_core::SecretPolicy,
+        /// Also scrub or drop email addresses in addition to credentials/secrets.
+        #[arg(long)]
+        redact_emails: bool,
+    },
+
+    /// Normalize explicit consented JSONL (`chat`, `tools`, `completions`, `text`) into redacted `train_sft.jsonl` + split SHA-256 `manifest.json`.
+    Ingest {
+        /// One or more explicit consented training JSONL files.
+        #[arg(long = "input", required = true, num_args = 1..)]
+        inputs: Vec<PathBuf>,
+        /// Input JSONL schema (`auto`, `chat`, `tools`, `completions`, or `text`).
+        #[arg(long, default_value = "auto")]
+        format: distill_core::DatasetFormat,
+        /// Destination directory for `train_sft.jsonl`, optional `val_sft.jsonl`, and `manifest.json`.
+        #[arg(long, default_value = "data/ingested")]
+        out_dir: PathBuf,
+        /// Optional explicit held-out validation JSONL split normalized to `val_sft.jsonl` and hashed.
+        #[arg(long)]
+        val: Option<PathBuf>,
+        /// Optional explicit held-out test JSONL split hashed into `manifest.json`.
+        #[arg(long)]
+        test: Option<PathBuf>,
+        /// How to handle credentials/secrets (`redact`, `drop`, or `off`).
         #[arg(long, default_value = "redact")]
         secret_policy: distill_core::SecretPolicy,
         /// Also scrub or drop email addresses in addition to credentials/secrets.
@@ -408,9 +460,18 @@ pub struct JobPlanArgs {
     /// Base Hugging Face model ID.
     #[arg(long, default_value = "Qwen/Qwen3-4B")]
     pub base_model: String,
+    /// Optional pinned Hugging Face revision/commit SHA for `base_model`.
+    #[arg(long)]
+    pub base_model_revision: Option<String>,
+    /// Typed training recipe (`sft-lora` or `sft-dpo-lora`).
+    #[arg(long)]
+    pub recipe: Option<distill_core::TrainRecipe>,
     /// Path to `train_sft.jsonl`.
     #[arg(long)]
     pub train_sft: PathBuf,
+    /// Optional path to held-out validation `val_sft.jsonl`.
+    #[arg(long)]
+    pub val_sft: Option<PathBuf>,
     /// Optional path to `train_dpo.jsonl`.
     #[arg(long)]
     pub train_dpo: Option<PathBuf>,
@@ -426,6 +487,15 @@ pub struct JobPlanArgs {
     /// `LoRA` scaling factor `alpha`.
     #[arg(long, default_value_t = 32)]
     pub lora_alpha: u32,
+    /// Optional mid-epoch checkpoint save cadence in optimizer steps (`1..=10000`).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+    pub checkpoint_interval_steps: Option<u32>,
+    /// Optional per-job wall-time ceiling in seconds (`60..=604800`) before clean checkpoint preemption.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(60..=604_800))]
+    pub max_wall_secs: Option<u64>,
+    /// Optional SPDX license or provenance declaration recorded in `bundle-manifest.json`.
+    #[arg(long)]
+    pub license: Option<String>,
     /// Run post-training GGUF conversion and quantization (`ExportingGguf`).
     #[arg(long)]
     pub export_gguf: bool,
@@ -484,6 +554,23 @@ pub enum JobCmd {
         /// Maximum trailing lines to show per log file (`1..=500`).
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=500))]
         lines: u16,
+    },
+    /// Promote a completed job's exported GGUF into the active slot after `#2575` Go/No-Go verification.
+    Promote {
+        /// Target job identifier.
+        job_id: String,
+        /// Optional baseline evaluation report JSON (defaults to job's configured base report).
+        #[arg(long)]
+        base_report: Option<PathBuf>,
+        /// Optional tuned evaluation report JSON (defaults to `<output_dir>/export/eval-tuned.json`).
+        #[arg(long)]
+        tuned_report: Option<PathBuf>,
+        /// Optional promotion slot directory (`active.json`, defaults to `$XDG_STATE_HOME/mesh-distill/promoted`).
+        #[arg(long)]
+        slot_dir: Option<PathBuf>,
+        /// Allow promoting when `tuned_report` does not carry `tasks_sha256` / `model_sha256`.
+        #[arg(long)]
+        allow_unverified_digest: bool,
     },
 }
 

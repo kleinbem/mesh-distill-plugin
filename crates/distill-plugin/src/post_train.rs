@@ -1,6 +1,7 @@
 //! Post-training GGUF quantization, `#2575` Go/No-Go gate evaluation, and atomic slot promotion.
 
 use std::fs;
+use std::io::Read as _;
 use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
@@ -11,15 +12,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use distill_core::{
-    JobError, JobId, JobPhase, JobProgress, JobRecord, JobSpec, JobStore, PostTrainPipeline,
-    PostTrainPromoteSpec, PostTrainQuantizeSpec, Split, sha256_file,
+    BundleManifest, JobError, JobId, JobPhase, JobProgress, JobRecord, JobSpec, JobStore,
+    PostTrainPipeline, PostTrainPromoteSpec, PostTrainQuantizeSpec, Split, sha256_file,
 };
 use distill_export::{
-    ArtifactManifest, ExportBackend, ExportError, ExportPlan, PromotedSlot, build_export_plan,
-    execute_quantize_plan_cancellable, promote_verified_if_go,
+    ArtifactManifest, BundleAssemblyInput, ExportBackend, ExportError, ExportPlan, PromotedSlot,
+    assemble_and_write_bundle_manifest, build_export_plan, execute_quantize_plan_cancellable,
+    promote_verified_if_go,
 };
 use distill_verify::{
-    EvalReport, GateThresholds, evaluate_go_no_go, validate_matched_cohort, validate_report_summary,
+    EvalReport, GateThresholds, GoNoGoVerdict, evaluate_go_no_go, validate_matched_cohort,
+    validate_report_summary,
 };
 use serde::Deserialize;
 
@@ -169,6 +172,10 @@ pub fn candidate_quant_stem(job_id: &JobId, spec: &JobSpec) -> String {
     )
 }
 
+pub(crate) fn resolve_trained_adapter_dir_pub(job_id: &JobId, spec: &JobSpec) -> PathBuf {
+    resolve_trained_adapter_dir(job_id, spec)
+}
+
 fn resolve_trained_adapter_dir(job_id: &JobId, spec: &JobSpec) -> PathBuf {
     let marker_path = spec.output_dir.join("export").join("selected_adapter.json");
     if let Ok(raw) = fs::read_to_string(&marker_path)
@@ -223,7 +230,7 @@ fn build_job_export_plan(
     let slug = candidate_model_slug(job_id, &spec.base_model);
     build_export_plan(
         &spec.base_model,
-        None,
+        spec.base_model_revision.clone(),
         &adapter_dir,
         &work_dir,
         &spec.quant_type,
@@ -284,9 +291,41 @@ pub(crate) fn try_reconcile_abandoned_post_train(
     )
 }
 
+const MAX_EVAL_REPORT_BYTES: u64 = 16 * 1024 * 1024;
+
 fn load_eval_report_json(path: &Path) -> Result<EvalReport, String> {
-    let raw = fs::read_to_string(path)
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("refusing symlinked report {}", path.display()));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("failed opening report {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed inspecting report {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("refusing non-regular report {}", path.display()));
+    }
+    let mut raw = String::new();
+    file.take(MAX_EVAL_REPORT_BYTES.saturating_add(1))
+        .read_to_string(&mut raw)
         .map_err(|e| format!("failed reading report {}: {e}", path.display()))?;
+    if raw.len() as u64 > MAX_EVAL_REPORT_BYTES {
+        return Err(format!(
+            "report {} exceeds {} byte limit",
+            path.display(),
+            MAX_EVAL_REPORT_BYTES
+        ));
+    }
     serde_json::from_str(&raw).map_err(|e| format!("failed parsing report {}: {e}", path.display()))
 }
 
@@ -997,7 +1036,7 @@ fn run_promote_stage(
                 slot.active_gguf
             })
         });
-    match commit_res {
+    let outcome = match commit_res {
         Ok(Ok(_record)) => PostTrainOutcome::AlreadyPersisted,
         Ok(Err(ExportError::GateRejected)) => PostTrainOutcome::RejectedByGate {
             detail: format!(
@@ -1023,6 +1062,182 @@ fn run_promote_stage(
                 }
             }
         }
+    };
+    if !matches!(outcome, PostTrainOutcome::Superseded) {
+        record_promote_bundle_manifest(job_id, spec, plan, manifest, &verdict, &outcome);
+    }
+    outcome
+}
+
+fn record_promote_bundle_manifest(
+    job_id: &JobId,
+    spec: &JobSpec,
+    plan: &ExportPlan,
+    manifest: &ArtifactManifest,
+    verdict: &GoNoGoVerdict,
+    outcome: &PostTrainOutcome,
+) {
+    let promoted_ok = matches!(
+        outcome,
+        PostTrainOutcome::AlreadyPersisted | PostTrainOutcome::PromotedPending { .. }
+    );
+    let gate_label = match verdict.decision {
+        distill_verify::Decision::Go => "GO",
+        distill_verify::Decision::NoGo => "NO-GO",
+    };
+    let adapter_dir = resolve_trained_adapter_dir(job_id, spec);
+    if let Err(err) = assemble_and_write_bundle_manifest(&BundleAssemblyInput {
+        job_id,
+        spec,
+        adapter_dir: &adapter_dir,
+        quant_gguf_path: Some(&plan.quant_gguf),
+        quant_gguf_sha256: manifest.quant_gguf_sha256.as_deref(),
+        gate_decision: Some(gate_label),
+        promoted_slot_active: Some(promoted_ok),
+        supervisor_elapsed_secs: None,
+        peak_temp_celsius: None,
+        peak_power_mw: None,
+    }) {
+        tracing::warn!("failed updating bundle-manifest.json after promotion for {job_id}: {err}");
+    }
+}
+
+/// Promote a completed job's exported quantized GGUF into `slot_dir` after validating `#2575`
+/// Base vs. Tuned Go/No-Go gates, then update `<output_dir>/bundle-manifest.json`.
+///
+/// # Errors
+///
+/// Returns an actionable error string if the job, GGUF, or evaluation reports are missing,
+/// invalid, mismatched, or fail Go/No-Go gating.
+pub fn promote_job_artifact(
+    store: &JobStore,
+    job_id: &JobId,
+    base_report_override: Option<&Path>,
+    tuned_report_override: Option<&Path>,
+    slot_dir_override: Option<&Path>,
+    allow_unverified_digest: bool,
+) -> Result<(PromotedSlot, GoNoGoVerdict, BundleManifest), String> {
+    let rec = store.load(job_id).map_err(|e| e.to_string())?;
+    if !matches!(rec.phase, JobPhase::Succeeded | JobPhase::RejectedByGate) {
+        return Err(format!(
+            "job {job_id} is in phase {} (only Succeeded or RejectedByGate jobs can be promoted)",
+            rec.phase
+        ));
+    }
+    let spec = &rec.spec;
+    let quant_gguf = spec
+        .output_dir
+        .join("export")
+        .join("gguf")
+        .join(format!("{}.gguf", candidate_quant_stem(job_id, spec)));
+    if !fs::symlink_metadata(&quant_gguf).is_ok_and(|m| m.file_type().is_file()) {
+        return Err(format!(
+            "job {job_id} has no regular exported GGUF at {} (run with --export-gguf first)",
+            quant_gguf.display()
+        ));
+    }
+    let prom_spec = spec.post_train.as_ref().and_then(|pt| pt.promote.as_ref());
+    let base_report_path = base_report_override
+        .map(Path::to_path_buf)
+        .or_else(|| prom_spec.map(|p| p.base_report_path.clone()))
+        .ok_or_else(|| {
+            format!("job {job_id} has no configured base report; pass --base-report <PATH>")
+        })?;
+    let default_job_tuned = spec
+        .output_dir
+        .join("export")
+        .join(format!("eval-tuned-{job_id}.json"));
+    let default_tuned = spec.output_dir.join("export").join("eval-tuned.json");
+    let tuned_report_path = tuned_report_override
+        .map(Path::to_path_buf)
+        .or_else(|| prom_spec.and_then(|p| p.tuned_report_path.clone()))
+        .or_else(|| {
+            fs::symlink_metadata(&default_job_tuned)
+                .is_ok_and(|m| m.file_type().is_file())
+                .then_some(default_job_tuned)
+        })
+        .or_else(|| {
+            fs::symlink_metadata(&default_tuned)
+                .is_ok_and(|m| m.file_type().is_file())
+                .then_some(default_tuned)
+        })
+        .ok_or_else(|| {
+            format!("job {job_id} has no tuned evaluation report; pass --tuned-report <PATH>")
+        })?;
+    let slot_dir = slot_dir_override
+        .map(Path::to_path_buf)
+        .or_else(|| prom_spec.map(|p| p.slot_dir.clone()))
+        .unwrap_or_else(default_promoted_slot_dir);
+
+    let base = load_eval_report_json(&base_report_path)?;
+    let tuned = load_eval_report_json(&tuned_report_path)?;
+    validate_report_summary(&base).map_err(|r| format!("invalid base report summary: {r}"))?;
+    validate_report_summary(&tuned).map_err(|r| format!("invalid tuned report summary: {r}"))?;
+    validate_matched_cohort(&base, &tuned).map_err(|r| format!("cohort mismatch: {r}"))?;
+    if !allow_unverified_digest {
+        if tuned.tasks_sha256.is_none() {
+            return Err("refusing promotion: reports lack tasks_sha256".to_string());
+        }
+        if tuned.model_sha256.is_none() {
+            return Err("refusing promotion: tuned report lacks model_sha256".to_string());
+        }
+    }
+    let verdict = evaluate_go_no_go(&base.summary, &tuned.summary, GateThresholds::default());
+    let slot = promote_verified_if_go(
+        &quant_gguf,
+        &verdict,
+        tuned.model_sha256.as_deref(),
+        &slot_dir,
+    )
+    .map_err(|e| e.to_string())?;
+    let detail = format!(
+        "passed Go/No-Go gate (reasoning {:+.1}, strict_pass {:+.1} pp) and promoted into {}",
+        verdict.eval_reasoning_delta,
+        verdict.eval_strict_pass_pp_delta,
+        slot_dir.display()
+    );
+    store
+        .record_promoted_gguf(job_id, slot.active_gguf.clone(), detail)
+        .map_err(|e| format!("failed recording promoted GGUF in job store: {e}"))?;
+    let adapter_dir = resolve_trained_adapter_dir(job_id, spec);
+    let bundle = assemble_and_write_bundle_manifest(&BundleAssemblyInput {
+        job_id,
+        spec,
+        adapter_dir: &adapter_dir,
+        quant_gguf_path: Some(&quant_gguf),
+        quant_gguf_sha256: Some(&slot.active_sha256),
+        gate_decision: Some("GO"),
+        promoted_slot_active: Some(true),
+        supervisor_elapsed_secs: None,
+        peak_temp_celsius: None,
+        peak_power_mw: None,
+    })
+    .map_err(|e| e.to_string())?;
+    Ok((slot, verdict, bundle))
+}
+
+fn record_quantize_bundle_manifest(
+    job_id: &JobId,
+    spec: &JobSpec,
+    plan: &ExportPlan,
+    manifest: &ArtifactManifest,
+) {
+    let adapter_dir = resolve_trained_adapter_dir(job_id, spec);
+    if let Err(err) = assemble_and_write_bundle_manifest(&BundleAssemblyInput {
+        job_id,
+        spec,
+        adapter_dir: &adapter_dir,
+        quant_gguf_path: Some(&plan.quant_gguf),
+        quant_gguf_sha256: manifest.quant_gguf_sha256.as_deref(),
+        gate_decision: None,
+        promoted_slot_active: Some(false),
+        supervisor_elapsed_secs: None,
+        peak_temp_celsius: None,
+        peak_power_mw: None,
+    }) {
+        tracing::warn!(
+            "failed updating bundle-manifest.json after GGUF export for {job_id}: {err}"
+        );
     }
 }
 
@@ -1094,6 +1309,7 @@ where
     };
     on_progress(JobPhase::ExportingGguf, quant_done.clone());
     let _ = store.update_progress_for_claim(job_id, active_tok, quant_done);
+    record_quantize_bundle_manifest(job_id, spec, &plan, &manifest);
 
     let Some(prom_spec) = &pipeline.promote else {
         return PostTrainOutcome::Completed {

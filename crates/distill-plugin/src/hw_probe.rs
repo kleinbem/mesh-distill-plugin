@@ -83,6 +83,9 @@ pub struct PreflightReport {
     /// Maximum detected GPU or Linux `SoC` thermal-zone temperature in degrees Celsius.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_temp_celsius: Option<u32>,
+    /// Available free disk space in MiB on the filesystem hosting the default jobs directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_disk_mib: Option<u64>,
     /// Probed NVIDIA GPU devices.
     pub gpus: Vec<GpuDeviceInfo>,
     /// Detected `mesh-llm --version` banner.
@@ -332,6 +335,61 @@ pub fn probe_max_temp_celsius() -> Option<u32> {
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
         (None, None) => None,
+    }
+}
+
+/// Probe instantaneous Jetson INA3221 board power draw in milliwatts, if available.
+#[must_use]
+pub fn probe_board_power_mw() -> Option<u64> {
+    probe_jetson_ina3221_mw()
+}
+
+/// Probe available free disk space in MiB for the filesystem containing `path`
+/// (walking up to the nearest existing ancestor when `path` has not been created yet).
+#[must_use]
+pub fn probe_free_disk_mib(path: &Path) -> Option<u64> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut target = path;
+        while !target.exists() {
+            match target.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => target = parent,
+                _ => {
+                    target = Path::new(".");
+                    break;
+                }
+            }
+        }
+        let c_path = CString::new(target.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs =
+            // SAFETY: `libc::statvfs` is a plain C POD struct valid for zero-initialization.
+            unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is a valid writable pointer.
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &raw mut stat) };
+        if rc != 0 {
+            return None;
+        }
+        let block_size = if stat.f_frsize > 0 {
+            stat.f_frsize
+        } else {
+            stat.f_bsize
+        };
+        if block_size == 0 {
+            return None;
+        }
+        let avail_bytes = u128::from(stat.f_bavail).saturating_mul(u128::from(block_size));
+        u64::try_from(avail_bytes / (1024 * 1024)).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -667,6 +725,7 @@ pub fn run_preflight(mesh_llm_bin: &str, worker_python: &str) -> PreflightReport
         None
     };
     let max_temp_celsius = probe_max_temp_celsius();
+    let free_disk_mib = probe_free_disk_mib(&crate::paths::default_jobs_dir());
     let mut gpus = probe_nvidia_gpus(jetson_tegra, mem_total_mib, mem_available_mib);
     let apple_silicon = std::env::consts::OS == "macos" && std::env::consts::ARCH == "aarch64";
     if gpus.is_empty() {
@@ -683,6 +742,7 @@ pub fn run_preflight(mesh_llm_bin: &str, worker_python: &str) -> PreflightReport
         jetson_tegra,
         board_power_mw,
         max_temp_celsius,
+        free_disk_mib,
         gpus,
         mesh_llm_version: cmd_first_line(&resolved_mesh, &["--version"]),
         jq_version: cmd_first_line("jq", &["--version"]),
@@ -776,5 +836,14 @@ mod tests {
         assert_eq!(parse_thermal_millidegrees("-1000"), None);
         assert_eq!(parse_thermal_millidegrees("250000"), None);
         assert_eq!(parse_thermal_millidegrees("not-a-number"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_free_disk_mib_reports_positive_space_for_uncreated_child() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested = dir.path().join("uncreated").join("output");
+        let free = probe_free_disk_mib(&nested).expect("statvfs must return free MiB");
+        assert!(free > 0);
     }
 }

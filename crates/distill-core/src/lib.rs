@@ -1,6 +1,7 @@
 //! Core types, `#3298` `MoA` capture ingestion, DPO preference mining, manifests, and durable job state.
 
 mod capture;
+mod dataset;
 mod job;
 mod manifest;
 mod redact;
@@ -11,13 +12,14 @@ pub use capture::{
     PreparedProvenanceRow, PreparedSftRow, VerificationMode, prepare_dataset,
     prepare_open_traffic_dataset,
 };
+pub use dataset::{DatasetFormat, IngestManifest, IngestOptions, normalize_consented_dataset};
 pub use job::{
     JobError, JobId, JobPhase, JobProgress, JobRecord, JobSpec, JobStore, LlamaCppExportSpec,
-    PostTrainPipeline, PostTrainPromoteSpec, PostTrainQuantizeSpec,
+    PostTrainPipeline, PostTrainPromoteSpec, PostTrainQuantizeSpec, TrainRecipe,
 };
 pub use manifest::{
-    BundleManifest, PrepareFilters, PrepareManifest, PrepareOutputs, hash_directory, sha256_bytes,
-    sha256_file, sha256_reader,
+    BundleManifest, BundleRunTelemetry, PrepareFilters, PrepareManifest, PrepareOutputs,
+    hash_directory, sha256_bytes, sha256_file, sha256_reader,
 };
 pub use redact::{
     CaptureInspection, CapturePruneSummary, SecretPolicy, inspect_capture_file,

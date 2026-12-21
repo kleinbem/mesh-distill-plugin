@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use distill_core::{
-    DraftRecovery, JobId, JobPhase, JobSpec, PrepareOptions, SecretPolicy, Split, VerificationMode,
-    inspect_capture_file, prepare_dataset, prepare_open_traffic_dataset, prune_capture_file,
+    DatasetFormat, DraftRecovery, IngestOptions, JobId, JobPhase, JobSpec, PrepareOptions,
+    SecretPolicy, Split, TrainRecipe, VerificationMode, inspect_capture_file,
+    normalize_consented_dataset, prepare_dataset, prepare_open_traffic_dataset, prune_capture_file,
 };
 use distill_export::{
     ExportBackend, build_export_plan, inspect_promoted_slot, promote_verified_if_go,
@@ -39,7 +40,7 @@ use crate::cli::{DEFAULT_WORKER_PYTHON, DEFAULT_WORKER_SCRIPT, PluginArgs};
 use crate::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
 use crate::hw_probe::{probe_max_temp_celsius, run_preflight};
 use crate::paths::default_promoted_slot_dir;
-use crate::post_train::{PostTrainOptions, build_post_train_pipeline};
+use crate::post_train::{PostTrainOptions, build_post_train_pipeline, promote_job_artifact};
 use crate::supervisor::{PreemptPolicy, TrainerSupervisor};
 use crate::worker_log::read_job_logs;
 
@@ -187,9 +188,44 @@ const fn default_hundred() -> u32 {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct IngestDatasetOpArgs {
+    input_paths: Vec<String>,
+    out_dir: String,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    val_path: Option<String>,
+    #[serde(default)]
+    test_path: Option<String>,
+    #[serde(default)]
+    secret_policy: Option<String>,
+    #[serde(default)]
+    redact_emails: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PromoteJobOpArgs {
+    job_id: String,
+    #[serde(default)]
+    base_report_path: Option<String>,
+    #[serde(default)]
+    tuned_report_path: Option<String>,
+    #[serde(default)]
+    slot_dir: Option<String>,
+    #[serde(default)]
+    allow_unverified_digest: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct PlanJobOpArgs {
     base_model: String,
+    #[serde(default)]
+    base_model_revision: Option<String>,
+    #[serde(default)]
+    recipe: Option<String>,
     train_sft_path: String,
+    #[serde(default)]
+    val_sft_path: Option<String>,
     #[serde(default)]
     train_dpo_path: Option<String>,
     output_dir: String,
@@ -199,6 +235,12 @@ struct PlanJobOpArgs {
     lora_r: u32,
     #[serde(default = "default_lora_alpha")]
     lora_alpha: u32,
+    #[serde(default)]
+    checkpoint_interval_steps: Option<u32>,
+    #[serde(default)]
+    max_wall_secs: Option<u64>,
+    #[serde(default)]
+    license: Option<String>,
     #[serde(default)]
     export_gguf: bool,
     #[serde(default)]
@@ -335,6 +377,27 @@ fn build_config_schema(plugin_name: &str) -> mesh_llm_plugin::PluginConfigSchema
                 )
                 .default_value(&json!(0)),
         )
+        .setting(
+            config_setting("min_free_disk_gib", config_integer())
+                .description(
+                    "Optional minimum free disk headroom in GiB (0 disables, or 1..=10000) required on output_dir before admitting a job.",
+                )
+                .default_value(&json!(0)),
+        )
+        .setting(
+            config_setting("max_power_mw", config_integer())
+                .description(
+                    "Optional maximum Jetson INA3221 board power in milliwatts (0 disables, or 1000..=1000000) before deferring training admission.",
+                )
+                .default_value(&json!(0)),
+        )
+        .setting(
+            config_setting("max_wall_secs", config_integer())
+                .description(
+                    "Optional default per-job wall-time ceiling in seconds (0 disables, or 60..=604800) before clean checkpoint preemption.",
+                )
+                .default_value(&json!(0)),
+        )
 }
 
 /// Build the Mesh-LLM v3 `PluginManifest` for `mesh-distill`.
@@ -359,6 +422,10 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
         .item(operation::<PrepareOpArgs>(
             "prepare",
             "Ingest #3298 MESH_MOA_CAPTURE_PATH JSONL logs into verified, secret-scrubbed, leak-free SFT and DPO datasets.",
+        ))
+        .item(operation::<IngestDatasetOpArgs>(
+            "ingest_dataset",
+            "Normalize explicit consented chat/tools/completions/text JSONL datasets into redacted train_sft.jsonl + split SHA-256 manifest.",
         ))
         .item(operation::<CaptureInspectOpArgs>(
             "capture_inspect",
@@ -391,6 +458,10 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
         .item(operation::<JobLogsOpArgs>(
             "job_logs",
             "Return bounded trailing lines of worker-<job_id>.log and eval-server-<job_id>.log for job_id.",
+        ))
+        .item(operation::<PromoteJobOpArgs>(
+            "promote_job",
+            "Promote a completed job's exported GGUF into the active slot after #2575 Go/No-Go verification and update bundle-manifest.json.",
         ))
         .item(operation::<CompareOpArgs>(
             "compare",
@@ -659,6 +730,9 @@ fn spawn_status_publisher(
                 "preemptions_total": st.preemptions_total,
                 "auto_resume_idle_secs": st.auto_resume_idle_secs,
                 "max_temp_celsius": st.max_temp_celsius,
+                "min_free_disk_gib": st.min_free_disk_gib,
+                "max_power_mw": st.max_power_mw,
+                "max_wall_secs": st.max_wall_secs,
                 "board_temp_celsius": board_temp_celsius,
                 "job_counts": job_counts,
                 "promoted_slot": promoted_slot,
@@ -872,8 +946,14 @@ fn register_compare_op(router: &mut OperationRouter) {
 }
 
 fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor) {
+    register_plan_job_op(router, supervisor.clone());
+    register_query_job_ops(router, supervisor.clone());
+    register_run_and_cancel_job_ops(router, supervisor);
+}
+
+fn register_plan_job_op(router: &mut OperationRouter, supervisor: TrainerSupervisor) {
     {
-        let sup = supervisor.clone();
+        let sup = supervisor;
         router.add_json::<PlanJobOpArgs, Value, _>(
             json_schema_operation::<PlanJobOpArgs>(
                 "plan_job",
@@ -882,26 +962,42 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
             move |args, _ctx| {
                 let sup = sup.clone();
                 Box::pin(async move {
+                    let non_blank = |s: Option<String>| -> Option<String> {
+                        s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+                    };
                     let mut spec = JobSpec::new(
                         args.base_model,
-                        PathBuf::from(args.train_sft_path),
-                        PathBuf::from(args.output_dir),
+                        PathBuf::from(args.train_sft_path.trim()),
+                        PathBuf::from(args.output_dir.trim()),
                     );
-                    spec.train_dpo_path = args.train_dpo_path.map(PathBuf::from);
+                    spec.base_model_revision = non_blank(args.base_model_revision);
+                    spec.recipe = match non_blank(args.recipe).as_deref() {
+                        Some(raw) => {
+                            Some(TrainRecipe::from_str(raw).map_err(PluginError::invalid_params)?)
+                        }
+                        None => None,
+                    };
+                    spec.val_sft_path = non_blank(args.val_sft_path).map(PathBuf::from);
+                    spec.train_dpo_path = non_blank(args.train_dpo_path).map(PathBuf::from);
                     spec.max_seq_len = args.max_seq_len;
                     spec.lora_r = args.lora_r;
                     spec.lora_alpha = args.lora_alpha;
+                    spec.checkpoint_interval_steps = args.checkpoint_interval_steps;
+                    spec.max_wall_secs = args.max_wall_secs;
+                    spec.license = non_blank(args.license);
                     spec.post_train = build_post_train_pipeline(PostTrainOptions {
                         export_gguf: args.export_gguf,
                         skippy_quantize_bin: None,
-                        promote_base_report: args.promote_base_report_path.map(PathBuf::from),
-                        promote_tuned_report: args.promote_tuned_report_path.map(PathBuf::from),
-                        promote_eval_url: args.promote_eval_base_url,
+                        promote_base_report: non_blank(args.promote_base_report_path)
+                            .map(PathBuf::from),
+                        promote_tuned_report: non_blank(args.promote_tuned_report_path)
+                            .map(PathBuf::from),
+                        promote_eval_url: non_blank(args.promote_eval_base_url),
                         promote_auto_serve: args.promote_auto_serve,
                         promote_eval_ctx_size: args.promote_eval_ctx_size,
                         promote_mesh_llm_bin: None,
-                        promote_tasks: args.promote_tasks_path.map(PathBuf::from),
-                        promote_slot_dir: args.promote_slot_dir.map(PathBuf::from),
+                        promote_tasks: non_blank(args.promote_tasks_path).map(PathBuf::from),
+                        promote_slot_dir: non_blank(args.promote_slot_dir).map(PathBuf::from),
                     })
                     .map_err(|e| PluginError::invalid_params(e.to_string()))?;
                     let rec = tokio::task::spawn_blocking(move || sup.open_store()?.plan(spec))
@@ -918,7 +1014,9 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
             },
         );
     }
+}
 
+fn register_query_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor) {
     {
         let sup = supervisor.clone();
         router.add_json::<JobIdOpArgs, Value, _>(
@@ -942,7 +1040,7 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
     }
 
     {
-        let sup = supervisor.clone();
+        let sup = supervisor;
         router.add_json_default::<EmptyArgs, Value, _>(
             json_schema_operation::<EmptyArgs>(
                 "list_jobs",
@@ -960,8 +1058,6 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
             },
         );
     }
-
-    register_run_and_cancel_job_ops(router, supervisor);
 }
 
 fn register_run_and_cancel_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor) {
@@ -1008,13 +1104,14 @@ fn register_run_and_cancel_job_ops(router: &mut OperationRouter, supervisor: Tra
 }
 
 fn register_job_logs_op(router: &mut OperationRouter, supervisor: TrainerSupervisor) {
+    let logs_sup = supervisor.clone();
     router.add_json::<JobLogsOpArgs, Value, _>(
         json_schema_operation::<JobLogsOpArgs>(
             "job_logs",
             "Return bounded trailing lines of worker-<job_id>.log and eval-server-<job_id>.log for job_id.",
         ),
         move |args, _ctx| {
-            let sup = supervisor.clone();
+            let sup = logs_sup.clone();
             Box::pin(async move {
                 let id = JobId::try_new(args.job_id)
                     .map_err(|e| PluginError::invalid_params(e.to_string()))?;
@@ -1027,6 +1124,107 @@ fn register_job_logs_op(router: &mut OperationRouter, supervisor: TrainerSupervi
                 .map_err(|e| PluginError::internal(format!("job_logs join failed: {e}")))?
                 .map_err(|e| PluginError::invalid_params(e.to_string()))?;
                 serde_json::to_value(snapshot).map_err(|e| PluginError::internal(e.to_string()))
+            })
+        },
+    );
+
+    router.add_json::<PromoteJobOpArgs, Value, _>(
+        json_schema_operation::<PromoteJobOpArgs>(
+            "promote_job",
+            "Promote a completed job's exported GGUF into the active slot after #2575 Go/No-Go verification and update bundle-manifest.json.",
+        ),
+        move |args, _ctx| {
+            let sup = supervisor.clone();
+            Box::pin(async move {
+                let id = JobId::try_new(args.job_id)
+                    .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+                    let store = sup.open_store().map_err(|e| e.to_string())?;
+                    let base = args
+                        .base_report_path
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from);
+                    let tuned = args
+                        .tuned_report_path
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from);
+                    let slot_dir = args
+                        .slot_dir
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from);
+                    let (slot, verdict, bundle) = promote_job_artifact(
+                        &store,
+                        &id,
+                        base.as_deref(),
+                        tuned.as_deref(),
+                        slot_dir.as_deref(),
+                        args.allow_unverified_digest,
+                    )?;
+                    Ok(json!({ "slot": slot, "verdict": verdict, "bundle": bundle }))
+                })
+                .await
+                .map_err(|e| PluginError::internal(format!("promote_job join failed: {e}")))?
+                .map_err(PluginError::invalid_params)?;
+                Ok(res)
+            })
+        },
+    );
+
+    register_ingest_dataset_op(router);
+}
+
+fn register_ingest_dataset_op(router: &mut OperationRouter) {
+    router.add_json::<IngestDatasetOpArgs, Value, _>(
+        json_schema_operation::<IngestDatasetOpArgs>(
+            "ingest_dataset",
+            "Normalize explicit consented chat/tools/completions/text JSONL datasets into redacted train_sft.jsonl + split SHA-256 manifest.",
+        ),
+        move |args, _ctx| {
+            Box::pin(async move {
+                let format = match args.format.as_deref() {
+                    Some(raw) => DatasetFormat::from_str(raw).map_err(PluginError::invalid_params)?,
+                    None => DatasetFormat::Auto,
+                };
+                let secret_policy = match args.secret_policy.as_deref() {
+                    Some(raw) => SecretPolicy::from_str(raw).map_err(PluginError::invalid_params)?,
+                    None => SecretPolicy::Redact,
+                };
+                let out_dir = args.out_dir.trim().to_string();
+                if out_dir.is_empty() {
+                    return Err(PluginError::invalid_params("out_dir cannot be empty"));
+                }
+                if args.input_paths.is_empty()
+                    || args.input_paths.iter().any(|p| p.trim().is_empty())
+                {
+                    return Err(PluginError::invalid_params(
+                        "input_paths must be non-empty and contain no blank entries",
+                    ));
+                }
+                let val_path = args
+                    .val_path
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from);
+                let test_path = args
+                    .test_path
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from);
+                let manifest = tokio::task::spawn_blocking(move || {
+                    normalize_consented_dataset(
+                        &args.input_paths,
+                        out_dir,
+                        &IngestOptions {
+                            format,
+                            secret_policy,
+                            redact_emails: args.redact_emails,
+                            val_path,
+                            test_path,
+                        },
+                    )
+                })
+                .await
+                .map_err(|e| PluginError::internal(format!("ingest_dataset join failed: {e}")))?
+                .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                serde_json::to_value(manifest).map_err(|e| PluginError::internal(e.to_string()))
             })
         },
     );
@@ -1394,6 +1592,17 @@ pub async fn run_mesh_plugin(args: PluginArgs) -> Result<()> {
     supervisor.set_mesh_llm_bin(args.mesh_llm.clone());
     if args.max_temp_celsius.is_some() {
         supervisor.set_max_temp_celsius(args.max_temp_celsius).await;
+    }
+    if args.min_free_disk_gib.is_some() {
+        supervisor
+            .set_min_free_disk_gib(args.min_free_disk_gib)
+            .await;
+    }
+    if args.max_power_mw.is_some() {
+        supervisor.set_max_power_mw(args.max_power_mw).await;
+    }
+    if args.max_wall_secs.is_some() {
+        supervisor.set_max_wall_secs(args.max_wall_secs).await;
     }
     if args.auto_resume_idle_secs > 0 {
         supervisor
