@@ -18,7 +18,9 @@ use distill_export::{
     ArtifactManifest, ExportBackend, ExportError, ExportPlan, PromotedSlot, build_export_plan,
     execute_quantize_plan_cancellable, promote_verified_if_go,
 };
-use distill_verify::{EvalReport, GateThresholds, evaluate_go_no_go, validate_matched_cohort};
+use distill_verify::{
+    EvalReport, GateThresholds, evaluate_go_no_go, validate_matched_cohort, validate_report_summary,
+};
 use serde::Deserialize;
 
 use crate::eval_client::{
@@ -26,6 +28,7 @@ use crate::eval_client::{
     evaluate_verified_candidate_endpoint, write_eval_report,
 };
 use crate::paths::{default_promoted_slot_dir, resolve_mesh_llm_bin};
+use crate::worker_log::read_worker_error_tail;
 use crate::worker_proc::probe_worker_start_marker;
 
 const DEFAULT_EXPORT_STEP_TIMEOUT: Duration = Duration::from_mins(30);
@@ -314,7 +317,21 @@ fn enter_claimed_phase<'a>(
                 && rec.claim_token.as_deref() == Some(tok)
                 && !rec.cancel_requested =>
         {
-            Ok(tok)
+            // Keep a durable live owner PID on disk across ExportingGguf and EvaluatingGate so a
+            // second supervisor never reclaims a running post-training pipeline.
+            let owner_pid = std::process::id();
+            match store.register_owner_for_claim(
+                job_id,
+                tok,
+                Some(owner_pid),
+                probe_worker_start_marker(owner_pid),
+            ) {
+                Ok(_) => Ok(tok),
+                Err(JobError::NotStartable { .. }) => Err(PostTrainOutcome::Superseded),
+                Err(err) => Err(PostTrainOutcome::Failed {
+                    detail: format!("failed persisting owner lease for phase {phase}: {err}"),
+                }),
+            }
         }
         Ok(_) | Err(JobError::InvalidTransition { .. }) => Err(PostTrainOutcome::Superseded),
         Err(err) => Err(PostTrainOutcome::Failed {
@@ -439,6 +456,40 @@ impl Drop for EphemeralEvalServerGuard {
     }
 }
 
+fn open_ephemeral_server_log(log_path: &Path) -> Result<(fs::File, fs::File), PostTrainOutcome> {
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::symlink_metadata(log_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(PostTrainOutcome::Failed {
+            detail: format!("refusing symlinked eval server log {}", log_path.display()),
+        });
+    }
+    let mut log_opts = fs::OpenOptions::new();
+    log_opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        log_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let log_file = log_opts
+        .open(log_path)
+        .map_err(|err| PostTrainOutcome::Failed {
+            detail: format!(
+                "failed creating eval server log {}: {err}",
+                log_path.display()
+            ),
+        })?;
+    let stderr_file = log_file
+        .try_clone()
+        .map_err(|err| PostTrainOutcome::Failed {
+            detail: format!("failed cloning eval server log handle: {err}"),
+        })?;
+    Ok((log_file, stderr_file))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "ephemeral server spawn binds store claim, host binary, candidate path, log path, and stop/preempt flags"
@@ -471,36 +522,7 @@ fn spawn_ephemeral_eval_server(
         .port();
     drop(listener);
 
-    if let Some(parent) = log_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(meta) = fs::symlink_metadata(log_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(PostTrainOutcome::Failed {
-            detail: format!("refusing symlinked eval server log {}", log_path.display()),
-        });
-    }
-    let mut log_opts = fs::OpenOptions::new();
-    log_opts.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        log_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let log_file = log_opts
-        .open(log_path)
-        .map_err(|err| PostTrainOutcome::Failed {
-            detail: format!(
-                "failed creating eval server log {}: {err}",
-                log_path.display()
-            ),
-        })?;
-    let stderr_file = log_file
-        .try_clone()
-        .map_err(|err| PostTrainOutcome::Failed {
-            detail: format!("failed cloning eval server log handle: {err}"),
-        })?;
+    let (log_file, stderr_file) = open_ephemeral_server_log(log_path)?;
 
     let mut cmd = Command::new(mesh_llm_bin);
     // Bound KV cache (`--ctx-size` + `--parallel 1`) so 8 GiB unified-memory hosts like Jetson
@@ -527,20 +549,29 @@ fn spawn_ephemeral_eval_server(
     })?;
     let pid = child.id();
     let guard = EphemeralEvalServerGuard::new(child, stop_flag, preempt_flag);
-    if let Err(JobError::NotStartable { .. }) = store.register_worker_for_claim(
+    match store.register_worker_for_claim(
         job_id,
         active_tok,
         Some(pid),
         probe_worker_start_marker(pid),
     ) {
-        return Err(if preempt_flag.load(Ordering::Relaxed) {
-            PostTrainOutcome::Preempted {
-                detail: "preempted ephemeral GGUF evaluation server for incoming local inference"
-                    .to_string(),
-            }
-        } else {
-            PostTrainOutcome::Superseded
-        });
+        Ok(_) => {}
+        Err(JobError::NotStartable { .. }) => {
+            return Err(if preempt_flag.load(Ordering::Relaxed) {
+                PostTrainOutcome::Preempted {
+                    detail:
+                        "preempted ephemeral GGUF evaluation server for incoming local inference"
+                            .to_string(),
+                }
+            } else {
+                PostTrainOutcome::Superseded
+            });
+        }
+        Err(err) => {
+            return Err(PostTrainOutcome::Failed {
+                detail: format!("failed persisting ephemeral eval server PID {pid}: {err}"),
+            });
+        }
     }
     let base_url = format!("http://127.0.0.1:{port}/v1");
     let served_model_id = wait_for_ephemeral_eval_ready(
@@ -619,6 +650,7 @@ fn map_live_eval_error(
     err: &EvalClientError,
     cancel_flag: &AtomicBool,
     preempt_flag: &AtomicBool,
+    server_log: Option<&Path>,
 ) -> PostTrainOutcome {
     // Killing the ephemeral server on preemption/cancel aborts any in-flight HTTP call
     // with a transport error, so inspect the flags before matching EvalClientError.
@@ -629,29 +661,39 @@ fn map_live_eval_error(
     } else if cancel_flag.load(Ordering::Relaxed) || matches!(err, EvalClientError::Cancelled) {
         PostTrainOutcome::Superseded
     } else {
+        let log_hint = server_log
+            .and_then(|p| read_worker_error_tail(p, 0).map(|tail| (p, tail)))
+            .map(|(p, tail)| format!(" (server log {}: {tail})", p.display()))
+            .unwrap_or_default();
         PostTrainOutcome::Failed {
-            detail: format!("live endpoint evaluation failed: {err}"),
+            detail: format!("live endpoint evaluation failed: {err}{log_hint}"),
         }
     }
 }
 
+struct LiveEvalTarget {
+    guard: Option<EphemeralEvalServerGuard>,
+    url: String,
+    ephemeral_model_id: Option<String>,
+    ephemeral_log: Option<PathBuf>,
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "evaluation stage coordinates job spec, promotion config, export plan, host binary, and stop/preempt flags"
+    reason = "live eval target setup binds store claim, spec, promotion config, export plan, host binary, and stop/preempt flags"
 )]
-fn obtain_tuned_eval_report(
+fn prepare_live_eval_target(
     store: &JobStore,
     job_id: &JobId,
     active_tok: &str,
     spec: &JobSpec,
     prom: &PostTrainPromoteSpec,
     plan: &ExportPlan,
-    manifest_sha: &str,
     default_mesh_llm_bin: &str,
     cancel_flag: &Arc<AtomicBool>,
     preempt_flag: &Arc<AtomicBool>,
-) -> Result<EvalReport, PostTrainOutcome> {
-    let (ephemeral_guard, resolved_live_url, ephemeral_model_id) = if prom.auto_serve {
+) -> Result<Option<LiveEvalTarget>, PostTrainOutcome> {
+    if prom.auto_serve {
         let mesh_bin = prom.mesh_llm_bin.as_deref().map_or_else(
             || resolve_mesh_llm_bin(default_mesh_llm_bin),
             |p| p.display().to_string(),
@@ -672,20 +714,54 @@ fn obtain_tuned_eval_report(
             cancel_flag,
             preempt_flag,
         )?;
-        (Some(guard), Some(url), Some(served_model_id))
+        Ok(Some(LiveEvalTarget {
+            guard: Some(guard),
+            url,
+            ephemeral_model_id: Some(served_model_id),
+            ephemeral_log: Some(server_log),
+        }))
     } else {
-        (
-            None,
-            prom.eval_base_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-            None,
-        )
-    };
+        Ok(prom
+            .eval_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|url| LiveEvalTarget {
+                guard: None,
+                url: url.to_string(),
+                ephemeral_model_id: None,
+                ephemeral_log: None,
+            }))
+    }
+}
 
-    if let Some(url) = resolved_live_url {
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evaluation stage coordinates job spec, promotion config, export plan, host binary, and stop/preempt flags"
+)]
+fn obtain_tuned_eval_report(
+    store: &JobStore,
+    job_id: &JobId,
+    active_tok: &str,
+    spec: &JobSpec,
+    prom: &PostTrainPromoteSpec,
+    plan: &ExportPlan,
+    manifest_sha: &str,
+    default_mesh_llm_bin: &str,
+    cancel_flag: &Arc<AtomicBool>,
+    preempt_flag: &Arc<AtomicBool>,
+) -> Result<EvalReport, PostTrainOutcome> {
+    if let Some(target) = prepare_live_eval_target(
+        store,
+        job_id,
+        active_tok,
+        spec,
+        prom,
+        plan,
+        default_mesh_llm_bin,
+        cancel_flag,
+        preempt_flag,
+    )? {
         let Some(tasks_path) = prom.tasks_path.as_deref() else {
             return Err(PostTrainOutcome::Failed {
                 detail: "post_train.promote.tasks_path is required for live evaluation".to_string(),
@@ -695,10 +771,10 @@ fn obtain_tuned_eval_report(
         let model_name = prom
             .eval_model
             .as_deref()
-            .or(ephemeral_model_id.as_deref())
+            .or(target.ephemeral_model_id.as_deref())
             .unwrap_or(&stem);
         let grade_opts = GradeEndpointOptions {
-            base_url: &url,
+            base_url: &target.url,
             model: model_name,
             model_gguf: Some(&plan.quant_gguf),
             tasks_path,
@@ -707,7 +783,7 @@ fn obtain_tuned_eval_report(
             timeout_secs: 180,
             api_key: None,
         };
-        let eval_res = if let Some(served_id) = ephemeral_model_id.as_deref() {
+        let eval_res = if let Some(served_id) = target.ephemeral_model_id.as_deref() {
             evaluate_ephemeral_candidate_endpoint(
                 &grade_opts,
                 prom.eval_model.as_deref().unwrap_or(served_id),
@@ -724,8 +800,15 @@ fn obtain_tuned_eval_report(
                 cancel_flag,
             )
         };
-        let rep = eval_res.map_err(|err| map_live_eval_error(&err, cancel_flag, preempt_flag))?;
-        drop(ephemeral_guard);
+        let rep = eval_res.map_err(|err| {
+            map_live_eval_error(
+                &err,
+                cancel_flag,
+                preempt_flag,
+                target.ephemeral_log.as_deref(),
+            )
+        })?;
+        drop(target.guard);
         if prom.auto_serve {
             let _ = store.register_worker_for_claim(job_id, active_tok, None, None);
         }
@@ -745,6 +828,46 @@ fn obtain_tuned_eval_report(
                 .to_string(),
         })
     }
+}
+
+fn validate_promotion_reports<'a>(
+    base_rep: &EvalReport,
+    tuned_rep: &'a EvalReport,
+    manifest_sha: &str,
+) -> Result<&'a str, PostTrainOutcome> {
+    if let Err(reason) = validate_report_summary(base_rep) {
+        return Err(PostTrainOutcome::Failed {
+            detail: format!("invalid baseline report summary: {reason}"),
+        });
+    }
+    if let Err(reason) = validate_report_summary(tuned_rep) {
+        return Err(PostTrainOutcome::Failed {
+            detail: format!("invalid tuned report summary: {reason}"),
+        });
+    }
+    if let Err(reason) = validate_matched_cohort(base_rep, tuned_rep) {
+        return Err(PostTrainOutcome::Failed {
+            detail: format!("evaluation cohort mismatch: {reason}"),
+        });
+    }
+    if tuned_rep.tasks_sha256.is_none() {
+        return Err(PostTrainOutcome::Failed {
+            detail: "tuned evaluation report lacks tasks_sha256 benchmark fingerprint".to_string(),
+        });
+    }
+    let Some(expected_sha) = tuned_rep.model_sha256.as_deref() else {
+        return Err(PostTrainOutcome::Failed {
+            detail: "tuned evaluation report lacks model_sha256 digest binding".to_string(),
+        });
+    };
+    if !manifest_sha.eq_ignore_ascii_case(expected_sha) {
+        return Err(PostTrainOutcome::Failed {
+            detail: format!(
+                "tuned report model_sha256 ({expected_sha}) does not match quantized GGUF ({manifest_sha})"
+            ),
+        });
+    }
+    Ok(expected_sha)
 }
 
 #[expect(
@@ -788,28 +911,10 @@ fn run_promote_stage(
         Err(outcome) => return outcome,
     };
 
-    if let Err(reason) = validate_matched_cohort(&base_rep, &tuned_rep) {
-        return PostTrainOutcome::Failed {
-            detail: format!("evaluation cohort mismatch: {reason}"),
-        };
-    }
-    if tuned_rep.tasks_sha256.is_none() {
-        return PostTrainOutcome::Failed {
-            detail: "tuned evaluation report lacks tasks_sha256 benchmark fingerprint".to_string(),
-        };
-    }
-    let Some(expected_sha) = tuned_rep.model_sha256.as_deref() else {
-        return PostTrainOutcome::Failed {
-            detail: "tuned evaluation report lacks model_sha256 digest binding".to_string(),
-        };
+    let expected_sha = match validate_promotion_reports(&base_rep, &tuned_rep, manifest_sha) {
+        Ok(sha) => sha,
+        Err(outcome) => return outcome,
     };
-    if !manifest_sha.eq_ignore_ascii_case(expected_sha) {
-        return PostTrainOutcome::Failed {
-            detail: format!(
-                "tuned report model_sha256 ({expected_sha}) does not match quantized GGUF ({manifest_sha})"
-            ),
-        };
-    }
 
     let verdict = evaluate_go_no_go(
         &base_rep.summary,

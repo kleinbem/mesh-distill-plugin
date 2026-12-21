@@ -49,6 +49,18 @@ pub enum EvalClientError {
         #[source]
         source: Box<ureq::Error>,
     },
+    /// HTTP endpoint returned a non-2xx status code along with a diagnostic response body.
+    #[error("HTTP {status} from {endpoint} for task {task_id}: {body}")]
+    HttpStatus {
+        /// Target endpoint URL.
+        endpoint: String,
+        /// Benchmark task ID being evaluated.
+        task_id: String,
+        /// HTTP status code.
+        status: u16,
+        /// Truncated diagnostic response body (up to 512 bytes).
+        body: String,
+    },
     /// JSON serialization or response decoding failed.
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
@@ -153,9 +165,29 @@ fn build_ureq_agent(timeout_secs: u64) -> ureq::Agent {
     let agent_cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .max_redirects(0)
+        .http_status_as_error(false)
         .tls_config(tls_cfg)
         .build();
     agent_cfg.into()
+}
+
+fn summarize_error_body(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "empty response body".to_string();
+    }
+    // Extract standard OpenAI `{"error":{"message": ...}}` payload cleanly when present.
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && let Some(msg) = val
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return msg.chars().take(512).collect();
+    }
+    trimmed.chars().take(512).collect()
 }
 
 fn verify_candidate_on_models_endpoint(
@@ -176,6 +208,7 @@ fn verify_candidate_on_models_endpoint(
         task_id: "verify_models".to_string(),
         source: Box::new(err),
     })?;
+    let status = resp.status().as_u16();
     let raw_body = resp
         .body_mut()
         .read_to_string()
@@ -184,6 +217,14 @@ fn verify_candidate_on_models_endpoint(
             task_id: "verify_models".to_string(),
             source: Box::new(err),
         })?;
+    if !(200..300).contains(&status) {
+        return Err(EvalClientError::HttpStatus {
+            endpoint: models_url,
+            task_id: "verify_models".to_string(),
+            status,
+            body: summarize_error_body(&raw_body),
+        });
+    }
     let parsed: Value = serde_json::from_str(&raw_body)?;
     let Some(entries) = parsed.get("data").and_then(Value::as_array) else {
         return Err(EvalClientError::EndpointIdentityMismatch {
@@ -201,34 +242,39 @@ fn verify_candidate_on_models_endpoint(
             .get("model_sha256")
             .or_else(|| entry.get("sha256"))
             .and_then(Value::as_str);
-        if let Some(sha) = entry_sha
-            && sha.eq_ignore_ascii_case(expected_sha256)
-            && !entry_id.is_empty()
-        {
-            return Ok(entry_id.to_string());
-        }
-        // Real `mesh-llm serve --gguf` exposes `local-gguf/sha256-<64-hex-sha256>` in `/v1/models`.
-        if let Some(id_sha) = entry_id.strip_prefix("local-gguf/sha256-")
-            && id_sha.eq_ignore_ascii_case(expected_sha256)
-        {
-            return Ok(entry_id.to_string());
-        }
-        if entry_id == candidate_stem || entry_id == file_name || entry_id == path_str {
-            if let Some(sha) = entry_sha
-                && !sha.eq_ignore_ascii_case(expected_sha256)
-            {
-                return Err(EvalClientError::EndpointIdentityMismatch {
-                    detail: format!(
-                        "{models_url} reported sha256 {sha} for {entry_id}, expected {expected_sha256}"
-                    ),
-                });
+        let id_matches_digest = entry_id
+            .strip_prefix("local-gguf/sha256-")
+            .is_some_and(|id_sha| id_sha.eq_ignore_ascii_case(expected_sha256));
+        let id_matches_name =
+            entry_id == candidate_stem || entry_id == file_name || entry_id == path_str;
+        if let Some(sha) = entry_sha {
+            if !sha.eq_ignore_ascii_case(expected_sha256) {
+                if id_matches_digest || id_matches_name {
+                    return Err(EvalClientError::EndpointIdentityMismatch {
+                        detail: format!(
+                            "{models_url} reported sha256 {sha} for {entry_id}, expected {expected_sha256}"
+                        ),
+                    });
+                }
+                continue;
             }
+            if !entry_id.is_empty() {
+                return Ok(entry_id.to_string());
+            }
+        } else if id_matches_digest {
+            // Real `mesh-llm serve --gguf` embeds the full 64-hex SHA-256 directly in the model ID.
             return Ok(entry_id.to_string());
+        } else if id_matches_name {
+            return Err(EvalClientError::EndpointIdentityMismatch {
+                detail: format!(
+                    "{models_url} matched `{entry_id}` by filename only without digest proof (expected sha256 {expected_sha256}; use --promote-auto-serve or an endpoint exposing model_sha256 / local-gguf/sha256-<sha256>)"
+                ),
+            });
         }
     }
     Err(EvalClientError::EndpointIdentityMismatch {
         detail: format!(
-            "{models_url} did not advertise candidate GGUF `{candidate_stem}` (sha256 {expected_sha256})"
+            "{models_url} did not advertise verified candidate GGUF `{candidate_stem}` (sha256 {expected_sha256})"
         ),
     })
 }
@@ -329,6 +375,42 @@ pub fn evaluate_ephemeral_candidate_endpoint(
     )
 }
 
+fn verify_completion_identity(
+    task_id: &str,
+    task_model: Option<&str>,
+    task_sha: Option<&str>,
+    exp_model: &str,
+    exp_sha: &str,
+) -> Result<(), EvalClientError> {
+    if task_model.is_none() && task_sha.is_none() {
+        return Err(EvalClientError::EndpointIdentityMismatch {
+            detail: format!(
+                "completion response for {task_id} omitted both `model` and `model_sha256` identity fields"
+            ),
+        });
+    }
+    if let Some(actual_sha) = task_sha
+        && !actual_sha.eq_ignore_ascii_case(exp_sha)
+    {
+        return Err(EvalClientError::EndpointIdentityMismatch {
+            detail: format!(
+                "completion response for {task_id} reported model_sha256 {actual_sha}, expected {exp_sha}"
+            ),
+        });
+    }
+    if let Some(actual_model) = task_model
+        && actual_model != exp_model
+        && task_sha.is_none_or(|s| !s.eq_ignore_ascii_case(exp_sha))
+    {
+        return Err(EvalClientError::EndpointIdentityMismatch {
+            detail: format!(
+                "completion response for {task_id} answered from model `{actual_model}`, expected `{exp_model}`"
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn evaluate_endpoint_internal(
     opts: &GradeEndpointOptions<'_>,
     expected_identity: Option<(&str, &str)>,
@@ -353,6 +435,15 @@ fn evaluate_endpoint_internal(
             })?),
             None => None,
         };
+    if let (Some((_, exp_sha)), Some(pre_sha)) = (expected_identity, pre_model_sha256.as_deref())
+        && !pre_sha.eq_ignore_ascii_case(exp_sha)
+    {
+        return Err(EvalClientError::EndpointIdentityMismatch {
+            detail: format!(
+                "local candidate GGUF pre-hash {pre_sha} does not match expected digest {exp_sha}"
+            ),
+        });
+    }
 
     let agent = build_ureq_agent(opts.timeout_secs);
 
@@ -364,34 +455,22 @@ fn evaluate_endpoint_internal(
         }
         let (task_model, task_sha, graded) = evaluate_single_task(&agent, &endpoint, opts, task)?;
         if let Some((exp_model, exp_sha)) = expected_identity {
-            if let Some(actual_sha) = task_sha.as_deref()
-                && !actual_sha.eq_ignore_ascii_case(exp_sha)
-            {
-                return Err(EvalClientError::EndpointIdentityMismatch {
-                    detail: format!(
-                        "completion response for {} reported model_sha256 {actual_sha}, expected {exp_sha}",
-                        task.id
-                    ),
-                });
-            }
-            if let Some(actual_model) = task_model.as_deref()
-                && actual_model != exp_model
-                && task_sha
-                    .as_deref()
-                    .is_none_or(|s| !s.eq_ignore_ascii_case(exp_sha))
-            {
-                return Err(EvalClientError::EndpointIdentityMismatch {
-                    detail: format!(
-                        "completion response for {} answered from model `{actual_model}`, expected `{exp_model}`",
-                        task.id
-                    ),
-                });
-            }
+            verify_completion_identity(
+                &task.id,
+                task_model.as_deref(),
+                task_sha.as_deref(),
+                exp_model,
+                exp_sha,
+            )?;
         }
         if reported_model.is_none() {
             reported_model = task_model;
         }
         results.push(graded);
+    }
+
+    if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(EvalClientError::Cancelled);
     }
 
     let model_sha256 = match (opts.model_gguf, pre_model_sha256) {
@@ -457,6 +536,7 @@ fn evaluate_single_task(
             task_id: task.id.clone(),
             source: Box::new(err),
         })?;
+    let status = resp.status().as_u16();
     let raw_body = resp
         .body_mut()
         .read_to_string()
@@ -465,6 +545,14 @@ fn evaluate_single_task(
             task_id: task.id.clone(),
             source: Box::new(err),
         })?;
+    if !(200..300).contains(&status) {
+        return Err(EvalClientError::HttpStatus {
+            endpoint: endpoint.to_string(),
+            task_id: task.id.clone(),
+            status,
+            body: summarize_error_body(&raw_body),
+        });
+    }
     let body: Value = serde_json::from_str(&raw_body)?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let reported_model = body
@@ -550,4 +638,167 @@ pub fn write_eval_report(
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn spawn_one_shot_http(status_line: &'static str, body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[test]
+    fn verified_endpoint_rejects_filename_only_and_surfaces_http_error_body() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gguf = dir.path().join("cand.gguf");
+        fs::write(&gguf, b"gguf-bytes").expect("write gguf");
+        let sha = distill_core::sha256_file(&gguf).expect("sha");
+        let tasks = dir.path().join("tasks.jsonl");
+        fs::write(
+            &tasks,
+            r#"{"id":"c1","split":"control","prompt":"Say hi","answer_any":["hi"]}"#,
+        )
+        .expect("write tasks");
+
+        // 1. Filename-only /v1/models without digest proof must be rejected (#1369).
+        let name_only_url = spawn_one_shot_http(
+            "200 OK",
+            json!({"object": "list", "data": [{"id": "cand", "object": "model"}]}).to_string(),
+        );
+        let err = evaluate_verified_candidate_endpoint(
+            &GradeEndpointOptions {
+                base_url: &name_only_url,
+                model: "cand",
+                model_gguf: Some(&gguf),
+                tasks_path: &tasks,
+                splits: &[Split::Control],
+                max_tokens: 32,
+                timeout_secs: 5,
+                api_key: None,
+            },
+            "cand",
+            &gguf,
+            &sha,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            EvalClientError::EndpointIdentityMismatch { .. }
+        ));
+
+        // 2. Explicit conflicting digest overrides digest-bearing model ID (#1368).
+        let bad_sha_url = spawn_one_shot_http(
+            "200 OK",
+            json!({
+                "object": "list",
+                "data": [{
+                    "id": format!("local-gguf/sha256-{sha}"),
+                    "model_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                }]
+            })
+            .to_string(),
+        );
+        let err = evaluate_verified_candidate_endpoint(
+            &GradeEndpointOptions {
+                base_url: &bad_sha_url,
+                model: "cand",
+                model_gguf: Some(&gguf),
+                tasks_path: &tasks,
+                splits: &[Split::Control],
+                max_tokens: 32,
+                timeout_secs: 5,
+                api_key: None,
+            },
+            "cand",
+            &gguf,
+            &sha,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            EvalClientError::EndpointIdentityMismatch { .. }
+        ));
+
+        // 3. Verified completion omitting both model and model_sha256 must be rejected (#1372).
+        let no_id_url = spawn_one_shot_http(
+            "200 OK",
+            json!({"choices": [{"message": {"role": "assistant", "content": "hi"}}]}).to_string(),
+        );
+        let err = evaluate_ephemeral_candidate_endpoint(
+            &GradeEndpointOptions {
+                base_url: &no_id_url,
+                model: "local-gguf/sha256-deadbeef",
+                model_gguf: Some(&gguf),
+                tasks_path: &tasks,
+                splits: &[Split::Control],
+                max_tokens: 32,
+                timeout_secs: 5,
+                api_key: None,
+            },
+            "local-gguf/sha256-deadbeef",
+            &gguf,
+            &sha,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            EvalClientError::EndpointIdentityMismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn eval_client_surfaces_http_error_body() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tasks = dir.path().join("tasks.jsonl");
+        fs::write(
+            &tasks,
+            r#"{"id":"c1","split":"control","prompt":"Say hi","answer_any":["hi"]}"#,
+        )
+        .expect("write tasks");
+
+        // Non-2xx HTTP status surfaces server error message body cleanly.
+        let err_502_url = spawn_one_shot_http(
+            "502 Bad Gateway",
+            json!({"error": {"message": "RuntimeError: failed to allocate compute pp buffers"}})
+                .to_string(),
+        );
+        let err = evaluate_endpoint(&GradeEndpointOptions {
+            base_url: &err_502_url,
+            model: "cand",
+            model_gguf: None,
+            tasks_path: &tasks,
+            splits: &[Split::Control],
+            max_tokens: 32,
+            timeout_secs: 5,
+            api_key: None,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, EvalClientError::HttpStatus { status: 502, ref body, .. } if body.contains("compute pp buffers")),
+            "unexpected error: {err:?}"
+        );
+    }
 }

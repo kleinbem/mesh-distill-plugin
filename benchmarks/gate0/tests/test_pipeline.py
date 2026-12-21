@@ -28,6 +28,7 @@ from mesh_moa_distill.schema import (
     VALID_TOOLS,
     build_task_messages,
     normalize_prompt,
+    strip_thinking,
     validate_http_url,
 )
 from mesh_moa_distill.train_lora import main as train_main, messages_to_prompt_completion
@@ -1669,6 +1670,33 @@ class ExecutionVerifiedV2Tests(unittest.TestCase):
                 manifest = fuse_and_export.run_export(plan, run_quantize=False)
             self.assertIsNone(manifest["hashes"]["bf16_gguf"])
             self.assertIsNone(manifest["hashes"]["quant_gguf"])
+
+            # 5. v0.4.0 parity: strip_thinking preserves <think> inside JSON strings (#1386),
+            #    and load_tasks_with_sha256 preserves U+2028/U+2029 inside JSONL lines (#1385).
+            sql_with_think = json.dumps(
+                {"kind": "sql", "solution": "SELECT '<think>hello</think>';", "why": "literal"}
+            )
+            self.assertEqual(
+                strip_thinking(f"<think>scratch</think>\n{sql_with_think}"),
+                sql_with_think,
+            )
+            u2028_tasks = root / "u2028_tasks.jsonl"
+            u2028_tasks.write_text(
+                json.dumps(
+                    {
+                        "id": "ctrl-u2028",
+                        "split": "control",
+                        "prompt": "a\u2028b\u2029c",
+                        "answer_any": ["ok"],
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            loaded_u2028, _ = grade.load_tasks_with_sha256(u2028_tasks)
+            self.assertEqual(len(loaded_u2028), 1)
+            self.assertEqual(loaded_u2028[0]["prompt"], "a\u2028b\u2029c")
 
 
 if __name__ == "__main__":

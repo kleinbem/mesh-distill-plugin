@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import errno
 import json
 import math
 import os
@@ -28,6 +29,7 @@ from .schema import (
 _EXEC_TIMEOUT_S = 2.0
 _MAX_SUBPROCESS_OUTPUT_BYTES = 262_144
 _SQL_MAX_VM_STEPS = 200_000
+_STDIN_CLOSED_ERRNOS = frozenset({errno.EPIPE, errno.EINVAL})
 
 _JQ_FORBIDDEN_TOKENS = ("env", "$ENV", "input_filename", "debug", "import", "include")
 
@@ -483,22 +485,37 @@ def _run_bounded_subprocess(
     t_out.start()
     t_err.start()
 
-    if proc.stdin is not None:
-        try:
-            with contextlib.suppress(BrokenPipeError):
-                proc.stdin.write(stdin_text.encode("utf-8"))
-        finally:
-            with contextlib.suppress(BrokenPipeError):
-                proc.stdin.close()
-
     try:
-        rc = proc.wait(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+        if proc.stdin is not None:
+            try:
+                try:
+                    proc.stdin.write(stdin_text.encode("utf-8"))
+                except OSError as exc:
+                    if exc.errno not in _STDIN_CLOSED_ERRNOS:
+                        raise
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError as exc:
+                    if exc.errno not in _STDIN_CLOSED_ERRNOS:
+                        raise
+
+        try:
+            rc = proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            t_out.join(timeout=0.5)
+            t_err.join(timeout=0.5)
+            return None, "", "", "timed out"
+    except BaseException:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(OSError):
+            proc.wait(timeout=1.0)
         t_out.join(timeout=0.5)
         t_err.join(timeout=0.5)
-        return None, "", "", "timed out"
+        raise
 
     t_out.join(timeout=0.5)
     t_err.join(timeout=0.5)

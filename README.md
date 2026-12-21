@@ -94,15 +94,23 @@ mesh-distill job plan \
 mesh-distill job run <job-id>
 
 # 5. Evaluate Base vs. Tuned through real mesh-llm serve & enforce Go/No-Go promotion
+#    (first grade the unmodified baseline to results/base.json, and optionally teacher to results/teacher.json)
+mesh-distill grade \
+  --base-url http://127.0.0.1:9337/v1 \
+  --model Qwen3-4B-base \
+  --tasks benchmarks/gate0/prompts/fleet_sql_tasks.jsonl \
+  --out results/base.json
+
 mesh-distill grade \
   --base-url http://127.0.0.1:9338/v1 \
   --model Qwen3-4B-v41-dpo \
+  --model-gguf artifacts/v41/export/gguf/Qwen3-4B-<job-id>-MoA-Distill-Q4_K_M.gguf \
   --tasks benchmarks/gate0/prompts/fleet_sql_tasks.jsonl \
   --out results/tuned.json
 
-mesh-distill compare results/base.json results/tuned.json --teacher results/teacher.json
+mesh-distill compare results/base.json results/tuned.json
 mesh-distill promote \
-  --candidate-gguf artifacts/v41/export/gguf/Qwen3-4B-MoA-Distill-Q4_K_M.gguf \
+  --candidate-gguf artifacts/v41/export/gguf/Qwen3-4B-<job-id>-MoA-Distill-Q4_K_M.gguf \
   --base-report results/base.json \
   --tuned-report results/tuned.json
 ```

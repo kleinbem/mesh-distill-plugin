@@ -69,11 +69,39 @@ CONTROL_SYSTEM_PROMPT = (
 )
 
 _THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
+_JSON_DECODER = json.JSONDecoder()
 
 
 def strip_thinking(text: str) -> str:
-    """Remove leading or embedded <think> blocks if a model emits reasoning tags."""
-    return _THINK_RE.sub("", text).strip()
+    """Remove <think>...</think> blocks outside valid JSON object/array literals.
+
+    Preserves literal <think> tags that appear inside JSON string values (for example
+    inside a SQL or jq `solution` string).
+    """
+    out: list[str] = []
+    idx = 0
+    length = len(text)
+    while idx < length:
+        if text.startswith("<think>", idx):
+            end_idx = text.find("</think>", idx + len("<think>"))
+            if end_idx != -1:
+                idx = end_idx + len("</think>")
+                while idx < length and text[idx].isspace():
+                    idx += 1
+                continue
+        ch = text[idx]
+        if ch in "{[":
+            try:
+                _, end_pos = _JSON_DECODER.raw_decode(text, idx)
+            except json.JSONDecodeError:
+                pass
+            else:
+                out.append(text[idx:end_pos])
+                idx = end_pos
+                continue
+        out.append(ch)
+        idx += 1
+    return "".join(out).strip()
 
 
 def normalize_prompt(text: str) -> str:

@@ -294,6 +294,7 @@ async fn read_full_http_request(stream: &mut tokio::net::TcpStream) -> Option<St
 async fn spawn_mock_eval_server(
     pass_eval: bool,
     served_model_id: String,
+    digest_source_gguf: Option<PathBuf>,
 ) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -307,10 +308,17 @@ async fn spawn_mock_eval_server(
             let Some(req_text) = read_full_http_request(&mut stream).await else {
                 continue;
             };
+            let live_sha = digest_source_gguf
+                .as_deref()
+                .and_then(|p| sha256_file(p).ok());
             let body = if req_text.starts_with("GET /v1/models ") {
+                let mut entry = json!({ "id": served_model_id, "object": "model" });
+                if let Some(sha) = &live_sha {
+                    entry["model_sha256"] = Value::String(sha.clone());
+                }
                 serde_json::to_string(&json!({
                     "object": "list",
-                    "data": [{ "id": served_model_id, "object": "model" }]
+                    "data": [entry]
                 }))
                 .expect("serialize mock models list")
             } else {
@@ -322,14 +330,17 @@ async fn spawn_mock_eval_server(
                 } else {
                     "{\"kind\":\"sql\",\"solution\":\"SELECT 99 AS ok;\",\"why\":\"Hardcoded wrong query.\"}"
                 };
-                serde_json::to_string(&json!({
+                let mut resp_json = json!({
                     "model": served_model_id,
                     "choices": [{
                         "message": { "role": "assistant", "content": content },
                         "finish_reason": "stop"
                     }]
-                }))
-                .expect("serialize mock completion")
+                });
+                if let Some(sha) = &live_sha {
+                    resp_json["model_sha256"] = Value::String(sha.clone());
+                }
+                serde_json::to_string(&resp_json).expect("serialize mock completion")
             };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -605,6 +616,28 @@ async fn idle_cooldown_resets_on_mid_cooldown_inference_and_auto_resumes_when_qu
     Ok(())
 }
 
+fn build_live_eval_spec(
+    sft_path: PathBuf,
+    output_dir: PathBuf,
+    mock_quantize: &Path,
+    base_report_path: &Path,
+    eval_url: String,
+    tasks_path: &Path,
+    promote_slot: &Path,
+) -> Result<JobSpec> {
+    let mut spec = JobSpec::new("Qwen/Qwen3-4B".to_string(), sft_path, output_dir);
+    spec.post_train = build_post_train_pipeline(PostTrainOptions {
+        export_gguf: true,
+        skippy_quantize_bin: Some(mock_quantize.to_path_buf()),
+        promote_base_report: Some(base_report_path.to_path_buf()),
+        promote_eval_url: Some(eval_url),
+        promote_tasks: Some(tasks_path.to_path_buf()),
+        promote_slot_dir: Some(promote_slot.to_path_buf()),
+        ..PostTrainOptions::default()
+    })?;
+    Ok(spec)
+}
+
 #[tokio::test]
 async fn post_train_quantizes_grades_live_endpoint_and_promotes_or_rejects() -> Result<()> {
     let dir = tempdir()?;
@@ -612,7 +645,8 @@ async fn post_train_quantizes_grades_live_endpoint_and_promotes_or_rejects() -> 
     let mock_quantize = write_mock_skippy_quantize(dir.path());
     let (worker_script, tasks_path) = write_export_worker_and_tasks(dir.path())?;
 
-    let (base_url, base_srv) = spawn_mock_eval_server(false, "Qwen/Qwen3-4B".to_string()).await;
+    let (base_url, base_srv) =
+        spawn_mock_eval_server(false, "Qwen/Qwen3-4B".to_string(), None).await;
     let base_report_path = dir.path().join("base-report.json");
     write_baseline_eval_report(&base_url, &tasks_path, &base_report_path).await?;
 
@@ -626,20 +660,15 @@ async fn post_train_quantizes_grades_live_endpoint_and_promotes_or_rejects() -> 
     // 1. Endpoint serving wrong/stale model ID must be rejected as Failed (not promoted!).
     let promote_slot = dir.path().join("slot-shared");
     let shared_out = dir.path().join("out-shared");
-    let mut stale_spec = JobSpec::new(
-        "Qwen/Qwen3-4B".to_string(),
+    let stale_spec = build_live_eval_spec(
         dir.path().join("sft.jsonl"),
         shared_out.clone(),
-    );
-    stale_spec.post_train = build_post_train_pipeline(PostTrainOptions {
-        export_gguf: true,
-        skippy_quantize_bin: Some(mock_quantize.clone()),
-        promote_base_report: Some(base_report_path.clone()),
-        promote_eval_url: Some(base_url),
-        promote_tasks: Some(tasks_path.clone()),
-        promote_slot_dir: Some(promote_slot.clone()),
-        ..PostTrainOptions::default()
-    })?;
+        &mock_quantize,
+        &base_report_path,
+        base_url,
+        &tasks_path,
+        &promote_slot,
+    )?;
     let stale_job = store.plan(stale_spec)?;
     sup.start_job(&stale_job.id).await?;
     let settled_stale = sup.wait_until_settled(&stale_job.id).await?;
@@ -647,24 +676,28 @@ async fn post_train_quantizes_grades_live_endpoint_and_promotes_or_rejects() -> 
     assert_eq!(settled_stale.phase, JobPhase::Failed);
     assert!(!promote_slot.join("active.json").exists());
 
-    // 2. Endpoint confirming candidate GGUF stem + passing GO -> Succeeded + active.json!
+    // 2. Endpoint confirming candidate GGUF digest + passing GO -> Succeeded + active.json!
     let go_id = JobId::try_new("job-go-live")?;
-    let mut spec_go = JobSpec::new(
+    let template_spec = JobSpec::new(
         "Qwen/Qwen3-4B".to_string(),
         dir.path().join("sft.jsonl"),
         shared_out.clone(),
     );
-    let (url_go, srv_go) =
-        spawn_mock_eval_server(true, candidate_quant_stem(&go_id, &spec_go)).await;
-    spec_go.post_train = build_post_train_pipeline(PostTrainOptions {
-        export_gguf: true,
-        skippy_quantize_bin: Some(mock_quantize.clone()),
-        promote_base_report: Some(base_report_path.clone()),
-        promote_eval_url: Some(url_go),
-        promote_tasks: Some(tasks_path.clone()),
-        promote_slot_dir: Some(promote_slot.clone()),
-        ..PostTrainOptions::default()
-    })?;
+    let go_stem = candidate_quant_stem(&go_id, &template_spec);
+    let go_gguf_path = shared_out
+        .join("export")
+        .join("gguf")
+        .join(format!("{go_stem}.gguf"));
+    let (url_go, srv_go) = spawn_mock_eval_server(true, go_stem, Some(go_gguf_path)).await;
+    let spec_go = build_live_eval_spec(
+        dir.path().join("sft.jsonl"),
+        shared_out.clone(),
+        &mock_quantize,
+        &base_report_path,
+        url_go,
+        &tasks_path,
+        &promote_slot,
+    )?;
     let job_go = store.plan_with_id(go_id, spec_go)?;
     sup.start_job(&job_go.id).await?;
 
@@ -688,22 +721,22 @@ async fn post_train_quantizes_grades_live_endpoint_and_promotes_or_rejects() -> 
 
     // 3. Second job in the SAME shared_out dir returning NO-GO must NOT overwrite job_go's GGUF!
     let reject_id = JobId::try_new("job-reject-live")?;
+    let reject_stem = candidate_quant_stem(&reject_id, &job_go.spec);
+    let reject_gguf_path = shared_out
+        .join("export")
+        .join("gguf")
+        .join(format!("{reject_stem}.gguf"));
     let (fail_url, fail_srv) =
-        spawn_mock_eval_server(false, candidate_quant_stem(&reject_id, &job_go.spec)).await;
-    let mut reject_spec = JobSpec::new(
-        "Qwen/Qwen3-4B".to_string(),
+        spawn_mock_eval_server(false, reject_stem, Some(reject_gguf_path)).await;
+    let reject_spec = build_live_eval_spec(
         dir.path().join("sft.jsonl"),
         shared_out,
-    );
-    reject_spec.post_train = build_post_train_pipeline(PostTrainOptions {
-        export_gguf: true,
-        skippy_quantize_bin: Some(mock_quantize),
-        promote_base_report: Some(base_report_path),
-        promote_eval_url: Some(fail_url),
-        promote_tasks: Some(tasks_path),
-        promote_slot_dir: Some(promote_slot.clone()),
-        ..PostTrainOptions::default()
-    })?;
+        &mock_quantize,
+        &base_report_path,
+        fail_url,
+        &tasks_path,
+        &promote_slot,
+    )?;
     let reject_job = store.plan_with_id(reject_id, reject_spec)?;
     sup.start_job(&reject_job.id).await?;
     let settled_reject = sup.wait_until_settled(&reject_job.id).await?;

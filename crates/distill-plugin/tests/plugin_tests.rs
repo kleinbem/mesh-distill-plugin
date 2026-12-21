@@ -1205,22 +1205,52 @@ fn cli_print_package_manifest_check_verify_prepare_and_export_plan() {
     assert!(plan_out.status.success());
 }
 
-fn sample_eval_report_json(pass_pct: f64, rea: f64, sha: Option<&str>) -> Value {
+fn sample_eval_report_json(pass_count: usize, sha: Option<&str>) -> Value {
+    let mut results = Vec::new();
+    for i in 0..10_usize {
+        let pass = i < pass_count;
+        results.push(distill_verify::GradedTaskResult {
+            task_id: format!("e-{i}"),
+            split: "eval".to_string(),
+            score: if pass { 100 } else { 40 },
+            style_score: 40,
+            reasoning_score: if pass { 60 } else { 0 },
+            strict_pass: pass,
+            grounding_violation: false,
+            should_escalate: !pass,
+            elapsed_ms: 10.0,
+            checks: std::collections::BTreeMap::new(),
+            reasons: vec![],
+        });
+    }
+    for i in 0..5_usize {
+        results.push(distill_verify::GradedTaskResult {
+            task_id: format!("c-{i}"),
+            split: "control".to_string(),
+            score: 100,
+            style_score: 40,
+            reasoning_score: 60,
+            strict_pass: true,
+            grounding_violation: false,
+            should_escalate: false,
+            elapsed_ms: 10.0,
+            checks: std::collections::BTreeMap::new(),
+            reasons: vec![],
+        });
+    }
+    let summary = distill_verify::summarize_results(&results);
     json!({
         "model": "Qwen3-4B",
         "tasks_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
         "model_sha256": sha,
-        "summary": {
-            "eval": {"count": 10, "strict_pass": 5, "strict_pass_pct": pass_pct, "mean_score": 70.0, "mean_style_score": 40.0, "mean_reasoning_score": rea, "grounding_violation_pct": 0.0, "escalation_rate_pct": 20.0, "latency_p50_ms": 100.0, "latency_p95_ms": 200.0},
-            "control": {"count": 5, "strict_pass": 5, "strict_pass_pct": 100.0, "mean_score": 100.0, "mean_style_score": 40.0, "mean_reasoning_score": 60.0, "grounding_violation_pct": 0.0, "escalation_rate_pct": 0.0, "latency_p50_ms": 50.0, "latency_p95_ms": 80.0}
-        },
-        "results": [{"task_id": "e-1", "split": "eval", "score": 100, "style_score": 40, "reasoning_score": 60, "strict_pass": true, "grounding_violation": false, "should_escalate": false, "elapsed_ms": 10.0, "checks": {}, "reasons": []}]
+        "summary": summary,
+        "results": results,
     })
 }
 
-fn write_eval_file(dir: &Path, name: &str, pass_pct: f64, rea: f64, sha: Option<&str>) -> String {
+fn write_eval_file(dir: &Path, name: &str, pass_count: usize, sha: Option<&str>) -> String {
     let p = dir.join(name);
-    fs::write(&p, sample_eval_report_json(pass_pct, rea, sha).to_string())
+    fs::write(&p, sample_eval_report_json(pass_count, sha).to_string())
         .expect("write eval fixture");
     p.to_str().expect("utf8 fixture path").to_string()
 }
@@ -1235,10 +1265,10 @@ fn cli_compare_promote_and_rollback() {
     let g1_sha = distill_core::sha256_file(&g1).unwrap();
     let g2_sha = distill_core::sha256_file(&g2).unwrap();
 
-    let base_s = write_eval_file(dir.path(), "base.json", 10.0, 10.0, None);
-    let unverified_s = write_eval_file(dir.path(), "tuned_no_sha.json", 50.0, 30.0, None);
-    let first_s = write_eval_file(dir.path(), "tuned_v1.json", 50.0, 30.0, Some(&g1_sha));
-    let second_s = write_eval_file(dir.path(), "tuned_v2.json", 55.0, 32.0, Some(&g2_sha));
+    let base_s = write_eval_file(dir.path(), "base.json", 1, None);
+    let unverified_s = write_eval_file(dir.path(), "tuned_no_sha.json", 5, None);
+    let first_s = write_eval_file(dir.path(), "tuned_v1.json", 5, Some(&g1_sha));
+    let second_s = write_eval_file(dir.path(), "tuned_v2.json", 6, Some(&g2_sha));
     let g1_s = g1.to_str().unwrap();
     let g2_s = g2.to_str().unwrap();
     let slot_dir = dir.path().join("slot");
@@ -1283,7 +1313,7 @@ fn cli_compare_promote_and_rollback() {
         .success()
     };
     assert!(!promote(g1_s, &unverified_s));
-    let mut wrong_suite = sample_eval_report_json(50.0, 30.0, Some(&g1_sha));
+    let mut wrong_suite = sample_eval_report_json(5, Some(&g1_sha));
     wrong_suite["tasks_sha256"] =
         json!("2222222222222222222222222222222222222222222222222222222222222222");
     let wrong_suite_path = dir.path().join("wrong_suite.json");
@@ -1295,6 +1325,12 @@ fn cli_compare_promote_and_rollback() {
             .success()
     );
     assert!(!promote(g1_s, wrong_suite_s));
+    let mut tampered_summary = sample_eval_report_json(1, Some(&g1_sha));
+    tampered_summary["summary"]["eval"]["mean_reasoning_score"] = json!(60.0);
+    tampered_summary["summary"]["eval"]["strict_pass_pct"] = json!(100.0);
+    let tampered_path = dir.path().join("tampered.json");
+    fs::write(&tampered_path, tampered_summary.to_string()).unwrap();
+    assert!(!promote(g1_s, tampered_path.to_str().unwrap()));
     assert!(promote(g1_s, &first_s));
     assert!(promote(g2_s, &second_s));
     assert!(
@@ -1309,16 +1345,8 @@ fn cli_job_lifecycle_and_stage_hf() {
     let dir = tempdir().unwrap();
     let base_rep = dir.path().join("base.json");
     let tuned_rep = dir.path().join("tuned.json");
-    fs::write(
-        &base_rep,
-        sample_eval_report_json(10.0, 10.0, None).to_string(),
-    )
-    .unwrap();
-    fs::write(
-        &tuned_rep,
-        sample_eval_report_json(50.0, 30.0, None).to_string(),
-    )
-    .unwrap();
+    fs::write(&base_rep, sample_eval_report_json(1, None).to_string()).unwrap();
+    fs::write(&tuned_rep, sample_eval_report_json(5, None).to_string()).unwrap();
 
     let jobs_dir = dir.path().join("jobs");
     let jobs_s = jobs_dir.to_str().unwrap();

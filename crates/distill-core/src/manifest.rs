@@ -65,12 +65,33 @@ fn walk_hash(
         if ft.is_dir() {
             walk_hash(root, &path, out)?;
         } else if ft.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.insert(rel, sha256_file(&path)?);
+            let rel_path = path.strip_prefix(root).unwrap_or(&path);
+            let mut parts = Vec::new();
+            for comp in rel_path.components() {
+                let s = comp.as_os_str().to_str().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("non-UTF-8 path in manifest directory: {}", path.display()),
+                    )
+                })?;
+                if s.contains('\\') || s.contains('/') {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "ambiguous path separator inside filename: {}",
+                            path.display()
+                        ),
+                    ));
+                }
+                parts.push(s);
+            }
+            let rel = parts.join("/");
+            if out.insert(rel.clone(), sha256_file(&path)?).is_some() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("duplicate normalized manifest path: {rel}"),
+                ));
+            }
         }
     }
     Ok(())

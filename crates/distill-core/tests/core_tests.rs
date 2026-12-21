@@ -365,6 +365,40 @@ fn job_store_persists_atomically_and_blocks_terminal_reentry() {
     assert_eq!(recovered_prev, JobPhase::Planned);
 }
 
+#[test]
+fn live_owner_blocks_post_train_reclaim_until_dead() {
+    let dir = tempdir().expect("tempdir");
+    let store = JobStore::open(dir.path().join("jobs")).unwrap();
+    let job = store
+        .plan(JobSpec::new(
+            "Qwen/Qwen3-4B".to_string(),
+            dir.path().join("train_sft.jsonl"),
+            dir.path().join("out-owner"),
+        ))
+        .unwrap();
+    let (claimed, _) = store.claim_for_run(&job.id, None).unwrap();
+    let tok = claimed.claim_token.as_deref().unwrap();
+    let _ = store
+        .transition_for_claim(&job.id, Some(tok), JobPhase::ExportingGguf, None)
+        .unwrap();
+    let _ = store
+        .register_owner_for_claim(&job.id, tok, Some(4242), Some("owner-m".to_string()))
+        .unwrap();
+    assert!(matches!(
+        store.claim_for_run_with_liveness(&job.id, None, |pid, marker| {
+            pid == Some(4242) && marker == Some("owner-m")
+        }),
+        Err(distill_core::JobError::NotStartable {
+            phase: JobPhase::ExportingGguf,
+            ..
+        })
+    ));
+    let (_, recovered_prev) = store
+        .claim_for_run_with_liveness(&job.id, None, |_, _| false)
+        .unwrap();
+    assert_eq!(recovered_prev, JobPhase::Planned);
+}
+
 #[cfg(unix)]
 #[test]
 fn hash_directory_skips_symlinks_and_avoids_cycles() {
@@ -380,6 +414,14 @@ fn hash_directory_skips_symlinks_and_avoids_cycles() {
     let hashes = distill_core::hash_directory(&root).unwrap();
     assert_eq!(hashes.len(), 1);
     assert!(hashes.contains_key("real.txt"));
+
+    // A literal backslash in a Unix filename would collide with `a/b` after normalization -> must error.
+    let tricky = dir.path().join("tricky");
+    fs::create_dir_all(tricky.join("a")).unwrap();
+    fs::write(tricky.join("a").join("b"), b"one").unwrap();
+    fs::write(tricky.join(r"a\b"), b"two").unwrap();
+    let err = distill_core::hash_directory(&tricky).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }
 
 #[test]

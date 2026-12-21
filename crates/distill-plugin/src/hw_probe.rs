@@ -138,6 +138,15 @@ fn probe_apple_silicon_gpus(mem_total_mib: Option<u64>) -> Vec<GpuDeviceInfo> {
 use std::os::unix::process::CommandExt;
 
 fn kill_probe_group(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     #[cfg(unix)]
     if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
         // SAFETY: `child` was spawned with `process_group(0)` so `-pgid` signals its isolated probe group.
@@ -297,7 +306,16 @@ fn probe_nvidia_gpus(
             "--format=csv,noheader,nounits",
         ],
     ) else {
-        return Vec::new();
+        return if jetson_tegra {
+            vec![GpuDeviceInfo {
+                name: "NVIDIA Tegra (unified memory)".to_string(),
+                vram_total_mib: mem_total_mib,
+                vram_free_mib: mem_available_mib,
+                unified_memory: true,
+            }]
+        } else {
+            Vec::new()
+        };
     };
     let mut gpus = Vec::new();
     for line in stdout.lines() {
@@ -327,6 +345,8 @@ fn probe_nvidia_gpus(
     gpus
 }
 
+const PYTHON_DEPS_PROBE_MARKER: &str = "MESH_DISTILL_DEPS_JSON:";
+
 const PYTHON_DEPS_PROBE_SCRIPT: &str = concat!(
     "import importlib, json\n",
     "mods = ['peft', 'trl', 'bitsandbytes', 'transformers', 'datasets', 'accelerate', 'mlx_lm']\n",
@@ -347,7 +367,7 @@ const PYTHON_DEPS_PROBE_SCRIPT: &str = concat!(
     "    pass\n",
     "out['torch_version'] = torch_ver\n",
     "out['cuda_available'] = cuda_ok\n",
-    "print(json.dumps(out))\n",
+    "print('MESH_DISTILL_DEPS_JSON:' + json.dumps(out))\n",
 );
 
 fn probe_worker_deps(resolved_python: &str, apple_silicon: bool) -> WorkerDepsProbe {
@@ -359,7 +379,11 @@ fn probe_worker_deps(resolved_python: &str, apple_silicon: bool) -> WorkerDepsPr
         resolved_python,
         &["-I", "-c", PYTHON_DEPS_PROBE_SCRIPT],
         PYTHON_DEPS_PROBE_TIMEOUT,
-    ) && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw.trim())
+    ) && let Some(json_payload) = raw
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix(PYTHON_DEPS_PROBE_MARKER))
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_payload)
     {
         probe.torch_version = parsed
             .get("torch_version")

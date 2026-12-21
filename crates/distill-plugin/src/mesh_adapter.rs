@@ -18,6 +18,7 @@ use distill_export::{
 use distill_verify::{
     EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go,
     grade_open_traffic_candidate, grade_verdict, infer_open_traffic_spec, validate_matched_cohort,
+    validate_report_summary,
 };
 use mesh_llm_plugin::inference_observation::{InferenceObservationItem, inference_observation};
 use mesh_llm_plugin::plugin_status::plugin_status;
@@ -921,6 +922,10 @@ fn register_promote_and_rollback_ops(router: &mut OperationRouter) {
                         .map_err(|e| format!("parse base report: {e}"))?;
                     let tuned: EvalReport = serde_json::from_str(&tuned_raw)
                         .map_err(|e| format!("parse tuned report: {e}"))?;
+                    validate_report_summary(&base)
+                        .map_err(|r| format!("invalid base report summary: {r}"))?;
+                    validate_report_summary(&tuned)
+                        .map_err(|r| format!("invalid tuned report summary: {r}"))?;
                     validate_matched_cohort(&base, &tuned)
                         .map_err(|r| format!("cohort mismatch: {r}"))?;
                     if !args.allow_unverified_digest {

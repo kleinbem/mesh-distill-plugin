@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
-use std::sync::LazyLock;
 
 use distill_core::{
     CliCategory, CliTool, GradeVerdict, ParseJsonOutcome, Task, TaskSpec, parse_strict_json_object,
@@ -16,20 +15,380 @@ use crate::exec::grade_exec_task;
 
 const CLI_REQUIRED_KEYS: &[&str] = &["tool", "category", "diagnosis_cmd", "fix_cmd", "why"];
 
-static MUTATING_DIAG_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [
-        r"\brm\s+-rf?\b",
-        r"\bchmod\b",
-        r"\bchown\b",
-        r"\bgit\s+(push|reset|rebase|commit|checkout)\b",
-        r"\bjj\s+(git\s+push|rebase|squash|abandon|bookmark\s+set)\b",
-        r"\bnixos-rebuild\s+(switch|boot)\b",
-        r"\bsystemctl\s+(restart|start|stop|enable|disable)\b",
-    ]
-    .into_iter()
-    .map(|p| Regex::new(p).expect("valid mutating diagnosis regex"))
-    .collect()
-});
+const ALWAYS_MUTATING_BINS: &[&str] = &[
+    "rm", "rmdir", "mv", "cp", "dd", "chmod", "chown", "chgrp", "chattr", "truncate", "shred",
+    "mkfs", "fdisk", "parted", "kill", "pkill", "killall", "reboot", "shutdown", "poweroff",
+    "halt", "useradd", "userdel", "usermod", "groupadd", "passwd", "mount", "umount", "swapon",
+    "swapoff", "iptables", "nft", "ufw", "ln", "mkdir", "touch", "install",
+];
+
+fn tokenize_shell_segment(seg: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = seg.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+        } else if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else {
+            match ch {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(ch),
+            }
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn split_shell_segments(cmd: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            cur.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if in_double {
+            cur.push(ch);
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        match ch {
+            '\\' => {
+                cur.push(ch);
+                escaped = true;
+            }
+            '\'' => {
+                cur.push(ch);
+                in_single = true;
+            }
+            '"' => {
+                cur.push(ch);
+                in_double = true;
+            }
+            ';' | '\n' => {
+                if !cur.trim().is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                }
+            }
+            '&' if cur.ends_with('>') => {
+                // Keep fd-duplication (`2>&1`, `>&2`) inside the same segment instead of splitting.
+                cur.push('&');
+            }
+            '|' | '&' => {
+                if chars.peek() == Some(&ch) {
+                    let _ = chars.next();
+                }
+                if !cur.trim().is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        segments.push(cur);
+    }
+    segments
+}
+
+fn has_mutating_redirection(seg: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = seg.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => escaped = true,
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'>' => {
+                let mut j = i + 1;
+                if j < bytes.len() && (bytes[j] == b'>' || bytes[j] == b'|') {
+                    j += 1;
+                }
+                let rest = seg[j..].trim_start();
+                let is_fd_dup = rest.starts_with('&')
+                    && rest[1..].bytes().next().is_some_and(|c| c.is_ascii_digit());
+                let is_dev_null = rest == "/dev/null"
+                    || rest.starts_with("/dev/null ")
+                    || rest.starts_with("/dev/null\t");
+                if !is_fd_dup && !is_dev_null {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((k, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !k.is_empty()
+        && k.bytes()
+            .enumerate()
+            .all(|(i, b)| b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit()))
+}
+
+const GIT_MUTATING_SUBS: &[&str] = &[
+    "push",
+    "reset",
+    "rebase",
+    "commit",
+    "checkout",
+    "switch",
+    "merge",
+    "cherry-pick",
+    "revert",
+    "clean",
+    "rm",
+    "mv",
+    "add",
+    "restore",
+    "stash",
+    "gc",
+    "prune",
+    "pull",
+    "am",
+    "apply",
+    "init",
+    "clone",
+];
+
+const JJ_MUTATING_SUBS: &[&str] = &[
+    "rebase",
+    "squash",
+    "abandon",
+    "new",
+    "describe",
+    "commit",
+    "edit",
+    "split",
+    "restore",
+    "undo",
+    "backout",
+    "revert",
+    "absorb",
+    "resolve",
+    "duplicate",
+];
+
+const SYSTEMCTL_MUTATING_SUBS: &[&str] = &[
+    "start",
+    "stop",
+    "restart",
+    "reload",
+    "reload-or-restart",
+    "try-restart",
+    "try-reload-or-restart",
+    "enable",
+    "disable",
+    "reenable",
+    "mask",
+    "unmask",
+    "preset",
+    "daemon-reload",
+    "daemon-reexec",
+    "reset-failed",
+    "kill",
+    "set-property",
+    "edit",
+    "revert",
+    "reboot",
+    "poweroff",
+    "halt",
+];
+
+const CARGO_MUTATING_SUBS: &[&str] = &[
+    "clean",
+    "install",
+    "uninstall",
+    "publish",
+    "yank",
+    "fix",
+    "add",
+    "remove",
+    "rm",
+    "update",
+    "generate-lockfile",
+    "new",
+    "init",
+];
+
+fn is_mutating_subcommand_list(bin: &str, args: &[String]) -> bool {
+    let non_flags: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    match bin {
+        "sed" => args.iter().take_while(|a| a.as_str() != "--").any(|a| {
+            a == "-i"
+                || a.starts_with("-i")
+                || a == "--in-place"
+                || a.starts_with("--in-place=")
+                || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i'))
+        }),
+        "tee" => non_flags.iter().any(|p| *p != "/dev/null"),
+        "git" => non_flags.iter().any(|sub| GIT_MUTATING_SUBS.contains(sub)),
+        "jj" => {
+            non_flags.iter().any(|sub| JJ_MUTATING_SUBS.contains(sub))
+                || (non_flags.first() == Some(&"git")
+                    && non_flags.get(1).is_some_and(|s| {
+                        matches!(
+                            *s,
+                            "push" | "fetch" | "import" | "export" | "init" | "clone"
+                        )
+                    }))
+                || (non_flags.first() == Some(&"bookmark")
+                    && non_flags.get(1).is_some_and(|s| {
+                        matches!(
+                            *s,
+                            "set"
+                                | "create"
+                                | "delete"
+                                | "forget"
+                                | "move"
+                                | "rename"
+                                | "track"
+                                | "untrack"
+                        )
+                    }))
+        }
+        "nixos-rebuild" => non_flags
+            .iter()
+            .any(|sub| matches!(*sub, "switch" | "boot" | "test" | "rollback")),
+        "systemctl" | "service" => non_flags
+            .iter()
+            .any(|sub| SYSTEMCTL_MUTATING_SUBS.contains(sub)),
+        "cargo" => non_flags
+            .first()
+            .is_some_and(|sub| CARGO_MUTATING_SUBS.contains(sub)),
+        _ => false,
+    }
+}
+
+fn is_segment_mutating(seg: &str) -> bool {
+    if has_mutating_redirection(seg) {
+        return true;
+    }
+    let tokens = tokenize_shell_segment(seg);
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if is_env_assignment(tok) {
+            idx += 1;
+            continue;
+        }
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        if matches!(
+            base,
+            "sudo" | "env" | "command" | "time" | "nice" | "ionice" | "xargs"
+        ) {
+            idx += 1;
+            while idx < tokens.len() && tokens[idx].starts_with('-') {
+                idx += 1;
+            }
+            continue;
+        }
+        if base == "timeout" {
+            idx += 1;
+            while idx < tokens.len() && tokens[idx].starts_with('-') {
+                idx += 1;
+            }
+            if idx < tokens.len() {
+                idx += 1;
+            }
+            continue;
+        }
+        if ALWAYS_MUTATING_BINS.contains(&base) || base.starts_with("mkfs.") {
+            return true;
+        }
+        return is_mutating_subcommand_list(base, &tokens[idx + 1..]);
+    }
+    false
+}
+
+fn is_readonly_diagnosis_cmd(cmd: &str) -> bool {
+    for seg in split_shell_segments(cmd) {
+        if is_segment_mutating(&seg) {
+            return false;
+        }
+    }
+    true
+}
 
 /// Full per-task evaluation record matching the Gate 0 JSON report format.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -144,7 +503,7 @@ fn evaluate_cli_commands(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
-    let diag_readonly = MUTATING_DIAG_RES.iter().all(|re| !re.is_match(diag));
+    let diag_readonly = is_readonly_diagnosis_cmd(diag);
     let diag_req_ok = matches_any(diag, rubric.diagnosis_any);
     let diag_forbid_ok = matches_none(diag, rubric.diagnosis_forbidden);
     checks.insert(
@@ -261,8 +620,17 @@ fn grade_control(
 ) -> GradedTaskResult {
     let cleaned = strip_outer_thinking(raw_output);
     let non_empty = !cleaned.is_empty();
-    let not_json_overfit = !(cleaned.starts_with('{')
-        && (cleaned.contains("\"diagnosis_cmd\"") || cleaned.contains("\"solution\"")));
+    let structured_overfit = match parse_strict_json_object(&cleaned) {
+        ParseJsonOutcome::StrictObject(obj)
+        | ParseJsonOutcome::WrappedObject { object: obj, .. } => {
+            obj.contains_key("diagnosis_cmd") || obj.contains_key("solution")
+        }
+        ParseJsonOutcome::Invalid { .. } => {
+            cleaned.starts_with('{')
+                && (cleaned.contains("\"diagnosis_cmd\"") || cleaned.contains("\"solution\""))
+        }
+    };
+    let not_json_overfit = !structured_overfit;
     let req_ok = matches_any(&cleaned, answer_any);
     let forbid_ok = matches_none(&cleaned, answer_forbidden);
     let passed = non_empty && not_json_overfit && req_ok && forbid_ok;
@@ -349,4 +717,48 @@ pub fn grade_task(task: &Task, raw_output: &str) -> GradedTaskResult {
 #[must_use]
 pub fn grade_verdict(task: &Task, raw_output: &str) -> GradeVerdict {
     grade_task(task, raw_output).verdict()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use distill_core::Split;
+
+    #[test]
+    fn readonly_diagnosis_catches_alt_option_placement_and_chains() {
+        assert!(!is_readonly_diagnosis_cmd("rm -fr target && cargo check"));
+        assert!(!is_readonly_diagnosis_cmd(
+            "systemctl --user restart example.service"
+        ));
+        assert!(!is_readonly_diagnosis_cmd("git -C repo reset --hard"));
+        assert!(!is_readonly_diagnosis_cmd("sed -ri 's/a/b/' file.txt"));
+        assert!(!is_readonly_diagnosis_cmd("echo bad > /tmp/out.txt"));
+        assert!(is_readonly_diagnosis_cmd("cargo check --all-targets 2>&1"));
+        assert!(is_readonly_diagnosis_cmd(
+            "systemctl --user status example.service --no-pager"
+        ));
+        assert!(is_readonly_diagnosis_cmd("git -C repo status --short"));
+        assert!(is_readonly_diagnosis_cmd("jj --no-pager log -r @"));
+    }
+
+    #[test]
+    fn control_grader_rejects_markdown_fenced_structured_json() {
+        let task = Task {
+            id: "ctrl-04".to_string(),
+            split: Split::Control,
+            prompt: "What HTTP status code means Service Unavailable?".to_string(),
+            system_prompt: None,
+            spec: TaskSpec::Control {
+                answer_any: vec!["503".to_string()],
+                answer_forbidden: vec![],
+            },
+            raw_json: Value::Null,
+        };
+        let plain = grade_task(&task, "503");
+        assert!(plain.strict_pass);
+
+        let fenced = grade_task(&task, "```json\n{\"solution\":\"503\"}\n```");
+        assert!(!fenced.strict_pass);
+        assert_eq!(fenced.checks.get("not_json_overfit"), Some(&false));
+    }
 }

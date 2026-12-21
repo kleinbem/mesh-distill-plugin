@@ -1611,11 +1611,22 @@ impl TrainerSupervisor {
         let id_for_claim = id.clone();
         let store_for_claim = store.clone();
         let claim_res = tokio::task::spawn_blocking(move || {
-            store_for_claim.claim_for_run_with_liveness(
+            let (claimed, prev_phase) = store_for_claim.claim_for_run_with_liveness(
                 &id_for_claim,
                 Some("claiming job for isolated worker launch".to_string()),
                 is_recorded_worker_live,
-            )
+            )?;
+            let owner_pid = std::process::id();
+            if let Some(tok) = claimed.claim_token.as_deref() {
+                let updated = store_for_claim.register_owner_for_claim(
+                    &id_for_claim,
+                    tok,
+                    Some(owner_pid),
+                    probe_worker_start_marker(owner_pid),
+                )?;
+                return Ok((updated, prev_phase));
+            }
+            Ok((claimed, prev_phase))
         })
         .await;
         match claim_res {

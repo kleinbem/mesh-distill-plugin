@@ -466,17 +466,33 @@ fn gguf_verifier_covers_metadata_types_alignment_arrays_and_quant_blocks() {
     assert_eq!(summary.version, 2);
     assert_eq!(summary.metadata_kv_count, 7);
 
-    // Invalid bool byte (2) must be rejected.
+    // Complete GGUF v3 fixture with one bool KV and one valid tensor: byte `1` must pass, `2` must fail.
+    let make_bool_gguf = |flag_byte: u8| {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3_u32.to_le_bytes());
+        buf.extend_from_slice(&1_u64.to_le_bytes());
+        buf.extend_from_slice(&1_u64.to_le_bytes());
+        push_gguf_str(&mut buf, "flag");
+        buf.extend_from_slice(&7_u32.to_le_bytes());
+        buf.push(flag_byte);
+        push_gguf_str(&mut buf, "w");
+        buf.extend_from_slice(&1_u32.to_le_bytes());
+        buf.extend_from_slice(&1_u64.to_le_bytes());
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        buf.extend_from_slice(&0_u64.to_le_bytes());
+        while !buf.len().is_multiple_of(32) {
+            buf.push(0);
+        }
+        buf.resize(buf.len() + 4, 0);
+        buf
+    };
+    let good_bool_gguf = dir.path().join("good_bool.gguf");
+    fs::write(&good_bool_gguf, make_bool_gguf(1)).unwrap();
+    assert!(verify_gguf_header(&good_bool_gguf).is_ok());
+
     let bad_bool_gguf = dir.path().join("bad_bool.gguf");
-    let mut bad_bool = Vec::new();
-    bad_bool.extend_from_slice(b"GGUF");
-    bad_bool.extend_from_slice(&3_u32.to_le_bytes());
-    bad_bool.extend_from_slice(&1_u64.to_le_bytes());
-    bad_bool.extend_from_slice(&1_u64.to_le_bytes());
-    push_gguf_str(&mut bad_bool, "flag");
-    bad_bool.extend_from_slice(&7_u32.to_le_bytes());
-    bad_bool.push(2);
-    fs::write(&bad_bool_gguf, bad_bool).unwrap();
+    fs::write(&bad_bool_gguf, make_bool_gguf(2)).unwrap();
     assert!(matches!(
         verify_gguf_header(&bad_bool_gguf),
         Err(ExportError::InvalidGguf { .. })

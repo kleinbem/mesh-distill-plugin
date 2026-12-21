@@ -16,7 +16,13 @@ const fn count_f64(n: usize) -> f64 {
 }
 
 fn round1(val: f64) -> f64 {
-    (val * 10.0).round() / 10.0
+    if !val.is_finite() {
+        return val;
+    }
+    // `format!("{val:.1}")` uses exact binary-to-decimal IEEE-754 half-to-even rounding,
+    // matching Python's `round(val, 1)` on boundary values like `7.25` -> `7.2` and `0.15` -> `0.1`.
+    let rounded = format!("{val:.1}").parse::<f64>().unwrap_or(val);
+    if rounded == 0.0 { 0.0 } else { rounded }
 }
 
 #[expect(
@@ -289,6 +295,67 @@ pub struct GoNoGoVerdict {
     pub control_strict_pass_pp_delta: f64,
     /// Individual pass/fail outcomes for each of the four gates.
     pub gates: GateCheckResults,
+}
+
+/// Verify that an [`EvalReport`]'s stored `summary` metrics match its per-task `results`.
+///
+/// # Errors
+///
+/// Returns an explanatory message if `results` is non-empty and any split summary diverges from
+/// recomputing [`summarize_results`] over `report.results`.
+pub fn validate_report_summary(report: &EvalReport) -> Result<(), String> {
+    if report.results.is_empty() {
+        return Ok(());
+    }
+    let recomputed = summarize_results(&report.results);
+    for split in ["eval", "control"] {
+        let expected = recomputed.get(split);
+        let actual = report.summary.get(split);
+        match (expected, actual) {
+            (None, None) => {}
+            (None, Some(a)) if a.count == 0 => {}
+            (Some(e), Some(a)) => {
+                let approx = |x: f64, y: f64| (x - y).abs() <= 0.11;
+                if e.count != a.count
+                    || e.strict_pass != a.strict_pass
+                    || !approx(e.strict_pass_pct, a.strict_pass_pct)
+                    || !approx(e.mean_score, a.mean_score)
+                    || !approx(e.mean_style_score, a.mean_style_score)
+                    || !approx(e.mean_reasoning_score, a.mean_reasoning_score)
+                    || !approx(e.grounding_violation_pct, a.grounding_violation_pct)
+                    || !approx(e.escalation_rate_pct, a.escalation_rate_pct)
+                {
+                    return Err(format!(
+                        "report `{}` summary for split `{split}` does not match its per-task results \
+                         (expected count={}, strict_pass={}, mean_reasoning={:.1}, strict_pass_pct={:.1}; \
+                         got count={}, strict_pass={}, mean_reasoning={:.1}, strict_pass_pct={:.1})",
+                        report.model,
+                        e.count,
+                        e.strict_pass,
+                        e.mean_reasoning_score,
+                        e.strict_pass_pct,
+                        a.count,
+                        a.strict_pass,
+                        a.mean_reasoning_score,
+                        a.strict_pass_pct
+                    ));
+                }
+            }
+            (Some(e), None) => {
+                return Err(format!(
+                    "report `{}` is missing summary for split `{split}` ({} results present)",
+                    report.model, e.count
+                ));
+            }
+            (None, Some(a)) => {
+                return Err(format!(
+                    "report `{}` claims {} `{split}` tasks in summary but has none in results",
+                    report.model, a.count
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Verify that `base` and `tuned` reports evaluated the exact same benchmark cohort and content.
@@ -568,4 +635,54 @@ pub fn format_comparison_markdown(
         verdict.gates.no_grounding_regression.label(),
     );
     md
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round1_matches_python_half_to_even_boundary_values() {
+        // Exact binary64 halves round to even (`7.25 -> 7.2`, `7.75 -> 7.8`),
+        // and values stored slightly below half (`7.35`, `0.15`) round down just like Python `round(x, 1)`.
+        assert!((round1(7.25) - 7.2).abs() < f64::EPSILON);
+        assert!((round1(7.75) - 7.8).abs() < f64::EPSILON);
+        assert!((round1(7.35) - 7.3).abs() < f64::EPSILON);
+        assert!((round1(0.15) - 0.1).abs() < f64::EPSILON);
+        assert!((round1(-0.0) - 0.0).abs() < f64::EPSILON);
+        assert!(round1(-0.0).is_sign_positive());
+    }
+
+    #[test]
+    fn validate_report_summary_rejects_tampered_summary() {
+        let row = GradedTaskResult {
+            task_id: "eval-1".to_string(),
+            split: "eval".to_string(),
+            score: 40,
+            style_score: 40,
+            reasoning_score: 0,
+            strict_pass: false,
+            grounding_violation: false,
+            should_escalate: true,
+            elapsed_ms: 10.0,
+            checks: BTreeMap::new(),
+            reasons: vec![],
+        };
+        let mut rep = EvalReport {
+            model: "tuned".to_string(),
+            base_url: None,
+            tasks_file: None,
+            tasks_sha256: None,
+            model_sha256: None,
+            summary: summarize_results(std::slice::from_ref(&row)),
+            results: vec![row],
+        };
+        assert!(validate_report_summary(&rep).is_ok());
+
+        rep.summary
+            .get_mut("eval")
+            .expect("eval split")
+            .mean_reasoning_score = 60.0;
+        assert!(validate_report_summary(&rep).is_err());
+    }
 }

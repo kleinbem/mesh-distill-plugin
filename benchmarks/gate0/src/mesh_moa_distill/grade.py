@@ -229,8 +229,8 @@ def load_tasks_with_sha256(
         "fix_any",
         "fix_forbidden",
     )
-    for line_no, raw_line in enumerate(text.splitlines(), start=1):
-        line = raw_line.strip()
+    for line_no, raw_line in enumerate(text.split("\n"), start=1):
+        line = raw_line.rstrip("\r").strip()
         if not line:
             continue
         task = json.loads(line)

@@ -536,6 +536,12 @@ pub struct JobRecord {
     /// OS process-start fingerprint paired with `worker_pgid` to detect PID reuse across crashes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_start_marker: Option<String>,
+    /// Supervisor process ID owning an active claim (including post-training export/evaluation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
+    /// OS process-start fingerprint paired with `owner_pid` to prevent PID-reuse false liveness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_start_marker: Option<String>,
     /// Unique lease token minted per `claim_for_run` to isolate concurrent or restarted supervisors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_token: Option<String>,
@@ -658,6 +664,8 @@ impl JobStore {
             promoted_gguf_path: None,
             worker_pgid: None,
             worker_start_marker: None,
+            owner_pid: None,
+            owner_start_marker: None,
             claim_token: None,
             claim_previous_phase: None,
             cancel_requested: false,
@@ -825,6 +833,8 @@ impl JobStore {
             record.worker_start_marker = None;
         }
         if !effective_next.is_running() {
+            record.owner_pid = None;
+            record.owner_start_marker = None;
             record.claim_token = None;
             record.claim_previous_phase = None;
             record.cancel_requested = false;
@@ -872,6 +882,8 @@ impl JobStore {
             if !record.phase.is_terminal() {
                 record.worker_pgid = None;
                 record.worker_start_marker = None;
+                record.owner_pid = None;
+                record.owner_start_marker = None;
                 record.claim_token = None;
                 record.claim_previous_phase = None;
                 record.cancel_requested = false;
@@ -895,6 +907,8 @@ impl JobStore {
         }
         record.worker_pgid = None;
         record.worker_start_marker = None;
+        record.owner_pid = None;
+        record.owner_start_marker = None;
         record.claim_token = None;
         record.claim_previous_phase = None;
         record.cancel_requested = false;
@@ -933,6 +947,8 @@ impl JobStore {
             if !record.phase.is_terminal() {
                 record.worker_pgid = None;
                 record.worker_start_marker = None;
+                record.owner_pid = None;
+                record.owner_start_marker = None;
                 record.claim_token = None;
                 record.claim_previous_phase = None;
                 record.cancel_requested = false;
@@ -962,6 +978,8 @@ impl JobStore {
         };
         record.worker_pgid = None;
         record.worker_start_marker = None;
+        record.owner_pid = None;
+        record.owner_start_marker = None;
         record.claim_token = None;
         record.claim_previous_phase = None;
         record.cancel_requested = false;
@@ -1001,6 +1019,8 @@ impl JobStore {
         }
         record.worker_pgid = None;
         record.worker_start_marker = None;
+        record.owner_pid = None;
+        record.owner_start_marker = None;
         record.claim_token = None;
         record.claim_previous_phase = None;
         record.cancel_requested = false;
@@ -1044,10 +1064,10 @@ impl JobStore {
         &self,
         id: &JobId,
         detail: Option<String>,
-        is_worker_live: F,
+        mut is_worker_live: F,
     ) -> Result<(JobRecord, JobPhase), JobError>
     where
-        F: FnOnce(Option<u32>, Option<&str>) -> bool,
+        F: FnMut(Option<u32>, Option<&str>) -> bool,
     {
         let _locks = self.acquire_locks()?;
         let original = self.load(id)?;
@@ -1059,6 +1079,7 @@ impl JobStore {
                 original.worker_pgid,
                 original.worker_start_marker.as_deref(),
             )
+            && !is_worker_live(original.owner_pid, original.owner_start_marker.as_deref())
         {
             original.claim_previous_phase.unwrap_or(JobPhase::Planned)
         } else {
@@ -1072,6 +1093,8 @@ impl JobStore {
         record.phase = JobPhase::RunningSft;
         record.worker_pgid = None;
         record.worker_start_marker = None;
+        record.owner_pid = None;
+        record.owner_start_marker = None;
         record.claim_token = Some(Uuid::new_v4().to_string());
         record.claim_previous_phase = Some(prev);
         record.cancel_requested = false;
@@ -1150,6 +1173,46 @@ impl JobStore {
         Ok(record)
     }
 
+    /// Conditionally register the owning supervisor process `(owner_pid, owner_start_marker)`
+    /// across any active running/post-training phase while `claim_token` remains authoritative.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError::NotStartable`] if the claim was cancelled, superseded, or left a running phase.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
+    pub fn register_owner_for_claim(
+        &self,
+        id: &JobId,
+        claim_token: &str,
+        owner_pid: Option<u32>,
+        owner_start_marker: Option<String>,
+    ) -> Result<JobRecord, JobError> {
+        let _locks = self.acquire_locks()?;
+        let mut record = self.load(id)?;
+        if !record.phase.is_running()
+            || record.cancel_requested
+            || record.claim_token.as_deref() != Some(claim_token)
+        {
+            let effective_phase = if record.cancel_requested {
+                JobPhase::Cancelled
+            } else {
+                record.phase
+            };
+            return Err(JobError::NotStartable {
+                id: id.clone(),
+                phase: effective_phase,
+            });
+        }
+        record.owner_pid = owner_pid;
+        record.owner_start_marker = owner_start_marker;
+        record.updated_at_unix_secs = now_unix_secs();
+        self.write_record_atomic(&record)?;
+        Ok(record)
+    }
+
     /// Record durable cross-process cancellation intent before signalling an active worker.
     ///
     /// If no worker PGID is registered yet (or the job is `Planned`/`Preempted`), transitions
@@ -1180,10 +1243,14 @@ impl JobStore {
             });
         }
         record.updated_at_unix_secs = now_unix_secs();
-        if !record.phase.is_running() || record.worker_pgid.is_none() {
+        if !record.phase.is_running()
+            || (record.worker_pgid.is_none() && record.owner_pid.is_none())
+        {
             record.phase = JobPhase::Cancelled;
             record.worker_pgid = None;
             record.worker_start_marker = None;
+            record.owner_pid = None;
+            record.owner_start_marker = None;
             record.claim_token = None;
             record.claim_previous_phase = None;
             record.cancel_requested = false;
@@ -1243,6 +1310,8 @@ impl JobStore {
             record.phase = JobPhase::Cancelled;
             record.worker_pgid = None;
             record.worker_start_marker = None;
+            record.owner_pid = None;
+            record.owner_start_marker = None;
             record.claim_token = None;
             record.claim_previous_phase = None;
             record.cancel_requested = false;
@@ -1255,6 +1324,8 @@ impl JobStore {
             record.phase = restore_phase;
             record.worker_pgid = None;
             record.worker_start_marker = None;
+            record.owner_pid = None;
+            record.owner_start_marker = None;
             record.claim_token = None;
             record.claim_previous_phase = None;
             record.updated_at_unix_secs = now_unix_secs();
