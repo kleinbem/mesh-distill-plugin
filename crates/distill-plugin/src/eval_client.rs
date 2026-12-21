@@ -654,14 +654,43 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
-                let mut buf = [0_u8; 4096];
-                let _ = stream.read(&mut buf);
+                // Drain full HTTP headers + Content-Length body before replying so Windows TCP
+                // does not emit RST (10053) on close with unread request bytes.
+                let mut raw = Vec::with_capacity(4096);
+                let mut tmp = [0_u8; 1024];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if expected_total.is_none()
+                        && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(hdr_end + 4 + content_len);
+                    }
+                    if expected_total.is_some_and(|need| raw.len() >= need) {
+                        break;
+                    }
+                }
                 let resp = format!(
                     "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         });
         format!("http://{addr}/v1")
