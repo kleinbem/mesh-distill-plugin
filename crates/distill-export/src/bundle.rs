@@ -39,6 +39,14 @@ struct WorkerMetricsFile {
     tokens_per_sec: Option<f64>,
     #[serde(default)]
     seed: Option<u64>,
+    #[serde(default)]
+    max_seq_len: Option<u32>,
+    #[serde(default)]
+    train_sft_sha256: Option<String>,
+    #[serde(default)]
+    val_sft_sha256: Option<String>,
+    #[serde(default)]
+    train_dpo_sha256: Option<String>,
 }
 
 /// Inputs supplied by Rust orchestration when assembling `<output_dir>/bundle-manifest.json`.
@@ -144,33 +152,60 @@ fn read_existing_bundle_manifest(dest: &Path, job_id: &JobId) -> Option<BundleMa
     (existing.job_id.as_deref() == Some(job_id.as_str())).then_some(existing)
 }
 
+fn max_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn max_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn max_opt_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
 fn build_run_telemetry(
     worker_metrics: &WorkerMetricsFile,
     input: &BundleAssemblyInput<'_>,
     existing: Option<&BundleRunTelemetry>,
 ) -> Option<BundleRunTelemetry> {
-    let elapsed_secs = worker_metrics
+    let worker_elapsed = worker_metrics
         .elapsed_secs
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .or_else(|| {
-            input
-                .supervisor_elapsed_secs
-                .filter(|v| v.is_finite() && *v >= 0.0)
-        })
-        .or_else(|| existing.and_then(|e| e.elapsed_secs));
-    let peak_mem_mib = worker_metrics
-        .peak_mem_mib
-        .or_else(|| existing.and_then(|e| e.peak_mem_mib));
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let sup_elapsed = input
+        .supervisor_elapsed_secs
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let prev_elapsed = existing.and_then(|e| e.elapsed_secs);
+    // Prefer cumulative supervisor wall-time when it exceeds a single worker attempt's timer.
+    let elapsed_secs = max_opt_f64(max_opt_f64(sup_elapsed, worker_elapsed), prev_elapsed);
+    let peak_mem_mib = max_opt_u64(
+        worker_metrics.peak_mem_mib,
+        existing.and_then(|e| e.peak_mem_mib),
+    );
     let tokens_per_sec = worker_metrics
         .tokens_per_sec
         .filter(|v| v.is_finite() && *v >= 0.0)
         .or_else(|| existing.and_then(|e| e.tokens_per_sec));
-    let peak_temp_celsius = input
-        .peak_temp_celsius
-        .or_else(|| existing.and_then(|e| e.peak_temp_celsius));
-    let peak_power_mw = input
-        .peak_power_mw
-        .or_else(|| existing.and_then(|e| e.peak_power_mw));
+    let peak_temp_celsius = max_opt_u32(
+        input.peak_temp_celsius,
+        existing.and_then(|e| e.peak_temp_celsius),
+    );
+    let peak_power_mw = max_opt_u64(input.peak_power_mw, existing.and_then(|e| e.peak_power_mw));
     if elapsed_secs.is_none()
         && peak_mem_mib.is_none()
         && tokens_per_sec.is_none()
@@ -218,24 +253,34 @@ fn resolve_quant_gguf_metadata(
 fn hash_dir_or_previous(
     dir: &Path,
     previous: Option<&BTreeMap<String, String>>,
-) -> BTreeMap<String, String> {
-    let computed = if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
-        hash_directory(dir).unwrap_or_default()
-    } else {
-        BTreeMap::new()
-    };
-    if computed.is_empty()
-        && let Some(prev) = previous
-    {
-        prev.clone()
-    } else {
-        computed
+) -> Result<BTreeMap<String, String>, ExportError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            hash_directory(dir).map_err(|source| ExportError::Io {
+                path: dir.display().to_string(),
+                source,
+            })
+        }
+        Ok(_) => Err(ExportError::Io {
+            path: dir.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing non-directory or symlinked artifact directory",
+            ),
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(previous.cloned().unwrap_or_default())
+        }
+        Err(source) => Err(ExportError::Io {
+            path: dir.display().to_string(),
+            source,
+        }),
     }
 }
 
-fn build_hyperparameters_json(spec: &JobSpec) -> serde_json::Value {
+fn build_hyperparameters_json(spec: &JobSpec, effective_max_seq_len: u32) -> serde_json::Value {
     json!({
-        "max_seq_len": spec.max_seq_len,
+        "max_seq_len": effective_max_seq_len,
         "lora_r": spec.lora_r,
         "lora_alpha": spec.lora_alpha,
         "learning_rate": spec.learning_rate,
@@ -246,6 +291,29 @@ fn build_hyperparameters_json(spec: &JobSpec) -> serde_json::Value {
         "checkpoint_interval_steps": spec.checkpoint_interval_steps,
         "max_wall_secs": spec.max_wall_secs,
     })
+}
+
+fn non_empty_digest(opt: Option<&str>) -> Option<String> {
+    opt.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn resolve_effective_max_seq_len(
+    worker_metrics: &WorkerMetricsFile,
+    existing: Option<&BundleManifest>,
+    spec: &JobSpec,
+) -> u32 {
+    worker_metrics
+        .max_seq_len
+        .or_else(|| {
+            existing
+                .and_then(|m| m.hyperparameters.as_ref())
+                .and_then(|h| h.get("max_seq_len"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+        })
+        .unwrap_or(spec.max_seq_len)
 }
 
 /// Assemble and atomically write `<output_dir>/bundle-manifest.json` (`#1923`).
@@ -263,17 +331,16 @@ pub fn assemble_and_write_bundle_manifest(
     })?;
     let dest: PathBuf = out_dir.join("bundle-manifest.json");
     let existing = read_existing_bundle_manifest(&dest, input.job_id);
+    let worker_metrics = read_worker_metrics(out_dir);
     let fused_dir = out_dir.join("export").join("fused-safetensors");
     let tokenizer_sha256 = compute_tokenizer_sha256(&fused_dir)
         .or_else(|| compute_tokenizer_sha256(input.adapter_dir))
         .or_else(|| existing.as_ref().and_then(|m| m.tokenizer_sha256.clone()));
-    let train_sft_sha256 = existing
-        .as_ref()
-        .and_then(|m| m.train_sft_sha256.clone())
+    let train_sft_sha256 = non_empty_digest(worker_metrics.train_sft_sha256.as_deref())
+        .or_else(|| existing.as_ref().and_then(|m| m.train_sft_sha256.clone()))
         .or_else(|| sha256_regular_file(&input.spec.train_sft_path));
-    let val_sft_sha256 = existing
-        .as_ref()
-        .and_then(|m| m.val_sft_sha256.clone())
+    let val_sft_sha256 = non_empty_digest(worker_metrics.val_sft_sha256.as_deref())
+        .or_else(|| existing.as_ref().and_then(|m| m.val_sft_sha256.clone()))
         .or_else(|| {
             input
                 .spec
@@ -281,9 +348,8 @@ pub fn assemble_and_write_bundle_manifest(
                 .as_deref()
                 .and_then(sha256_regular_file)
         });
-    let train_dpo_sha256 = existing
-        .as_ref()
-        .and_then(|m| m.train_dpo_sha256.clone())
+    let train_dpo_sha256 = non_empty_digest(worker_metrics.train_dpo_sha256.as_deref())
+        .or_else(|| existing.as_ref().and_then(|m| m.train_dpo_sha256.clone()))
         .or_else(|| {
             input
                 .spec
@@ -294,12 +360,11 @@ pub fn assemble_and_write_bundle_manifest(
     let adapter_hashes = hash_dir_or_previous(
         input.adapter_dir,
         existing.as_ref().map(|m| &m.adapter_hashes),
-    );
+    )?;
     let fused_safetensors_hashes = hash_dir_or_previous(
         &fused_dir,
         existing.as_ref().map(|m| &m.fused_safetensors_hashes),
-    );
-    let worker_metrics = read_worker_metrics(out_dir);
+    )?;
     let run_telemetry = build_run_telemetry(
         &worker_metrics,
         input,
@@ -307,6 +372,8 @@ pub fn assemble_and_write_bundle_manifest(
     );
     let (quant_gguf_filename, quant_gguf_sha256, quant_gguf_bytes) =
         resolve_quant_gguf_metadata(input, existing.as_ref());
+    let effective_max_seq_len =
+        resolve_effective_max_seq_len(&worker_metrics, existing.as_ref(), input.spec);
     let trainer_versions = if worker_metrics.trainer_versions.is_empty() {
         existing
             .as_ref()
@@ -330,7 +397,10 @@ pub fn assemble_and_write_bundle_manifest(
         val_sft_sha256,
         train_dpo_sha256,
         seed,
-        hyperparameters: Some(build_hyperparameters_json(input.spec)),
+        hyperparameters: Some(build_hyperparameters_json(
+            input.spec,
+            effective_max_seq_len,
+        )),
         trainer_versions,
         run_telemetry,
         quant_type: input.spec.quant_type.clone(),

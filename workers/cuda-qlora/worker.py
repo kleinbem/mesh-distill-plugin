@@ -99,14 +99,29 @@ def _collect_trainer_versions(names: tuple[str, ...]) -> dict[str, str]:
     return versions
 
 
-def _write_worker_metrics(out_dir: Path, elapsed_secs: float) -> None:
+def _write_worker_metrics(
+    out_dir: Path,
+    elapsed_secs: float,
+    *,
+    max_seq_len: int,
+    train_sft_sha256: str,
+    val_sft_sha256: str | None = None,
+    train_dpo_sha256: str | None = None,
+) -> None:
     metrics: dict[str, Any] = {
         "trainer_versions": _collect_trainer_versions(
             ("torch", "transformers", "peft", "trl", "bitsandbytes")
         ),
         "elapsed_secs": round(elapsed_secs, 2),
         "seed": 42,
+        "max_seq_len": max_seq_len,
     }
+    if train_sft_sha256:
+        metrics["train_sft_sha256"] = train_sft_sha256
+    if val_sft_sha256:
+        metrics["val_sft_sha256"] = val_sft_sha256
+    if train_dpo_sha256:
+        metrics["train_dpo_sha256"] = train_dpo_sha256
     peak_vram: float = 0.0
     for cfg_path in (
         out_dir / "sft" / "run_config.json",
@@ -256,6 +271,10 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                 f"val_sft_path does not exist or is not a regular file: {val_sft_path}"
             )
 
+    train_sft_sha256 = _sha256_file(sft_path) if sft_path.is_file() else ""
+    val_sft_sha256 = _sha256_file(val_sft_path) if val_sft_path is not None else ""
+    train_dpo_sha256: str | None = None
+
     sft_digest = _spec_digest(
         {
             "job_id": job_id,
@@ -263,10 +282,8 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
             "base_model": base_model,
             "base_model_revision": base_model_revision,
             "preset": preset,
-            "train_sft_sha256": _sha256_file(sft_path) if sft_path.is_file() else "",
-            "val_sft_sha256": _sha256_file(val_sft_path)
-            if val_sft_path is not None
-            else "",
+            "train_sft_sha256": train_sft_sha256,
+            "val_sft_sha256": val_sft_sha256,
             "max_seq_len": spec["max_seq_len"],
             "lora_r": spec["lora_r"],
             "lora_alpha": spec["lora_alpha"],
@@ -338,6 +355,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
         if dpo_path.is_file() and dpo_path.stat().st_size > 0:
             dpo_dir = out_dir / "dpo"
             dpo_adapter = dpo_dir / "adapter"
+            train_dpo_sha256 = _sha256_file(dpo_path)
             dpo_digest = _spec_digest(
                 {
                     "job_id": job_id,
@@ -348,7 +366,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                     )
                     if (sft_adapter / "adapter_model.safetensors").is_file()
                     else "",
-                    "train_dpo_sha256": _sha256_file(dpo_path),
+                    "train_dpo_sha256": train_dpo_sha256,
                     "max_seq_len": spec["max_seq_len"],
                     "dpo_beta": spec["dpo_beta"],
                     "dpo_learning_rate": spec["dpo_learning_rate"],
@@ -415,7 +433,14 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
         encoding="utf-8",
     )
     sel_tmp.replace(export_dir / "selected_adapter.json")
-    _write_worker_metrics(out_dir, time.monotonic() - t0)
+    _write_worker_metrics(
+        out_dir,
+        time.monotonic() - t0,
+        max_seq_len=int(spec["max_seq_len"]),
+        train_sft_sha256=train_sft_sha256,
+        val_sft_sha256=val_sft_sha256 or None,
+        train_dpo_sha256=train_dpo_sha256,
+    )
 
 
 def main() -> int:

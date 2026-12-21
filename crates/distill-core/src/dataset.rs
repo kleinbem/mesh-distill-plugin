@@ -412,51 +412,137 @@ fn write_sft_jsonl(path: &Path, rows: &[PreparedSftRow]) -> Result<String, Captu
     Ok(sha256_bytes(&buf))
 }
 
+#[derive(Clone, Debug)]
+struct FileIdentity {
+    canonical: Option<PathBuf>,
+    #[cfg(unix)]
+    dev_ino: Option<(u64, u64)>,
+}
+
+impl FileIdentity {
+    fn from_path(path: &Path) -> Self {
+        let canonical = fs::canonicalize(path).ok();
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+        };
+        Self {
+            canonical,
+            #[cfg(unix)]
+            dev_ino,
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (&self.canonical, &other.canonical)
+            && a == b
+        {
+            return true;
+        }
+        #[cfg(unix)]
+        if let (Some(a), Some(b)) = (self.dev_ino, other.dev_ino)
+            && a == b
+        {
+            return true;
+        }
+        false
+    }
+}
+
 fn check_split_path_overlap(
     inputs: &[PathBuf],
     val_path: Option<&Path>,
     test_path: Option<&Path>,
+    out_dir: &Path,
 ) -> Result<(), CapturePrepError> {
-    let mut train_canon = Vec::with_capacity(inputs.len());
-    for p in inputs {
-        if let Ok(c) = fs::canonicalize(p) {
-            train_canon.push(c);
-        }
-    }
-    let val_canon = val_path.and_then(|p| fs::canonicalize(p).ok());
-    let test_canon = test_path.and_then(|p| fs::canonicalize(p).ok());
-    if let Some(vc) = &val_canon
-        && train_canon.iter().any(|tc| tc == vc)
+    let invalid = |path: &Path, msg: &str| CapturePrepError::Io {
+        path: path.display().to_string(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, msg),
+    };
+    let train_ids: Vec<(&PathBuf, FileIdentity)> = inputs
+        .iter()
+        .map(|p| (p, FileIdentity::from_path(p)))
+        .collect();
+    let val_id = val_path.map(|p| (p, FileIdentity::from_path(p)));
+    let test_id = test_path.map(|p| (p, FileIdentity::from_path(p)));
+
+    if let Some((vp, vid)) = &val_id
+        && train_ids.iter().any(|(_, tid)| tid.matches(vid))
     {
-        return Err(CapturePrepError::Io {
-            path: vc.display().to_string(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "validation split overlaps with training input file",
-            ),
-        });
+        return Err(invalid(
+            vp,
+            "validation split overlaps with training input file",
+        ));
     }
-    if let Some(tc) = &test_canon {
-        if train_canon.iter().any(|p| p == tc) {
-            return Err(CapturePrepError::Io {
-                path: tc.display().to_string(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "test split overlaps with training input file",
-                ),
-            });
+    if let Some((tp, tid)) = &test_id {
+        if train_ids.iter().any(|(_, tr)| tr.matches(tid)) {
+            return Err(invalid(tp, "test split overlaps with training input file"));
         }
-        if val_canon.as_ref().is_some_and(|vc| vc == tc) {
-            return Err(CapturePrepError::Io {
-                path: tc.display().to_string(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "test split overlaps with validation split file",
-                ),
-            });
+        if let Some((_, vid)) = &val_id
+            && vid.matches(tid)
+        {
+            return Err(invalid(
+                tp,
+                "test split overlaps with validation split file",
+            ));
+        }
+    }
+
+    let out_canon = fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
+    let reserved_names = [
+        "train_sft.jsonl",
+        "val_sft.jsonl",
+        "manifest.json",
+        ".ingest.lock",
+    ];
+    let reserved: Vec<(PathBuf, FileIdentity)> = reserved_names
+        .iter()
+        .map(|name| {
+            let p = out_dir.join(name);
+            let mut id = FileIdentity::from_path(&p);
+            if id.canonical.is_none() {
+                id.canonical = Some(out_canon.join(name));
+            }
+            (p, id)
+        })
+        .collect();
+    let all_inputs = train_ids
+        .iter()
+        .map(|(p, id)| (p.as_path(), id))
+        .chain(val_id.as_ref().map(|(p, id)| (*p, id)))
+        .chain(test_id.as_ref().map(|(p, id)| (*p, id)));
+    for (in_path, in_id) in all_inputs {
+        if reserved.iter().any(|(_, rid)| rid.matches(in_id)) {
+            return Err(invalid(
+                in_path,
+                "input split collides with reserved ingest output file in out_dir",
+            ));
         }
     }
     Ok(())
+}
+
+fn lock_ingest_dir(out_dir: &Path) -> Result<File, CapturePrepError> {
+    let lock_path = out_dir.join(".ingest.lock");
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(&lock_path)
+        .map_err(|source| CapturePrepError::Io {
+            path: lock_path.display().to_string(),
+            source,
+        })?;
+    file.lock().map_err(|source| CapturePrepError::Io {
+        path: lock_path.display().to_string(),
+        source,
+    })?;
+    Ok(file)
 }
 
 fn remove_if_exists(path: &Path) -> Result<(), CapturePrepError> {
@@ -496,7 +582,12 @@ pub fn normalize_consented_dataset<P: AsRef<Path>>(
             ),
         });
     }
-    check_split_path_overlap(&inputs, opts.val_path.as_deref(), opts.test_path.as_deref())?;
+    check_split_path_overlap(
+        &inputs,
+        opts.val_path.as_deref(),
+        opts.test_path.as_deref(),
+        out_dir,
+    )?;
     let (train_rows, mut stats) =
         ingest_jsonl_split(&inputs, opts.format, opts.secret_policy, opts.redact_emails)?;
     let val_rows = if let Some(val_path) = &opts.val_path {
@@ -529,6 +620,7 @@ pub fn normalize_consented_dataset<P: AsRef<Path>>(
         path: out_dir.display().to_string(),
         source,
     })?;
+    let _dir_lock = lock_ingest_dir(out_dir)?;
     let manifest_path = out_dir.join("manifest.json");
     remove_if_exists(&manifest_path)?;
 

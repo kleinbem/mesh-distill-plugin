@@ -234,6 +234,27 @@ pub fn terminate_recorded_worker_group(
     }
 }
 
+pub(crate) async fn reap_process_group_graceful(pid: Option<u32>, child: Child, grace: Duration) {
+    #[cfg(unix)]
+    let mut child = child;
+    #[cfg(unix)]
+    if let Some(raw_pid) = pid
+        && let Ok(pgid) = i32::try_from(raw_pid)
+        && pgid > 1
+    {
+        // SAFETY: `child` was spawned with `process_group(0)`, so `-pgid` signals only the worker group.
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGTERM);
+        }
+        if tokio::time::timeout(grace, child.wait()).await.is_ok() {
+            return;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = grace;
+    reap_process_group(pid, child).await;
+}
+
 pub(crate) async fn reap_process_group(pid: Option<u32>, mut child: Child) {
     #[cfg(windows)]
     if let Some(raw_pid) = pid {

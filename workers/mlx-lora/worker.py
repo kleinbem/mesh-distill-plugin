@@ -158,12 +158,10 @@ def stage_mlx_chat_dataset(
     data_dir.mkdir(parents=True, exist_ok=True)
     if val_jsonl is not None:
         val_rows = _read_mlx_chat_rows(val_jsonl)
-        if val_rows:
-            train_rows = rows
-            valid_rows = val_rows
-        else:
-            train_rows = rows
-            valid_rows = [rows[-1]]
+        if not val_rows:
+            raise ValueError(f"{val_jsonl} contains zero validation examples")
+        train_rows = rows
+        valid_rows = val_rows
     elif len(rows) <= 2:
         train_rows = rows
         valid_rows = [rows[-1]]
@@ -411,6 +409,25 @@ def _matches_in_progress_stage(stage_dir: Path, expected_digest: str) -> bool:
     return isinstance(parsed, dict) and parsed.get("spec_sha256") == expected_digest
 
 
+_SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E5M2": 1,
+    "F8_E4M3": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
+
+
 def _is_valid_safetensors_file(path: Path) -> bool:
     if path.is_symlink() or not path.is_file():
         return False
@@ -428,12 +445,74 @@ def _is_valid_safetensors_file(path: Path) -> bool:
                 return False
             header_raw = fh.read(header_len)
         header = json.loads(header_raw.decode("utf-8"))
-        return isinstance(header, dict)
+        if not isinstance(header, dict):
+            return False
+        data_len = size - (8 + header_len)
+        tensor_count = 0
+        for key, meta in header.items():
+            if key == "__metadata__":
+                continue
+            if not isinstance(meta, dict):
+                return False
+            offsets = meta.get("data_offsets")
+            dtype = meta.get("dtype")
+            shape = meta.get("shape")
+            if (
+                not isinstance(offsets, list)
+                or len(offsets) != 2
+                or not all(
+                    isinstance(v, int) and not isinstance(v, bool) for v in offsets
+                )
+                or not isinstance(dtype, str)
+                or dtype not in _SAFETENSORS_DTYPE_BYTES
+                or not isinstance(shape, list)
+                or not all(
+                    isinstance(d, int) and not isinstance(d, bool) and d >= 0
+                    for d in shape
+                )
+            ):
+                return False
+            start, end = offsets[0], offsets[1]
+            if start < 0 or end < start or end > data_len:
+                return False
+            expected_bytes = _SAFETENSORS_DTYPE_BYTES[dtype]
+            for dim in shape:
+                expected_bytes *= dim
+            if end - start != expected_bytes:
+                return False
+            tensor_count += 1
+        return tensor_count > 0
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
 
 
-def _write_mlx_worker_metrics(out_dir: Path, elapsed_secs: float) -> None:
+def _resolve_mlx_model_source(base_model: str, base_model_revision: str | None) -> str:
+    if not base_model_revision:
+        return base_model
+    if Path(base_model).exists():
+        raise RuntimeError(
+            f"base_model_revision '{base_model_revision}' cannot be enforced on local path '{base_model}'"
+        )
+    try:
+        from huggingface_hub import (  # pyright: ignore[reportMissingImports]
+            snapshot_download,
+        )
+    except ImportError as exc:
+        raise RuntimeError(
+            f"base_model_revision '{base_model_revision}' requires huggingface_hub.snapshot_download for MLX"
+        ) from exc
+    return str(snapshot_download(repo_id=base_model, revision=base_model_revision))
+
+
+def _write_mlx_worker_metrics(
+    out_dir: Path,
+    elapsed_secs: float,
+    *,
+    max_seq_len: int,
+    train_sft_sha256: str,
+    val_sft_sha256: str | None = None,
+    train_dpo_sha256: str | None = None,
+) -> None:
     versions: dict[str, str] = {}
     for pkg in ("mlx", "mlx-lm"):
         try:
@@ -444,7 +523,14 @@ def _write_mlx_worker_metrics(out_dir: Path, elapsed_secs: float) -> None:
         "trainer_versions": versions,
         "elapsed_secs": round(elapsed_secs, 2),
         "seed": 42,
+        "max_seq_len": max_seq_len,
     }
+    if train_sft_sha256:
+        metrics["train_sft_sha256"] = train_sft_sha256
+    if val_sft_sha256:
+        metrics["val_sft_sha256"] = val_sft_sha256
+    if train_dpo_sha256:
+        metrics["train_dpo_sha256"] = train_dpo_sha256
     try:
         _write_json_atomic_fsync(out_dir / "worker-metrics.json", metrics)
     except OSError as exc:
@@ -457,11 +543,9 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
     spec = envelope["spec"]
     base_model = str(spec["base_model"])
     base_model_revision = spec.get("base_model_revision")
-    if base_model_revision:
-        print(
-            f"warning: mlx_lm CLI does not accept --revision; recording base_model_revision={base_model_revision} in digest/manifest only",
-            file=sys.stderr,
-        )
+    resolved_model = _resolve_mlx_model_source(
+        base_model, str(base_model_revision) if base_model_revision else None
+    )
     profile = select_mlx_profile(int(spec["max_seq_len"]))
     sft_path = Path(spec["train_sft_path"])
     val_sft_raw = spec.get("val_sft_path")
@@ -484,6 +568,9 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
     out_dir = Path(spec["output_dir"])
     sft_dir = out_dir / "sft"
     sft_adapter = sft_dir / "adapter"
+    train_sft_sha256 = _sha256_file(sft_path) if sft_path.is_file() else ""
+    val_sft_sha256 = _sha256_file(val_sft_path) if val_sft_path is not None else ""
+    train_dpo_sha256: str | None = None
 
     sft_digest = _spec_digest(
         {
@@ -493,10 +580,8 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
             "base_model": base_model,
             "base_model_revision": base_model_revision,
             "preset": profile["preset"],
-            "train_sft_sha256": _sha256_file(sft_path) if sft_path.is_file() else "",
-            "val_sft_sha256": _sha256_file(val_sft_path)
-            if val_sft_path is not None
-            else "",
+            "train_sft_sha256": train_sft_sha256,
+            "val_sft_sha256": val_sft_sha256,
             "max_seq_len": profile["max_seq_len"],
             "lora_r": spec["lora_r"],
             "lora_alpha": spec["lora_alpha"],
@@ -528,7 +613,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
         )
         sft_adapter.mkdir(parents=True, exist_ok=True)
         cfg = build_mlx_lora_config(
-            base_model=base_model,
+            base_model=resolved_model,
             data_dir=sft_data_dir,
             adapter_dir=sft_adapter,
             train_examples=train_count,
@@ -573,6 +658,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
             dpo_dir = out_dir / "dpo"
             dpo_adapter = dpo_dir / "adapter"
             sft_weights = _adapter_weights_file(sft_adapter)
+            train_dpo_sha256 = _sha256_file(dpo_path)
             dpo_digest = _spec_digest(
                 {
                     "backend": "mlx-lora",
@@ -582,7 +668,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                     "sft_adapter_weights_sha256": _sha256_file(sft_weights)
                     if sft_weights is not None
                     else "",
-                    "train_dpo_sha256": _sha256_file(dpo_path),
+                    "train_dpo_sha256": train_dpo_sha256,
                     "max_seq_len": profile["max_seq_len"],
                     "dpo_learning_rate": spec["dpo_learning_rate"],
                     "dpo_epochs": spec["dpo_epochs"],
@@ -599,7 +685,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                     dpo_adapter.mkdir(parents=True, exist_ok=True)
                     resume_weights = adapter_resume_path(sft_adapter)
                     dpo_cfg = build_mlx_lora_config(
-                        base_model=base_model,
+                        base_model=resolved_model,
                         data_dir=dpo_data_dir,
                         adapter_dir=dpo_adapter,
                         train_examples=pair_count,
@@ -649,7 +735,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
     _emit_progress(
         "fuse", completed=0, total=1, message="fusing MLX adapter to SafeTensors"
     )
-    fuse_rc = run_mlx_fuse(base_model, final_adapter, fused_dir)
+    fuse_rc = run_mlx_fuse(resolved_model, final_adapter, fused_dir)
     if fuse_rc != 0:
         raise RuntimeError(f"mlx_lm fuse exited with {fuse_rc}")
     _emit_progress("fuse", completed=1, total=1, message="fused SafeTensors ready")
@@ -662,7 +748,14 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
         encoding="utf-8",
     )
     sel_tmp.replace(export_dir / "selected_adapter.json")
-    _write_mlx_worker_metrics(out_dir, time.monotonic() - t0)
+    _write_mlx_worker_metrics(
+        out_dir,
+        time.monotonic() - t0,
+        max_seq_len=int(profile["max_seq_len"]),
+        train_sft_sha256=train_sft_sha256,
+        val_sft_sha256=val_sft_sha256 or None,
+        train_dpo_sha256=train_dpo_sha256,
+    )
 
 
 def adapter_resume_path(adapter_dir: Path) -> Path | None:

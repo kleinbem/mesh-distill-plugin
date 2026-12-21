@@ -18,11 +18,11 @@ use tokio::sync::Mutex;
 
 use crate::paths::resolve_mesh_llm_bin;
 use crate::worker_log::{parse_worker_progress_line, read_worker_error_tail};
-use crate::worker_proc::reap_process_group;
 pub use crate::worker_proc::{
     TerminationOutcome, is_recorded_worker_live, probe_worker_start_marker,
     resolve_worker_script_path, resolve_worker_script_path_from, terminate_recorded_worker_group,
 };
+use crate::worker_proc::{reap_process_group, reap_process_group_graceful};
 
 const INITIAL_SNAPSHOT_WAIT: Duration = Duration::from_secs(2);
 
@@ -197,40 +197,6 @@ struct PostTrainControl {
     cancel_flag: Arc<AtomicBool>,
     preempt_flag: Arc<AtomicBool>,
     auto_serve: bool,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct LiveRunTelemetry {
-    pub(super) started_at: std::time::Instant,
-    pub(super) peak_temp_celsius: Option<u32>,
-    pub(super) peak_power_mw: Option<u64>,
-}
-
-impl LiveRunTelemetry {
-    pub(super) fn new() -> Self {
-        Self {
-            started_at: std::time::Instant::now(),
-            peak_temp_celsius: None,
-            peak_power_mw: None,
-        }
-    }
-
-    pub(super) fn record_sample(&mut self, temp_c: Option<u32>, power_mw: Option<u64>) {
-        if let Some(c) = temp_c {
-            self.peak_temp_celsius = Some(self.peak_temp_celsius.map_or(c, |p| p.max(c)));
-        }
-        if let Some(mw) = power_mw {
-            self.peak_power_mw = Some(self.peak_power_mw.map_or(mw, |p| p.max(mw)));
-        }
-    }
-
-    pub(super) fn snapshot(&self) -> (f64, Option<u32>, Option<u64>) {
-        (
-            self.started_at.elapsed().as_secs_f64(),
-            self.peak_temp_celsius,
-            self.peak_power_mw,
-        )
-    }
 }
 
 pub(super) struct WatchdogGuard(pub(super) Option<tokio::sync::watch::Sender<bool>>);
@@ -1081,6 +1047,32 @@ impl TrainerSupervisor {
         .await;
     }
 
+    async fn persist_claim_telemetry(
+        output_dir: PathBuf,
+        job_id: JobId,
+        telemetry: &std::sync::Mutex<LiveRunTelemetry>,
+    ) -> PersistedRunTelemetry {
+        let (claim_elapsed, claim_peak_temp, claim_peak_power) =
+            telemetry.lock().map_or((0.0, None, None), |t| t.snapshot());
+        let jid_fallback = job_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            merge_and_save_cumulative_telemetry(
+                &output_dir,
+                &job_id,
+                claim_elapsed,
+                claim_peak_temp,
+                claim_peak_power,
+            )
+        })
+        .await
+        .unwrap_or(PersistedRunTelemetry {
+            job_id: jid_fallback,
+            elapsed_secs: claim_elapsed,
+            peak_temp_celsius: claim_peak_temp,
+            peak_power_mw: claim_peak_power,
+        })
+    }
+
     async fn finalize_exited_worker(&self, exited: ExitedWorker) {
         let ExitedWorker {
             job_id,
@@ -1091,15 +1083,16 @@ impl TrainerSupervisor {
             telemetry,
             post_train_ctrl,
         } = exited;
-        let (elapsed_secs, peak_temp_celsius, peak_power_mw) =
-            telemetry.lock().map_or((0.0, None, None), |t| t.snapshot());
+        let cumulative =
+            Self::persist_claim_telemetry(spec.output_dir.clone(), job_id.clone(), &telemetry)
+                .await;
         if exit_status.success() {
             Self::write_post_worker_bundle_manifest(
                 job_id.clone(),
                 spec.clone(),
-                elapsed_secs,
-                peak_temp_celsius,
-                peak_power_mw,
+                cumulative.elapsed_secs,
+                cumulative.peak_temp_celsius,
+                cumulative.peak_power_mw,
             )
             .await;
         }
@@ -1546,13 +1539,14 @@ impl TrainerSupervisor {
     /// Preempt any running GPU trainer worker (or ephemeral `auto_serve` GGUF evaluator),
     /// reclaiming 100% of VRAM and CUDA context.
     pub async fn preempt_active(&self, reason: &str) -> Option<JobId> {
-        self.preempt_active_filtered(None, reason).await
+        self.preempt_active_filtered(None, reason, None).await
     }
 
     pub(super) async fn preempt_active_filtered(
         &self,
         expected_claim: Option<(&JobId, Option<&str>)>,
         reason: &str,
+        wall_limit_secs: Option<u64>,
     ) -> Option<JobId> {
         self.reap_finished_if_any().await;
         let (worker_opt, auto_serve_preempted) = loop {
@@ -1604,25 +1598,88 @@ impl TrainerSupervisor {
         let claim_token = worker.claim_token;
         let pid = worker.pid;
         let child = worker.child;
+        let output_dir = worker.spec.output_dir;
+        let (claim_elapsed, claim_peak_temp, claim_peak_power) = worker
+            .telemetry
+            .lock()
+            .map_or((0.0, None, None), |t| t.snapshot());
         let reason_owned = reason.to_string();
         let sup = self.clone();
         let handle = tokio::spawn(async move {
-            reap_process_group(pid, child).await;
-            sup.persist_pending(
-                job_id.clone(),
-                PendingTransition {
-                    claim_token,
-                    phase: JobPhase::Preempted,
-                    detail: reason_owned,
-                    promoted_gguf: None,
-                    is_rollback: false,
-                },
+            Self::reap_and_record_preempt(
+                sup,
+                job_id,
+                claim_token,
+                pid,
+                child,
+                output_dir,
+                (claim_elapsed, claim_peak_temp, claim_peak_power),
+                reason_owned,
+                wall_limit_secs,
             )
-            .await;
-            sup.clear_finalizing(&job_id).await;
-            job_id
+            .await
         });
         handle.await.ok()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal preemption finalizer owns worker process, telemetry snapshot, claim token, and wall-time context"
+    )]
+    async fn reap_and_record_preempt(
+        sup: Self,
+        job_id: JobId,
+        claim_token: Option<String>,
+        pid: Option<u32>,
+        child: Child,
+        output_dir: PathBuf,
+        telemetry: (f64, Option<u32>, Option<u64>),
+        reason_owned: String,
+        wall_limit_secs: Option<u64>,
+    ) -> JobId {
+        if wall_limit_secs.is_some() {
+            reap_process_group_graceful(pid, child, Duration::from_secs(5)).await;
+        } else {
+            reap_process_group(pid, child).await;
+        }
+        let jid_tel = job_id.clone();
+        let (claim_elapsed, claim_peak_temp, claim_peak_power) = telemetry;
+        let has_ckpt = tokio::task::spawn_blocking(move || {
+            merge_and_save_cumulative_telemetry(
+                &output_dir,
+                &jid_tel,
+                claim_elapsed,
+                claim_peak_temp,
+                claim_peak_power,
+            );
+            has_resumable_checkpoint(&output_dir)
+        })
+        .await
+        .unwrap_or(false);
+        let final_detail = if let Some(limit) = wall_limit_secs {
+            if has_ckpt {
+                format!("wall-time budget ({limit}s) reached; checkpoint available for resume")
+            } else {
+                format!(
+                    "wall-time budget ({limit}s) reached (no checkpoint saved yet; next run will restart current stage)"
+                )
+            }
+        } else {
+            reason_owned
+        };
+        sup.persist_pending(
+            job_id.clone(),
+            PendingTransition {
+                claim_token,
+                phase: JobPhase::Preempted,
+                detail: final_detail,
+                promoted_gguf: None,
+                is_rollback: false,
+            },
+        )
+        .await;
+        sup.clear_finalizing(&job_id).await;
+        job_id
     }
 
     /// Cancel a planned or actively running job (`tasks/cancel` / `mesh-distill job cancel`).
@@ -1755,6 +1812,12 @@ impl TrainerSupervisor {
 }
 
 mod launch;
+mod telemetry;
+
+use telemetry::{
+    LiveRunTelemetry, PersistedRunTelemetry, has_resumable_checkpoint, load_cumulative_telemetry,
+    merge_and_save_cumulative_telemetry,
+};
 
 enum SettingUpdate<T> {
     Unchanged,

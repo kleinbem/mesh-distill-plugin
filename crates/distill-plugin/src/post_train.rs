@@ -281,23 +281,45 @@ pub(crate) fn try_reconcile_abandoned_post_train(
     if !actual_sha.eq_ignore_ascii_case(&slot.active_sha256) {
         return Ok(None);
     }
-    store.reconcile_promoted_for_abandoned_gate(
+    let reconciled = store.reconcile_promoted_for_abandoned_gate(
         &rec.id,
-        slot.active_gguf,
+        slot.active_gguf.clone(),
         format!(
             "reconciled completed slot promotion into {} after restart",
             prom_spec.slot_dir.display()
         ),
-    )
+    )?;
+    if reconciled.is_some() {
+        let adapter_dir = resolve_trained_adapter_dir(&rec.id, &rec.spec);
+        if let Err(err) = assemble_and_write_bundle_manifest(&BundleAssemblyInput {
+            job_id: &rec.id,
+            spec: &rec.spec,
+            adapter_dir: &adapter_dir,
+            quant_gguf_path: Some(&slot.active_gguf),
+            quant_gguf_sha256: Some(&slot.active_sha256),
+            gate_decision: Some("GO"),
+            promoted_slot_active: Some(true),
+            supervisor_elapsed_secs: None,
+            peak_temp_celsius: None,
+            peak_power_mw: None,
+        }) {
+            tracing::warn!(
+                "failed refreshing bundle-manifest.json during promotion recovery for {}: {err}",
+                rec.id
+            );
+        }
+    }
+    Ok(reconciled)
 }
 
 const MAX_EVAL_REPORT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RECORDED_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 
-fn load_eval_report_json(path: &Path) -> Result<EvalReport, String> {
+fn read_regular_json_bounded(path: &Path, limit: u64, label: &str) -> Result<String, String> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
-        return Err(format!("refusing symlinked report {}", path.display()));
+        return Err(format!("refusing symlinked {label} {}", path.display()));
     }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -308,25 +330,62 @@ fn load_eval_report_json(path: &Path) -> Result<EvalReport, String> {
     }
     let file = opts
         .open(path)
-        .map_err(|e| format!("failed opening report {}: {e}", path.display()))?;
+        .map_err(|e| format!("failed opening {label} {}: {e}", path.display()))?;
     let meta = file
         .metadata()
-        .map_err(|e| format!("failed inspecting report {}: {e}", path.display()))?;
+        .map_err(|e| format!("failed inspecting {label} {}: {e}", path.display()))?;
     if !meta.file_type().is_file() {
-        return Err(format!("refusing non-regular report {}", path.display()));
+        return Err(format!("refusing non-regular {label} {}", path.display()));
     }
     let mut raw = String::new();
-    file.take(MAX_EVAL_REPORT_BYTES.saturating_add(1))
+    file.take(limit.saturating_add(1))
         .read_to_string(&mut raw)
-        .map_err(|e| format!("failed reading report {}: {e}", path.display()))?;
-    if raw.len() as u64 > MAX_EVAL_REPORT_BYTES {
+        .map_err(|e| format!("failed reading {label} {}: {e}", path.display()))?;
+    if raw.len() as u64 > limit {
         return Err(format!(
-            "report {} exceeds {} byte limit",
-            path.display(),
-            MAX_EVAL_REPORT_BYTES
+            "{label} {} exceeds {limit} byte limit",
+            path.display()
         ));
     }
+    Ok(raw)
+}
+
+fn load_eval_report_json(path: &Path) -> Result<EvalReport, String> {
+    let raw = read_regular_json_bounded(path, MAX_EVAL_REPORT_BYTES, "report")?;
     serde_json::from_str(&raw).map_err(|e| format!("failed parsing report {}: {e}", path.display()))
+}
+
+fn load_recorded_export_gguf_sha256(job_id: &JobId, spec: &JobSpec) -> Option<String> {
+    let expected_fname = format!("{}.gguf", candidate_quant_stem(job_id, spec));
+    let artifact_path = spec
+        .output_dir
+        .join("export")
+        .join("artifact-manifest.json");
+    if let Ok(raw) = read_regular_json_bounded(
+        &artifact_path,
+        MAX_RECORDED_MANIFEST_BYTES,
+        "artifact manifest",
+    ) && let Ok(am) = serde_json::from_str::<ArtifactManifest>(&raw)
+        && am
+            .plan
+            .quant_gguf
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy() == expected_fname)
+        && let Some(sha) = am.quant_gguf_sha256.filter(|s| !s.trim().is_empty())
+    {
+        return Some(sha);
+    }
+    let bundle_path = spec.output_dir.join("bundle-manifest.json");
+    if let Ok(raw) =
+        read_regular_json_bounded(&bundle_path, MAX_RECORDED_MANIFEST_BYTES, "bundle manifest")
+        && let Ok(bm) = serde_json::from_str::<BundleManifest>(&raw)
+        && bm.job_id.as_deref() == Some(job_id.as_str())
+        && bm.quant_gguf_filename == expected_fname
+        && let Some(sha) = bm.quant_gguf_sha256.filter(|s| !s.trim().is_empty())
+    {
+        return Some(sha);
+    }
+    None
 }
 
 fn enter_claimed_phase<'a>(
@@ -1102,6 +1161,35 @@ fn record_promote_bundle_manifest(
     }
 }
 
+fn resolve_and_verify_promote_digest(
+    job_id: &JobId,
+    spec: &JobSpec,
+    tuned: &EvalReport,
+    allow_unverified_digest: bool,
+) -> Result<Option<String>, String> {
+    let recorded_export_sha = load_recorded_export_gguf_sha256(job_id, spec);
+    if !allow_unverified_digest {
+        if tuned.tasks_sha256.is_none() {
+            return Err("refusing promotion: reports lack tasks_sha256".to_string());
+        }
+        let Some(tuned_sha) = tuned.model_sha256.as_deref() else {
+            return Err("refusing promotion: tuned report lacks model_sha256".to_string());
+        };
+        let Some(export_sha) = recorded_export_sha.as_deref() else {
+            return Err(format!(
+                "refusing promotion: job {job_id} has no recorded export quant_gguf_sha256 in export/artifact-manifest.json or bundle-manifest.json (pass --allow-unverified-digest to override)"
+            ));
+        };
+        if !export_sha.eq_ignore_ascii_case(tuned_sha) {
+            return Err(format!(
+                "refusing promotion: tuned report model_sha256 ({tuned_sha}) does not match job {job_id}'s recorded export digest ({export_sha})"
+            ));
+        }
+        return Ok(Some(export_sha.to_string()));
+    }
+    Ok(tuned.model_sha256.clone())
+}
+
 /// Promote a completed job's exported quantized GGUF into `slot_dir` after validating `#2575`
 /// Base vs. Tuned Go/No-Go gates, then update `<output_dir>/bundle-manifest.json`.
 ///
@@ -1174,22 +1262,11 @@ pub fn promote_job_artifact(
     validate_report_summary(&base).map_err(|r| format!("invalid base report summary: {r}"))?;
     validate_report_summary(&tuned).map_err(|r| format!("invalid tuned report summary: {r}"))?;
     validate_matched_cohort(&base, &tuned).map_err(|r| format!("cohort mismatch: {r}"))?;
-    if !allow_unverified_digest {
-        if tuned.tasks_sha256.is_none() {
-            return Err("refusing promotion: reports lack tasks_sha256".to_string());
-        }
-        if tuned.model_sha256.is_none() {
-            return Err("refusing promotion: tuned report lacks model_sha256".to_string());
-        }
-    }
+    let expected_sha =
+        resolve_and_verify_promote_digest(job_id, spec, &tuned, allow_unverified_digest)?;
     let verdict = evaluate_go_no_go(&base.summary, &tuned.summary, GateThresholds::default());
-    let slot = promote_verified_if_go(
-        &quant_gguf,
-        &verdict,
-        tuned.model_sha256.as_deref(),
-        &slot_dir,
-    )
-    .map_err(|e| e.to_string())?;
+    let slot = promote_verified_if_go(&quant_gguf, &verdict, expected_sha.as_deref(), &slot_dir)
+        .map_err(|e| e.to_string())?;
     let detail = format!(
         "passed Go/No-Go gate (reasoning {:+.1}, strict_pass {:+.1} pp) and promoted into {}",
         verdict.eval_reasoning_delta,
@@ -1198,7 +1275,9 @@ pub fn promote_job_artifact(
     );
     store
         .record_promoted_gguf(job_id, slot.active_gguf.clone(), detail)
-        .map_err(|e| format!("failed recording promoted GGUF in job store: {e}"))?;
+        .map_err(|e| {
+            format!("failed recording promoted GGUF in job store; rerun promote to reconcile: {e}")
+        })?;
     let adapter_dir = resolve_trained_adapter_dir(job_id, spec);
     let bundle = assemble_and_write_bundle_manifest(&BundleAssemblyInput {
         job_id,

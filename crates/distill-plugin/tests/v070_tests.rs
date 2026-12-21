@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use distill_core::{JobPhase, JobSpec, JobStore, TrainRecipe, sha256_file};
 use mesh_distill::post_train::candidate_quant_stem;
-use mesh_distill::supervisor::{PreemptPolicy, SupervisorError, TrainerSupervisor};
+#[cfg(unix)]
+use mesh_distill::supervisor::SupervisorError;
+use mesh_distill::supervisor::{PreemptPolicy, TrainerSupervisor};
 use mesh_llm_plugin::{
     LocalStream, PROTOCOL_VERSION, bind_side_stream, host_capabilities, proto, read_envelope,
     write_envelope,
@@ -216,6 +218,21 @@ fn cli_ingest_plan_recipe_and_job_promote_write_bundle_manifest() -> Result<()> 
     fs::write(fused_dir.join("tokenizer_config.json"), b"{}")?;
     let gguf_path = gguf_dir.join(format!("{}.gguf", candidate_quant_stem(&rec.id, &rec.spec)));
     write_minimal_gguf_v3(&gguf_path);
+    let gguf_sha = sha256_file(&gguf_path)?;
+    let pre_bundle = json!({
+        "schema_version": 2,
+        "job_id": rec.id.as_str(),
+        "base_model": rec.spec.base_model,
+        "quant_type": rec.spec.quant_type,
+        "quant_gguf_filename": gguf_path.file_name().unwrap().to_string_lossy(),
+        "quant_gguf_sha256": gguf_sha,
+        "adapter_hashes": {},
+        "fused_safetensors_hashes": {}
+    });
+    fs::write(
+        job_out.join("bundle-manifest.json"),
+        serde_json::to_vec_pretty(&pre_bundle)?,
+    )?;
     let (base_rep, tuned_rep) = write_go_reports(dir.path(), &gguf_path)?;
     let slot_dir = dir.path().join("promoted");
 
@@ -316,20 +333,37 @@ async fn supervisor_validates_v070_guardrails_and_blocks_impossible_disk_headroo
     bad_rev.base_model_revision = Some("--dry-run".to_string());
     assert!(store.plan(bad_rev).is_err());
 
-    // On Unix, an impossibly large free-disk ceiling (10000 GiB) must refuse admission cleanly.
+    // Deterministic disk-headroom check independent of host filesystem capacity.
+    assert!(TrainerSupervisor::check_disk_headroom_values(dir.path(), 512, 1).is_err());
+    assert!(TrainerSupervisor::check_disk_headroom_values(dir.path(), 2048, 2).is_ok());
+
+    // On Unix, test disk headroom deterministically using an isolated supervisor with no power cap
+    // and a threshold computed directly from the host's live `probe_free_disk_mib`.
     #[cfg(unix)]
     {
-        sup.set_min_free_disk_gib(Some(10_000)).await;
+        let disk_sup = TrainerSupervisor::new(
+            store.clone(),
+            "python3".into(),
+            "workers/cuda-qlora/worker.py".into(),
+            PreemptPolicy::AllowConcurrent,
+        );
+        let disk_out = dir.path().join("disk-out");
         let rec = store.plan(JobSpec::new(
             "Qwen/Qwen3-4B".to_string(),
             dir.path().join("sft.jsonl"),
-            dir.path().join("disk-out"),
+            disk_out.clone(),
         ))?;
-        let err = sup.start_job(&rec.id).await.unwrap_err();
-        assert!(
-            matches!(err, SupervisorError::InsufficientDisk { .. }),
-            "expected InsufficientDisk, got {err:?}"
-        );
+        if let Some(avail_mib) = mesh_distill::hw_probe::probe_free_disk_mib(&disk_out) {
+            let needed_gib = u32::try_from((avail_mib / 1024).saturating_add(1)).unwrap_or(10_000);
+            if needed_gib <= 10_000 {
+                disk_sup.set_min_free_disk_gib(Some(needed_gib)).await;
+                let err = disk_sup.start_job(&rec.id).await.unwrap_err();
+                assert!(
+                    matches!(err, SupervisorError::InsufficientDisk { .. }),
+                    "expected InsufficientDisk, got {err:?}"
+                );
+            }
+        }
     }
     Ok(())
 }

@@ -102,7 +102,6 @@ mesh-distill job plan \
   --max-wall-secs 7200 \
   --export-gguf
 mesh-distill job run <job-id>
-mesh-distill job promote <job-id> --base-report results/base.json --tuned-report results/tuned.json
 
 # 5. Evaluate Base vs. Tuned through real mesh-llm serve & enforce Go/No-Go promotion
 #    (first grade the unmodified baseline to results/base.json, and optionally teacher to results/teacher.json)
@@ -120,8 +119,7 @@ mesh-distill grade \
   --out results/tuned.json
 
 mesh-distill compare results/base.json results/tuned.json
-mesh-distill promote \
-  --candidate-gguf artifacts/v41/export/gguf/Qwen3-4B-<job-id>-MoA-Distill-Q4_K_M.gguf \
+mesh-distill job promote <job-id> \
   --base-report results/base.json \
   --tuned-report results/tuned.json
 mesh-distill slot status

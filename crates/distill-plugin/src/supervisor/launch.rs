@@ -24,6 +24,27 @@ use super::{
 };
 
 impl TrainerSupervisor {
+    /// Evaluate disk headroom against an explicit available-MiB reading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorError::InsufficientDisk`] when `available_mib < min_disk_gib * 1024`.
+    pub fn check_disk_headroom_values(
+        path: &std::path::Path,
+        available_mib: u64,
+        min_disk_gib: u32,
+    ) -> Result<(), SupervisorError> {
+        let min_mib = u64::from(min_disk_gib).saturating_mul(1024);
+        if available_mib < min_mib {
+            return Err(SupervisorError::InsufficientDisk {
+                path: path.display().to_string(),
+                available_mib,
+                min_required_mib: min_mib,
+            });
+        }
+        Ok(())
+    }
+
     async fn wait_for_initial_snapshot_if_needed(&self) -> Result<(), SupervisorError> {
         let deadline = Instant::now() + INITIAL_SNAPSHOT_WAIT;
         loop {
@@ -207,20 +228,15 @@ impl TrainerSupervisor {
             {
                 let out_dir = rec.spec.output_dir.clone();
                 let out_for_probe = out_dir.clone();
-                let min_mib = u64::from(min_gib).saturating_mul(1024);
                 if let Some(avail_mib) =
                     tokio::task::spawn_blocking(move || probe_free_disk_mib(&out_for_probe))
                         .await
                         .ok()
                         .flatten()
-                    && avail_mib < min_mib
+                    && let Err(err) = Self::check_disk_headroom_values(&out_dir, avail_mib, min_gib)
                 {
                     self.clear_admitting().await;
-                    return Err(SupervisorError::InsufficientDisk {
-                        path: out_dir.display().to_string(),
-                        available_mib: avail_mib,
-                        min_required_mib: min_mib,
-                    });
+                    return Err(err);
                 }
             }
         }
@@ -537,7 +553,7 @@ impl TrainerSupervisor {
         job_id: JobId,
         claim_token: Option<String>,
         telemetry: Arc<std::sync::Mutex<LiveRunTelemetry>>,
-        wall_limit_secs: Option<u64>,
+        wall_budget: Option<(u64, Duration)>,
         mut stop_rx: tokio::sync::watch::Receiver<bool>,
     ) {
         tokio::spawn(async move {
@@ -557,20 +573,17 @@ impl TrainerSupervisor {
                 {
                     guard.record_sample(temp_c, power_mw);
                 }
-                if let Some(limit) = wall_limit_secs {
-                    let limit_dur = Duration::from_secs(limit);
-                    if started.elapsed() >= limit_dur {
-                        sup.preempt_if_matching_claim(
+                if let Some((total_limit_secs, remaining_budget)) = wall_budget {
+                    if started.elapsed() >= remaining_budget {
+                        sup.preempt_wall_time_claim(
                             &job_id,
                             claim_token.as_deref(),
-                            &format!(
-                                "wall-time budget ({limit}s) reached; checkpoint saved for resume"
-                            ),
+                            total_limit_secs,
                         )
                         .await;
                         return;
                     }
-                    let remaining = limit_dur.saturating_sub(started.elapsed());
+                    let remaining = remaining_budget.saturating_sub(started.elapsed());
                     let wait = remaining.min(sample_interval);
                     tokio::select! {
                         biased;
@@ -596,14 +609,14 @@ impl TrainerSupervisor {
         });
     }
 
-    async fn preempt_if_matching_claim(
+    async fn preempt_wall_time_claim(
         &self,
         job_id: &JobId,
         claim_token: Option<&str>,
-        reason: &str,
+        total_limit_secs: u64,
     ) {
         let _ = self
-            .preempt_active_filtered(Some((job_id, claim_token)), reason)
+            .preempt_active_filtered(Some((job_id, claim_token)), "", Some(total_limit_secs))
             .await;
     }
 
@@ -667,12 +680,23 @@ impl TrainerSupervisor {
 
         match outcome {
             AdmitOutcome::Published => {
+                let prior_elapsed =
+                    super::load_cumulative_telemetry(&updated.spec.output_dir, &job_id)
+                        .map_or(0.0, |t| t.elapsed_secs);
+                let wall_budget = effective_wall_secs.map(|limit| {
+                    let used = if prior_elapsed.is_finite() && prior_elapsed > 0.0 {
+                        Duration::from_secs_f64(prior_elapsed)
+                    } else {
+                        Duration::ZERO
+                    };
+                    (limit, Duration::from_secs(limit).saturating_sub(used))
+                });
                 self.start_published_monitors(
                     &job_id,
                     claim_token,
                     child_stdout,
                     telemetry,
-                    effective_wall_secs,
+                    wall_budget,
                     watchdog_stop_rx,
                 );
                 Ok(updated)
@@ -738,7 +762,7 @@ impl TrainerSupervisor {
         claim_token: Option<String>,
         child_stdout: Option<tokio::process::ChildStdout>,
         telemetry: Arc<std::sync::Mutex<LiveRunTelemetry>>,
-        effective_wall_secs: Option<u64>,
+        wall_budget: Option<(u64, Duration)>,
         watchdog_stop_rx: tokio::sync::watch::Receiver<bool>,
     ) {
         self.set_active_progress(job_id, JobPhase::RunningSft, None);
@@ -756,7 +780,7 @@ impl TrainerSupervisor {
             job_id.clone(),
             claim_token,
             telemetry,
-            effective_wall_secs,
+            wall_budget,
             watchdog_stop_rx,
         );
         Self::spawn_worker_exit_watcher(self.clone(), job_id.clone());
