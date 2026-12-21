@@ -477,7 +477,7 @@ pub enum JobCmd {
         /// Target job identifier.
         job_id: String,
     },
-    /// Show bounded tails of a job's `worker.log` and `eval-server-<id>.log`.
+    /// Show bounded tails of a job's `worker-<id>.log` and `eval-server-<id>.log`.
     Logs {
         /// Target job identifier.
         job_id: String,

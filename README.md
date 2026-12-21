@@ -78,7 +78,8 @@ mesh-distill verify-suite --tasks benchmarks/gate0/prompts/fleet_sql_tasks.jsonl
 # 3. Inspect/prune #3298 captures, then ingest with secret redaction -> SFT + DPO datasets
 #    (pass --open-traffic for live JSON-Schema / OpenAI tool-call turns without a training tasks.jsonl)
 mesh-distill capture inspect data/raw/moa-turns.jsonl
-mesh-distill capture prune data/raw/moa-turns.jsonl --max-age-days 30 --drop-secrets --dry-run
+mesh-distill capture prune data/raw/moa-turns.jsonl --max-age-days 30 --drop-secrets --dry-run  # preview
+mesh-distill capture prune data/raw/moa-turns.jsonl --max-age-days 30 --drop-secrets            # apply in place
 mesh-distill prepare \
   --capture data/raw/moa-turns.jsonl \
   --tasks benchmarks/gate0/prompts/fleet_sql_tasks.jsonl \

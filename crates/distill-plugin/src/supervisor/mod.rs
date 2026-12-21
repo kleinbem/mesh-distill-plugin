@@ -1182,14 +1182,6 @@ impl TrainerSupervisor {
     }
 
     pub(super) async fn clear_admitting(&self) {
-        self.clear_admitting_inner(true).await;
-    }
-
-    pub(super) async fn clear_admitting_quiet(&self) {
-        self.clear_admitting_inner(false).await;
-    }
-
-    async fn clear_admitting_inner(&self, notify_status: bool) {
         {
             let mut guard = self.inner.lock().await;
             guard.admitting = None;
@@ -1197,9 +1189,7 @@ impl TrainerSupervisor {
             guard.saw_started_during_admit = false;
         }
         self.finalizing_notify.notify_waiters();
-        if notify_status {
-            self.status_notify.notify_waiters();
-        }
+        self.status_notify.notify_waiters();
         self.schedule_auto_resume_if_idle().await;
     }
 

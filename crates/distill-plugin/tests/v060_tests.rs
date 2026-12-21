@@ -212,7 +212,7 @@ fn cli_capture_inspect_prune_slot_status_and_job_logs_work() -> Result<()> {
     assert_eq!(slot_json["has_active"], true);
     assert_eq!(slot_json["active_sha256_verified"], true);
 
-    // Plan a job, write worker.log, and verify `job logs`.
+    // Plan a job, write worker-<job_id>.log, and verify `job logs`.
     let jobs_dir = dir.path().join("jobs");
     let job_out = dir.path().join("job-out");
     let store = JobStore::open(&jobs_dir)?;
@@ -222,7 +222,10 @@ fn cli_capture_inspect_prune_slot_status_and_job_logs_work() -> Result<()> {
         job_out.clone(),
     ))?;
     fs::create_dir_all(&job_out)?;
-    fs::write(job_out.join("worker.log"), "l1\nl2\nl3\n")?;
+    fs::write(
+        job_out.join(format!("worker-{}.log", rec.id)),
+        "l1\nl2\nl3\n",
+    )?;
 
     let logs_out = std::process::Command::new(bin)
         .arg("--jobs-dir")
@@ -360,7 +363,7 @@ async fn ipc_exposes_capture_slot_job_logs_and_rich_plugin_status() -> Result<()
     .await?;
     assert_eq!(slot_res["has_active"], false);
 
-    // Plan a job, write worker.log, and fetch via `job_logs`.
+    // Plan a job, write worker-<job_id>.log, and fetch via `job_logs`.
     let job_out = dir.path().join("ipc-job-out");
     let planned = call_op(
         &mut stream,
@@ -376,7 +379,10 @@ async fn ipc_exposes_capture_slot_job_logs_and_rich_plugin_status() -> Result<()
     .await?;
     let jid = planned["id"].as_str().expect("job id");
     fs::create_dir_all(&job_out)?;
-    fs::write(job_out.join("worker.log"), "alpha\nbeta\ngamma\n")?;
+    fs::write(
+        job_out.join(format!("worker-{jid}.log")),
+        "alpha\nbeta\ngamma\n",
+    )?;
 
     let logs = call_op(
         &mut stream,

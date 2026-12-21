@@ -1211,21 +1211,18 @@ fn open_regular_readonly_nofollow(path: &Path) -> Result<(File, fs::Metadata), E
 
 fn read_slot_active_json(slot_dir: &Path) -> Result<Option<PromotedSlot>, ExportError> {
     let lock_path = slot_dir.join(".slot.lock");
-    let _shared_lock = match File::open(&lock_path) {
-        Ok(lock_file) => {
+    let _shared_lock = match open_regular_readonly_nofollow(&lock_path) {
+        Ok((lock_file, _)) => {
             lock_file.lock_shared().map_err(|source| ExportError::Io {
                 path: lock_path.display().to_string(),
                 source,
             })?;
             Some(lock_file)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(source) => {
-            return Err(ExportError::Io {
-                path: lock_path.display().to_string(),
-                source,
-            });
+        Err(ExportError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            None
         }
+        Err(err) => return Err(err),
     };
     let active_json_path = slot_dir.join("active.json");
     let (file, meta) = match open_regular_readonly_nofollow(&active_json_path) {

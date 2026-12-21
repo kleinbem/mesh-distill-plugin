@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::LazyLock;
@@ -84,10 +84,6 @@ static SECRET_RULES: LazyLock<Vec<SecretRule>> = LazyLock::new(|| {
             r"\b(?:sk-ant-[A-Za-z0-9_-]{16,}|sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b",
             "[REDACTED_SECRET]",
         ),
-        (
-            r#"(?i)\b((?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd)["']?\s*[:=]\s*["']?)([A-Za-z0-9_./+=-]{12,})(["']?)"#,
-            "${1}[REDACTED_SECRET]${3}",
-        ),
     ];
     defs.iter()
         .map(|(pat, repl)| SecretRule {
@@ -96,6 +92,55 @@ static SECRET_RULES: LazyLock<Vec<SecretRule>> = LazyLock::new(|| {
         })
         .collect()
 });
+
+static CREDENTIAL_ASSIGN_RULES: LazyLock<[Regex; 3]> = LazyLock::new(|| {
+    [
+        // Double-quoted credential values (allowing punctuation, spaces, and backslash escapes).
+        Regex::new(
+            r#"(?i)\b((?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd)["']?\s*[:=]\s*")((?:[^"\\\r\n]|\\.){8,})(")"#,
+        )
+        .expect("compiled double-quoted credential regex"),
+        // Single-quoted credential values (allowing punctuation, spaces, and backslash escapes).
+        Regex::new(
+            r"(?i)\b((?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd)[\x22']?\s*[:=]\s*')((?:[^'\\\r\n]|\\.){8,})(')",
+        )
+        .expect("compiled single-quoted credential regex"),
+        // Unquoted credential values (allowing punctuation, stopping at whitespace or delimiters).
+        Regex::new(
+            r#"(?i)\b((?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd)["']?\s*[:=]\s*)([^\s"',;)}\]]{12,})()"#,
+        )
+        .expect("compiled unquoted credential regex"),
+    ]
+});
+
+fn redact_credential_assignments(input: &str) -> (String, usize) {
+    let mut current = input.to_string();
+    let mut hits = 0_usize;
+    for regex in CREDENTIAL_ASSIGN_RULES.iter() {
+        let mut rule_hits = 0_usize;
+        let replaced = regex.replace_all(&current, |caps: &regex::Captures<'_>| {
+            let val = &caps[2];
+            if val == "[REDACTED_SECRET]" {
+                return caps[0].to_string();
+            }
+            rule_hits += 1;
+            format!("{}[REDACTED_SECRET]{}", &caps[1], &caps[3])
+        });
+        if rule_hits > 0 {
+            hits += rule_hits;
+            current = replaced.into_owned();
+        }
+    }
+    (current, hits)
+}
+
+fn has_credential_assignment(input: &str) -> bool {
+    CREDENTIAL_ASSIGN_RULES.iter().any(|regex| {
+        regex
+            .captures_iter(input)
+            .any(|caps| &caps[2] != "[REDACTED_SECRET]")
+    })
+}
 
 static EMAIL_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -118,6 +163,11 @@ pub fn redact_text(input: &str, redact_emails: bool) -> (String, usize) {
                 .into_owned();
         }
     }
+    let (after_assign, assign_hits) = redact_credential_assignments(&current);
+    if assign_hits > 0 {
+        total_hits += assign_hits;
+        current = after_assign;
+    }
     if redact_emails {
         let hits = EMAIL_REGEX.find_iter(&current).count();
         if hits > 0 {
@@ -133,7 +183,7 @@ pub fn redact_text(input: &str, redact_emails: bool) -> (String, usize) {
 /// Return `true` iff `input` matches any secret rule (or email rule when `check_emails == true`).
 #[must_use]
 pub fn text_has_secrets(input: &str, check_emails: bool) -> bool {
-    if SECRET_RULES.iter().any(|r| r.regex.is_match(input)) {
+    if SECRET_RULES.iter().any(|r| r.regex.is_match(input)) || has_credential_assignment(input) {
         return true;
     }
     check_emails && EMAIL_REGEX.is_match(input)
@@ -213,7 +263,10 @@ fn value_has_secrets(val: &Value, check_emails: bool) -> bool {
     }
 }
 
-fn open_regular_file_readonly(path: &Path) -> Result<(File, fs::Metadata), CapturePrepError> {
+fn open_regular_capture_file(
+    path: &Path,
+    writable: bool,
+) -> Result<(File, fs::Metadata), CapturePrepError> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
@@ -226,7 +279,7 @@ fn open_regular_file_readonly(path: &Path) -> Result<(File, fs::Metadata), Captu
         });
     }
     let mut open_opts = OpenOptions::new();
-    open_opts.read(true);
+    open_opts.read(true).write(writable);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -252,36 +305,6 @@ fn open_regular_file_readonly(path: &Path) -> Result<(File, fs::Metadata), Captu
         });
     }
     Ok((file, meta))
-}
-
-fn lock_capture_sidecar(path: &Path) -> Result<File, CapturePrepError> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let fname = path.file_name().map_or_else(
-        || "capture".to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    let lock_path = parent.join(format!(".{fname}.lock"));
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let lock_file = opts
-        .open(&lock_path)
-        .map_err(|source| CapturePrepError::Io {
-            path: lock_path.display().to_string(),
-            source,
-        })?;
-    lock_file.lock().map_err(|source| CapturePrepError::Io {
-        path: lock_path.display().to_string(),
-        source,
-    })?;
-    Ok(lock_file)
 }
 
 fn extract_ts_unix_secs(val: &Value) -> Option<u64> {
@@ -315,7 +338,7 @@ pub fn inspect_capture_file(
     check_emails: bool,
 ) -> Result<CaptureInspection, CapturePrepError> {
     let path = path.as_ref();
-    let (file, meta) = open_regular_file_readonly(path)?;
+    let (file, meta) = open_regular_capture_file(path, false)?;
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
     let mut summary = CaptureInspection {
@@ -380,20 +403,24 @@ pub fn inspect_capture_file(
     Ok(summary)
 }
 
-fn write_private_atomic(path: &Path, payload: &[u8]) -> Result<(), CapturePrepError> {
+fn rewrite_locked_capture_in_place(
+    file: &mut File,
+    path: &Path,
+    payload: &[u8],
+) -> Result<(), CapturePrepError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let tmp_path = parent.join(format!(
-        ".{}.{}.tmp",
+    let staging_path = parent.join(format!(
+        ".{}.{}.prune-staging",
         path.file_name().map_or_else(
             || "capture".to_string(),
             |n| n.to_string_lossy().into_owned()
         ),
         uuid::Uuid::new_v4()
     ));
-    let write_res = || -> Result<(), std::io::Error> {
+    let stage_res = || -> Result<(), std::io::Error> {
         let mut opts = OpenOptions::new();
         opts.create_new(true).write(true);
         #[cfg(unix)]
@@ -401,38 +428,45 @@ fn write_private_atomic(path: &Path, payload: &[u8]) -> Result<(), CapturePrepEr
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(&tmp_path)?;
+        let mut f = opts.open(&staging_path)?;
         f.write_all(payload)?;
         f.sync_all()?;
         Ok(())
     };
-    if let Err(source) = write_res() {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(source) = stage_res() {
+        let _ = fs::remove_file(&staging_path);
         return Err(CapturePrepError::Io {
-            path: tmp_path.display().to_string(),
+            path: staging_path.display().to_string(),
             source,
         });
     }
-    fs::rename(&tmp_path, path).map_err(|source| {
-        let _ = fs::remove_file(&tmp_path);
-        CapturePrepError::Io {
+    // Rewrite the locked inode in place so `mesh-llm`'s `#3298` capture writer (which locks
+    // the capture file itself via `File::lock`) cannot lose concurrent appends across a rename,
+    // and Windows does not reject replacing an open locked file.
+    let write_res = (|| -> Result<(), std::io::Error> {
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(payload)?;
+        file.set_len(u64::try_from(payload.len()).unwrap_or(u64::MAX))?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(source) = write_res {
+        return Err(CapturePrepError::Io {
             path: path.display().to_string(),
             source,
-        }
-    })?;
-    #[cfg(unix)]
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
+        });
     }
+    let _ = fs::remove_file(&staging_path);
     Ok(())
 }
 
-/// Prune old or secret-bearing lines from a `#3298` capture JSONL file atomically under an OS lock.
+/// Prune old or secret-bearing lines from a `#3298` capture JSONL file in place under the same
+/// exclusive OS file lock used by `mesh-llm`'s capture writer (`File::lock`).
 ///
 /// # Errors
 ///
-/// Returns [`CapturePrepError::Io`] if `path` is a symlink, cannot be locked/read, or atomic
-/// replacement fails.
+/// Returns [`CapturePrepError::Io`] if `path` is a symlink/non-regular file, cannot be locked or
+/// read, or rewriting fails.
 pub fn prune_capture_file(
     path: impl AsRef<Path>,
     max_age_days: Option<u64>,
@@ -446,16 +480,28 @@ pub fn prune_capture_file(
         .map_or(0, |d| d.as_secs());
     let cutoff = max_age_days.map(|days| now_secs.saturating_sub(days.saturating_mul(86_400)));
 
-    // Serialize concurrent writers with a dedicated never-unlinked sidecar lock so Unix flock
-    // stays bound to one inode across rename and Windows can replace `path` after closing it.
-    let _sidecar_lock = if dry_run {
-        None
-    } else {
-        Some(lock_capture_sidecar(path)?)
-    };
+    let (mut file, _meta) = open_regular_capture_file(path, !dry_run)?;
+    if !dry_run {
+        file.lock().map_err(|source| CapturePrepError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let locked_meta = file.metadata().map_err(|source| CapturePrepError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if !locked_meta.file_type().is_file() {
+            return Err(CapturePrepError::Io {
+                path: path.display().to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing non-regular capture file",
+                ),
+            });
+        }
+    }
 
-    let (file, _meta) = open_regular_file_readonly(path)?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(&file);
     let mut buf = Vec::new();
     let mut kept_bytes = Vec::new();
     let mut summary = CapturePruneSummary {
@@ -523,11 +569,10 @@ pub fn prune_capture_file(
         }
     }
 
-    // Close the source handle before atomic rename (required on Windows).
     drop(reader);
 
     if !dry_run && (summary.lines_removed_age > 0 || summary.lines_removed_secrets > 0) {
-        write_private_atomic(path, &kept_bytes)?;
+        rewrite_locked_capture_in_place(&mut file, path, &kept_bytes)?;
     }
     Ok(summary)
 }
@@ -540,18 +585,24 @@ mod tests {
     fn redacts_high_confidence_secrets_without_false_positives_on_benchmarks() {
         let sample = "Authorization: Bearer sk-live-1234567890abcdefghij\n\
                       {\"Authorization\": \"Bearer abcdef1234567890\", \"api_key\": \"jsonsecretvalue98765\"}\n\
+                      password=\"!P@ssw0rd#With$Punct!\"\n\
+                      password=\"has \\\"escaped\\\" !secret!\"\n\
                       ghp_abcdefghijklmnopqrstuvwxyz123456\n\
                       AKIAIOSFODNN7EXAMPLE\n\
                       api_key=\"supersecretvalue987654\"\n\
                       -----BEGIN PRIVATE KEY-----\nMIIEvQIBADAN\n-----END PRIVATE KEY-----";
         let (scrubbed, hits) = redact_text(sample, false);
-        assert!(hits >= 7, "expected >= 7 redactions, got {hits}");
+        assert!(hits >= 9, "expected >= 9 redactions, got {hits}");
         assert!(!scrubbed.contains("sk-live-1234567890"));
         assert!(!scrubbed.contains("abcdef1234567890"));
         assert!(!scrubbed.contains("jsonsecretvalue98765"));
+        assert!(!scrubbed.contains("P@ssw0rd"));
+        assert!(!scrubbed.contains("escaped"));
         assert!(!scrubbed.contains("ghp_abcdef"));
         assert!(!scrubbed.contains("AKIAIOSFODNN7EXAMPLE"));
         assert!(!scrubbed.contains("supersecretvalue987654"));
+        assert_eq!(redact_text(&scrubbed, false).1, 0);
+        assert!(!text_has_secrets(&scrubbed, false));
         assert!(!scrubbed.contains("MIIEvQIBADAN"));
         assert!(scrubbed.contains("[REDACTED_PRIVATE_KEY]"));
 

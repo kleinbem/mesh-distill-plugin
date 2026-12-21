@@ -114,6 +114,10 @@ fn basename_str(path: &Path) -> String {
     )
 }
 
+const fn default_historical_secret_policy() -> SecretPolicy {
+    SecretPolicy::Off
+}
+
 /// Filter summary stored inside [`PrepareManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrepareFilters {
@@ -126,7 +130,7 @@ pub struct PrepareFilters {
     /// Whether verified `#3298` worker drafts were eligible to rescue unverified reducer finals.
     pub recover_verified_drafts: bool,
     /// Credential/secret handling policy applied during preparation.
-    #[serde(default)]
+    #[serde(default = "default_historical_secret_policy")]
     pub secret_policy: SecretPolicy,
     /// Whether email addresses were additionally scrubbed/checked during preparation.
     #[serde(default)]

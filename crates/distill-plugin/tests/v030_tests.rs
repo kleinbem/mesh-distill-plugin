@@ -249,8 +249,9 @@ async fn failing_worker_persists_worker_log_and_surfaces_last_error_line() -> Re
         detail.contains("missing Python dependency 'bitsandbytes'"),
         "unexpected detail: {detail}"
     );
-    assert!(detail.contains("worker.log"), "missing log path: {detail}");
-    let log_text = fs::read_to_string(out_dir.join("worker.log"))?;
+    let expected_log = format!("worker-{}.log", job.id);
+    assert!(detail.contains(&expected_log), "missing log path: {detail}");
+    let log_text = fs::read_to_string(out_dir.join(&expected_log))?;
     assert!(log_text.contains("bitsandbytes"));
     Ok(())
 }

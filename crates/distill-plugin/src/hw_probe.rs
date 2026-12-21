@@ -290,7 +290,8 @@ fn probe_linux_thermal_zones_max_celsius() -> Option<u32> {
         {
             continue;
         }
-        // Jetson L4T exposes a virtual `PMIC-Die` zone reporting a constant 100000 mC (100 C).
+        // Jetson L4T exposes a virtual `PMIC-Die` zone reporting a constant 100000 mC (100 C);
+        // tracking: kleinbem/mesh-distill-plugin#36.
         if fs::read_to_string(zone_dir.join("type"))
             .is_ok_and(|t| t.trim().eq_ignore_ascii_case("PMIC-Die"))
         {

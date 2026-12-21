@@ -833,11 +833,21 @@ fn write_prepared_outputs(
         path: out_dir.display().to_string(),
         source,
     })?;
+    // Remove any previous manifest before overwriting dataset files so an interrupted
+    // in-place run cannot leave stale redaction metadata paired with newly written rows.
+    let manifest_path = out_dir.join("manifest.json");
+    if let Err(err) = fs::remove_file(&manifest_path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(CapturePrepError::Io {
+            path: manifest_path.display().to_string(),
+            source: err,
+        });
+    }
     write_jsonl(&out_dir.join("train_sft.jsonl"), sft_rows)?;
     write_jsonl(&out_dir.join("train_provenance.jsonl"), meta_rows)?;
     write_jsonl(&out_dir.join("train_dpo.jsonl"), dpo_rows)?;
 
-    let manifest_path = out_dir.join("manifest.json");
     let mut manifest_bytes = serde_json::to_vec_pretty(manifest)?;
     manifest_bytes.push(b'\n');
     write_bytes_atomic(&manifest_path, &manifest_bytes)?;

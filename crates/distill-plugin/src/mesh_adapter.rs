@@ -390,7 +390,7 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
         ))
         .item(operation::<JobLogsOpArgs>(
             "job_logs",
-            "Return bounded trailing lines of worker.log and eval-server-<job_id>.log for job_id.",
+            "Return bounded trailing lines of worker-<job_id>.log and eval-server-<job_id>.log for job_id.",
         ))
         .item(operation::<CompareOpArgs>(
             "compare",
@@ -1011,7 +1011,7 @@ fn register_job_logs_op(router: &mut OperationRouter, supervisor: TrainerSupervi
     router.add_json::<JobLogsOpArgs, Value, _>(
         json_schema_operation::<JobLogsOpArgs>(
             "job_logs",
-            "Return bounded trailing lines of worker.log and eval-server-<job_id>.log for job_id.",
+            "Return bounded trailing lines of worker-<job_id>.log and eval-server-<job_id>.log for job_id.",
         ),
         move |args, _ctx| {
             let sup = supervisor.clone();

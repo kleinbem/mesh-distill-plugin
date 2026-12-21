@@ -1,4 +1,4 @@
-//! Per-job worker stderr logging (`<output_dir>/worker.log`) and bounded failure-tail extraction.
+//! Per-job worker stderr logging (`<output_dir>/worker-<job_id>.log`) and bounded failure-tail extraction.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -69,21 +69,21 @@ pub fn parse_worker_progress_line(line: &str) -> Option<JobProgress> {
     })
 }
 
-/// Open `<output_dir>/worker.log` for appending (refusing symlinks), write a run banner,
-/// and return the file handle, path, and byte offset after the banner.
+/// Open `<output_dir>/worker-<job_id>.log` for appending (refusing final-component symlinks),
+/// write a run banner, and return the file handle, path, and byte offset after the banner.
 ///
 /// # Errors
 ///
-/// Returns an I/O error if `output_dir` cannot be created, `worker.log` is a symlink, or writing fails.
+/// Returns an I/O error if `output_dir` cannot be created, the log file is a symlink, or writing fails.
 pub fn open_worker_log(output_dir: &Path, job_id: &JobId) -> std::io::Result<(File, PathBuf, u64)> {
     fs::create_dir_all(output_dir)?;
-    let log_path = output_dir.join("worker.log");
+    let log_path = output_dir.join(format!("worker-{job_id}.log"));
     if let Ok(meta) = fs::symlink_metadata(&log_path)
         && meta.file_type().is_symlink()
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "refusing symlinked worker.log",
+            "refusing symlinked worker log",
         ));
     }
     let mut opts = OpenOptions::new();
@@ -108,10 +108,10 @@ pub fn open_worker_log(output_dir: &Path, job_id: &JobId) -> std::io::Result<(Fi
 pub struct JobLogsSnapshot {
     /// Target job identifier.
     pub job_id: String,
-    /// Path to `<output_dir>/worker.log` if present as a regular file.
+    /// Path to `<output_dir>/worker-<job_id>.log` if present as a regular file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_log_path: Option<PathBuf>,
-    /// Last bounded lines of `worker.log`.
+    /// Last bounded lines of `worker-<job_id>.log`.
     pub worker_log_tail: Vec<String>,
     /// Path to `<output_dir>/export/eval-server-<job_id>.log` if present as a regular file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -170,12 +170,15 @@ fn read_regular_log_tail_lines(path: &Path, max_lines: usize) -> Option<Vec<Stri
     Some(lines)
 }
 
-/// Read bounded trailing lines from `<output_dir>/worker.log` and
-/// `<output_dir>/export/eval-server-<job_id>.log` (refusing symlinks).
+/// Read bounded trailing lines from `<output_dir>/worker-<job_id>.log` and
+/// `<output_dir>/export/eval-server-<job_id>.log`.
+///
+/// Refuses symlinks at the final log file components and the `export` subdirectory; symlinked
+/// parent directories of `output_dir` are followed.
 #[must_use]
 pub fn read_job_logs(output_dir: &Path, job_id: &JobId, max_lines: usize) -> JobLogsSnapshot {
     let clamped = max_lines.clamp(1, 500);
-    let worker_path = output_dir.join("worker.log");
+    let worker_path = output_dir.join(format!("worker-{job_id}.log"));
     let export_dir = output_dir.join("export");
     let export_dir_safe = fs::symlink_metadata(&export_dir)
         .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink());
@@ -292,5 +295,11 @@ mod tests {
         assert_eq!(snap.worker_log_tail, vec!["line-2", "line-3"]);
         assert!(snap.eval_server_log_path.is_some());
         assert_eq!(snap.eval_server_log_tail, vec!["boot", "ready"]);
+
+        // A distinct job sharing the same output_dir must not see the first job's worker log.
+        let other = JobId::try_new("job-tail-other").expect("other job id");
+        let other_snap = read_job_logs(dir.path(), &other, 10);
+        assert!(other_snap.worker_log_path.is_none());
+        assert_eq!(other_snap.worker_log_tail, Vec::<String>::new());
     }
 }

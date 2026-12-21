@@ -171,7 +171,7 @@ impl TrainerSupervisor {
                 .flatten()
             && cur_c >= max_c
         {
-            self.clear_admitting_quiet().await;
+            self.clear_admitting().await;
             return Err(SupervisorError::ThermalThrottled {
                 current_celsius: cur_c,
                 max_celsius: max_c,
