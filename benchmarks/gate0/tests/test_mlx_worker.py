@@ -178,6 +178,71 @@ class MlxLoraWorkerTests(unittest.TestCase):
             self.assertEqual(parsed["total"], 20)
             self.assertAlmostEqual(parsed["loss"], 0.75)
 
+    def test_tokens_per_sec_and_peak_mem_telemetry_for_mlx_and_cuda(self) -> None:
+        mlx_mod: Any = _load_mlx_worker_module()
+        cuda_path = Path(__file__).resolve().parents[3] / "workers" / "cuda-qlora" / "worker.py"
+        cuda_spec = importlib.util.spec_from_file_location("cuda_qlora_worker_tel", cuda_path)
+        assert cuda_spec is not None and cuda_spec.loader is not None
+        cuda_mod: Any = importlib.util.module_from_spec(cuda_spec)
+        cuda_spec.loader.exec_module(cuda_mod)
+
+        from mesh_moa_distill.train_lora import compute_tokens_per_sec
+
+        self.assertEqual(compute_tokens_per_sec(1000, 2.5), 400.0)
+        self.assertIsNone(compute_tokens_per_sec(0, 2.5))
+        self.assertIsNone(compute_tokens_per_sec(1000, 0.0))
+
+        tel: dict[str, Any] = {}
+        rc = mlx_mod._run_mlx_subprocess(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "print('Iter 5: Train loss 0.75, Tokens/sec 400.0, Peak mem 5.5 GB')\n"
+                    "print('Iter 10: Train loss 0.50, Tokens/sec 600.0, Peak mem 6.0 GB')"
+                ),
+            ],
+            progress_stage="sft",
+            total_iters=10,
+            telemetry=tel,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(tel["tokens_per_sec_samples"], [400.0, 600.0])
+        self.assertEqual(tel["peak_mem_mib"], 6144)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mlx_out = root / "mlx"
+            mlx_mod._write_mlx_worker_metrics(
+                mlx_out,
+                12.3,
+                max_seq_len=1024,
+                train_sft_sha256="abc",
+                tokens_per_sec=500.0,
+                peak_mem_mib=6144,
+            )
+            mlx_metrics = json.loads((mlx_out / "worker-metrics.json").read_text(encoding="utf-8"))
+            self.assertEqual(mlx_metrics["tokens_per_sec"], 500.0)
+            self.assertEqual(mlx_metrics["peak_mem_mib"], 6144)
+
+            cuda_out = root / "cuda"
+            (cuda_out / "sft").mkdir(parents=True)
+            (cuda_out / "sft" / "run_config.json").write_text(
+                json.dumps({"telemetry": {"peak_vram_mib": 3210.4, "tokens_per_sec": 284.75}}),
+                encoding="utf-8",
+            )
+            cuda_mod._write_worker_metrics(
+                cuda_out,
+                9.5,
+                max_seq_len=1024,
+                train_sft_sha256="def",
+            )
+            cuda_metrics = json.loads(
+                (cuda_out / "worker-metrics.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(cuda_metrics["tokens_per_sec"], 284.75)
+            self.assertEqual(cuda_metrics["peak_mem_mib"], 3210)
+
 
 from typing import Any  # noqa: E402
 

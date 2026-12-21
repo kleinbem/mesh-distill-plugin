@@ -274,6 +274,8 @@ _MISSING_MODULE_RE = re.compile(
     r"ModuleNotFoundError:\s+No module named ['\"]([^'\"]+)['\"]"
 )
 _MLX_ITER_RE = re.compile(r"Iter\s+(\d+):\s+Train loss\s+([0-9]+(?:\.[0-9]+)?)")
+_MLX_TOKENS_SEC_RE = re.compile(r"Tokens/sec\s+([0-9]+(?:\.[0-9]+)?)")
+_MLX_PEAK_MEM_GB_RE = re.compile(r"Peak mem\s+([0-9]+(?:\.[0-9]+)?)\s*GB")
 
 
 def _emit_progress(
@@ -304,6 +306,7 @@ def _run_mlx_subprocess(
     *,
     progress_stage: str | None = None,
     total_iters: int | None = None,
+    telemetry: dict[str, Any] | None = None,
 ) -> int:
     missing_mod: str | None = None
     with subprocess.Popen(
@@ -320,6 +323,23 @@ def _run_mlx_subprocess(
             match = _MISSING_MODULE_RE.search(line)
             if match is not None:
                 missing_mod = match.group(1)
+            if telemetry is not None:
+                tps_match = _MLX_TOKENS_SEC_RE.search(line)
+                if tps_match is not None:
+                    tps = float(tps_match.group(1))
+                    if math.isfinite(tps) and tps > 0.0:
+                        samples: list[float] = telemetry.setdefault(
+                            "tokens_per_sec_samples", []
+                        )
+                        samples.append(tps)
+                mem_match = _MLX_PEAK_MEM_GB_RE.search(line)
+                if mem_match is not None:
+                    gb = float(mem_match.group(1))
+                    if math.isfinite(gb) and gb > 0.0:
+                        mib = round(gb * 1024.0)
+                        prev_mib = telemetry.get("peak_mem_mib", 0)
+                        if mib > prev_mib:
+                            telemetry["peak_mem_mib"] = mib
             if progress_stage is not None:
                 iter_match = _MLX_ITER_RE.search(line)
                 if iter_match is not None:
@@ -351,10 +371,14 @@ def run_mlx_lora(
     *,
     progress_stage: str | None = None,
     total_iters: int | None = None,
+    telemetry: dict[str, Any] | None = None,
 ) -> int:
     cmd = [*_mlx_module_cmd("lora"), "--config", str(config_path)]
     return _run_mlx_subprocess(
-        cmd, progress_stage=progress_stage, total_iters=total_iters
+        cmd,
+        progress_stage=progress_stage,
+        total_iters=total_iters,
+        telemetry=telemetry,
     )
 
 
@@ -512,6 +536,8 @@ def _write_mlx_worker_metrics(
     train_sft_sha256: str,
     val_sft_sha256: str | None = None,
     train_dpo_sha256: str | None = None,
+    tokens_per_sec: float | None = None,
+    peak_mem_mib: int | None = None,
 ) -> None:
     versions: dict[str, str] = {}
     for pkg in ("mlx", "mlx-lm"):
@@ -531,6 +557,14 @@ def _write_mlx_worker_metrics(
         metrics["val_sft_sha256"] = val_sft_sha256
     if train_dpo_sha256:
         metrics["train_dpo_sha256"] = train_dpo_sha256
+    if (
+        tokens_per_sec is not None
+        and math.isfinite(tokens_per_sec)
+        and tokens_per_sec > 0.0
+    ):
+        metrics["tokens_per_sec"] = round(tokens_per_sec, 2)
+    if peak_mem_mib is not None and peak_mem_mib > 0:
+        metrics["peak_mem_mib"] = peak_mem_mib
     try:
         _write_json_atomic_fsync(out_dir / "worker-metrics.json", metrics)
     except OSError as exc:
@@ -571,6 +605,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
     train_sft_sha256 = _sha256_file(sft_path) if sft_path.is_file() else ""
     val_sft_sha256 = _sha256_file(val_sft_path) if val_sft_path is not None else ""
     train_dpo_sha256: str | None = None
+    mlx_telemetry: dict[str, Any] = {}
 
     sft_digest = _spec_digest(
         {
@@ -635,7 +670,12 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
             total=sft_iters,
             message=f"starting MLX SFT ({profile['preset']})",
         )
-        sft_rc = run_mlx_lora(cfg_path, progress_stage="sft", total_iters=sft_iters)
+        sft_rc = run_mlx_lora(
+            cfg_path,
+            progress_stage="sft",
+            total_iters=sft_iters,
+            telemetry=mlx_telemetry,
+        )
         if sft_rc != 0:
             raise RuntimeError(f"mlx_lm lora SFT exited with {sft_rc}")
         _ensure_compat_adapter_filenames(sft_adapter)
@@ -709,7 +749,10 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                         message="starting MLX preference refinement",
                     )
                     dpo_rc = run_mlx_lora(
-                        dpo_cfg_path, progress_stage="dpo", total_iters=dpo_iters
+                        dpo_cfg_path,
+                        progress_stage="dpo",
+                        total_iters=dpo_iters,
+                        telemetry=mlx_telemetry,
                     )
                     if dpo_rc != 0:
                         raise RuntimeError(
@@ -748,6 +791,9 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
         encoding="utf-8",
     )
     sel_tmp.replace(export_dir / "selected_adapter.json")
+    tps_samples: list[float] = mlx_telemetry.get("tokens_per_sec_samples", [])
+    mean_tps = sum(tps_samples) / len(tps_samples) if tps_samples else None
+    peak_mem_mib = mlx_telemetry.get("peak_mem_mib")
     _write_mlx_worker_metrics(
         out_dir,
         time.monotonic() - t0,
@@ -755,6 +801,8 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
         train_sft_sha256=train_sft_sha256,
         val_sft_sha256=val_sft_sha256 or None,
         train_dpo_sha256=train_dpo_sha256,
+        tokens_per_sec=mean_tps,
+        peak_mem_mib=peak_mem_mib if isinstance(peak_mem_mib, int) else None,
     )
 
 

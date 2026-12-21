@@ -206,6 +206,20 @@ def messages_to_prompt_completion(tokenizer: Any, messages: list[dict[str, str]]
     return {"prompt": prompt, "completion": completion}
 
 
+def compute_tokens_per_sec(trained_tokens: int, wall_secs: float) -> float | None:
+    """Return rounded training throughput in tokens/sec when both counts are positive and finite."""
+    if (
+        isinstance(trained_tokens, bool)
+        or isinstance(wall_secs, bool)
+        or trained_tokens <= 0
+        or not math.isfinite(wall_secs)
+        or wall_secs <= 0.0
+    ):
+        return None
+    rate = trained_tokens / wall_secs
+    return round(rate, 2) if math.isfinite(rate) and rate > 0.0 else None
+
+
 def run_training(config: dict[str, Any]) -> dict[str, Any]:
     import bitsandbytes  # pyright: ignore[reportMissingImports]
     import peft  # pyright: ignore[reportMissingImports]
@@ -280,6 +294,12 @@ def run_training(config: dict[str, Any]) -> dict[str, Any]:
     dropped_over_max = len(mapped_train) - len(train_dataset)
     if len(train_dataset) == 0:
         raise ValueError(f"all {len(mapped_train)} training rows exceeded max_seq_len={max_len}")
+    epoch_tokens = sum(
+        len(tokenizer.encode(r["prompt"], add_special_tokens=False))
+        + len(tokenizer.encode(r["completion"], add_special_tokens=False))
+        + bos_extra
+        for r in train_dataset
+    )
 
     eval_dataset = None
     if config.get("eval_file"):
@@ -380,6 +400,29 @@ def run_training(config: dict[str, Any]) -> dict[str, Any]:
     resume_ckpt = config.get("resume_from_checkpoint")
     train_output = trainer.train(resume_from_checkpoint=resume_ckpt)
     wall_secs = round(time.monotonic() - t0, 2)
+    raw_seen = getattr(trainer.state, "num_input_tokens_seen", 0)
+    if isinstance(raw_seen, (int, float)) and not isinstance(raw_seen, bool) and raw_seen > 0:
+        trained_tokens = int(raw_seen)
+    else:
+        raw_metric_tokens = train_output.metrics.get("num_tokens")
+        if (
+            isinstance(raw_metric_tokens, (int, float))
+            and not isinstance(raw_metric_tokens, bool)
+            and raw_metric_tokens > 0
+        ):
+            trained_tokens = int(raw_metric_tokens)
+        else:
+            epochs_done = train_output.metrics.get("epoch", preset["epochs"])
+            epochs_f = (
+                float(epochs_done)
+                if isinstance(epochs_done, (int, float))
+                and not isinstance(epochs_done, bool)
+                and math.isfinite(epochs_done)
+                and epochs_done > 0
+                else float(preset["epochs"])
+            )
+            trained_tokens = round(epoch_tokens * epochs_f)
+    tokens_per_sec = compute_tokens_per_sec(trained_tokens, wall_secs)
 
     import shutil
 
@@ -396,11 +439,13 @@ def run_training(config: dict[str, Any]) -> dict[str, Any]:
         shutil.rmtree(adapter_dir)
     tmp_adapter.replace(adapter_dir)
 
-    telemetry = {
+    telemetry: dict[str, Any] = {
         "wall_seconds": wall_secs,
         "global_step": train_output.global_step,
         "training_loss": round(float(train_output.training_loss), 4),
         "dropped_over_max_seq_len": dropped_over_max,
+        "trained_tokens": trained_tokens,
+        "tokens_per_sec": tokens_per_sec,
         "peak_vram_mib": round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
         if torch.cuda.is_available()
         else 0.0,
