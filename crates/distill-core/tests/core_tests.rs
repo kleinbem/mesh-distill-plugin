@@ -397,6 +397,39 @@ fn live_owner_blocks_post_train_reclaim_until_dead() {
         .claim_for_run_with_liveness(&job.id, None, |_, _| false)
         .unwrap();
     assert_eq!(recovered_prev, JobPhase::Planned);
+
+    // Interrupted cancel with dead owner/worker reconciles cleanly to `Cancelled`.
+    let job2 = store
+        .plan(JobSpec::new(
+            "Qwen/Qwen3-4B".to_string(),
+            dir.path().join("train_sft.jsonl"),
+            dir.path().join("out-cancel"),
+        ))
+        .unwrap();
+    let (claimed2, _) = store.claim_for_run(&job2.id, None).unwrap();
+    let tok2 = claimed2.claim_token.as_deref().unwrap();
+    let _ = store
+        .register_owner_for_claim(&job2.id, tok2, Some(5151), Some("owner-c".to_string()))
+        .unwrap();
+    let pending = store
+        .request_cancel(&job2.id, Some("cli cancel".to_string()))
+        .unwrap();
+    assert_eq!(pending.phase, JobPhase::RunningSft);
+    assert!(pending.cancel_requested);
+    assert!(
+        store
+            .reconcile_abandoned_cancel_with_liveness(&job2.id, "reconciled".to_string(), |p, m| {
+                p == Some(5151) && m == Some("owner-c")
+            })
+            .unwrap()
+            .is_none()
+    );
+    let finalized = store
+        .reconcile_abandoned_cancel_with_liveness(&job2.id, "reconciled".to_string(), |_, _| false)
+        .unwrap()
+        .expect("dead owner/worker cancel must reconcile");
+    assert_eq!(finalized.phase, JobPhase::Cancelled);
+    assert!(!finalized.cancel_requested);
 }
 
 #[cfg(unix)]

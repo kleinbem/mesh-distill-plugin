@@ -147,6 +147,10 @@ fn cmd_compare(base: &Path, tuned: &Path, teacher: Option<&Path>, json_out: bool
     let base_rep = load_report(base)?;
     let tuned_rep = load_report(tuned)?;
     let teacher_rep = teacher.map(load_report).transpose()?;
+    validate_report_summary(&base_rep)
+        .map_err(|reason| anyhow::anyhow!("refusing comparison: {reason}"))?;
+    validate_report_summary(&tuned_rep)
+        .map_err(|reason| anyhow::anyhow!("refusing comparison: {reason}"))?;
     validate_matched_cohort(&base_rep, &tuned_rep)
         .map_err(|reason| anyhow::anyhow!("refusing comparison: {reason}"))?;
 

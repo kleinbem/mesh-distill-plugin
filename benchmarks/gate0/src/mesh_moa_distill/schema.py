@@ -93,7 +93,7 @@ def strip_thinking(text: str) -> str:
         if ch in "{[":
             try:
                 _, end_pos = _JSON_DECODER.raw_decode(text, idx)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 pass
             else:
                 out.append(text[idx:end_pos])

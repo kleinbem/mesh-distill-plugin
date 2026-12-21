@@ -547,6 +547,7 @@ impl TrainerSupervisor {
         else {
             return;
         };
+        Self::reconcile_abandoned_cancels(&store, &records).await;
         records.retain(|r| {
             if deferred_snapshot.get(&r.id) == Some(&r.updated_at_unix_secs) {
                 return false;
@@ -554,7 +555,8 @@ impl TrainerSupervisor {
             r.phase == JobPhase::Preempted
                 || (matches!(r.phase, JobPhase::ExportingGguf | JobPhase::EvaluatingGate)
                     && !r.cancel_requested
-                    && !is_recorded_worker_live(r.worker_pgid, r.worker_start_marker.as_deref()))
+                    && !is_recorded_worker_live(r.worker_pgid, r.worker_start_marker.as_deref())
+                    && !is_recorded_worker_live(r.owner_pid, r.owner_start_marker.as_deref()))
         });
         records.sort_by(|a, b| {
             a.created_at_unix_secs
@@ -1518,20 +1520,21 @@ impl TrainerSupervisor {
                 return Err(SupervisorError::Job(err));
             }
         };
-        let id_for_reconcile = id.clone();
-        let store_for_reconcile = store.clone();
-        if let Ok(Ok(Some(reconciled))) = tokio::task::spawn_blocking(move || {
-            let existing = store_for_reconcile.load(&id_for_reconcile)?;
-            crate::post_train::try_reconcile_abandoned_post_train(&store_for_reconcile, &existing)
-        })
-        .await
-        {
+        if let Some(reconciled) = Self::reconcile_before_start(&store, id).await {
             self.clear_admitting().await;
+            if reconciled.phase == JobPhase::Cancelled {
+                return Err(SupervisorError::InvalidStartPhase {
+                    id: reconciled.id,
+                    phase: reconciled.phase,
+                });
+            }
             return Ok(reconciled);
         }
 
         let (claimed, prev_phase) = self.claim_startable_job(&store, id).await?;
         let claim_token = claimed.claim_token.clone();
+        self.register_owner_or_rollback(&store, &claimed.id, claim_token.as_deref(), prev_phase)
+            .await?;
 
         let (pid, child, worker_log) = match self.spawn_isolated_worker(&claimed).await {
             Ok(pair) => pair,
@@ -1603,6 +1606,118 @@ impl TrainerSupervisor {
         .await
     }
 
+    async fn reconcile_abandoned_cancels(store: &JobStore, records: &[JobRecord]) {
+        let abandoned_cancels: Vec<JobId> = records
+            .iter()
+            .filter(|r| {
+                r.phase.is_running()
+                    && r.cancel_requested
+                    && !is_recorded_worker_live(r.worker_pgid, r.worker_start_marker.as_deref())
+                    && !is_recorded_worker_live(r.owner_pid, r.owner_start_marker.as_deref())
+            })
+            .map(|r| r.id.clone())
+            .collect();
+        if abandoned_cancels.is_empty() {
+            return;
+        }
+        let store_for_cancel = store.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for jid in abandoned_cancels {
+                let _ = store_for_cancel.reconcile_abandoned_cancel_with_liveness(
+                    &jid,
+                    "reconciled interrupted cancellation after owner/worker exit".to_string(),
+                    is_recorded_worker_live,
+                );
+            }
+        })
+        .await;
+    }
+
+    async fn reconcile_before_start(store: &JobStore, id: &JobId) -> Option<JobRecord> {
+        let id_for_reconcile = id.clone();
+        let store_for_reconcile = store.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(cancelled) = store_for_reconcile.reconcile_abandoned_cancel_with_liveness(
+                &id_for_reconcile,
+                "reconciled interrupted cancellation after owner/worker exit".to_string(),
+                is_recorded_worker_live,
+            )? {
+                return Ok::<Option<JobRecord>, JobError>(Some(cancelled));
+            }
+            let existing = store_for_reconcile.load(&id_for_reconcile)?;
+            crate::post_train::try_reconcile_abandoned_post_train(&store_for_reconcile, &existing)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+    }
+
+    async fn register_owner_or_rollback(
+        &self,
+        store: &JobStore,
+        id: &JobId,
+        claim_token: Option<&str>,
+        prev_phase: JobPhase,
+    ) -> Result<(), SupervisorError> {
+        let Some(tok) = claim_token.map(str::to_string) else {
+            return Ok(());
+        };
+        let claim_token_owned = Some(tok.clone());
+        let store_for_owner = store.clone();
+        let id_for_owner = id.clone();
+        let owner_res = tokio::task::spawn_blocking(move || {
+            let owner_pid = std::process::id();
+            store_for_owner.register_owner_for_claim(
+                &id_for_owner,
+                &tok,
+                Some(owner_pid),
+                probe_worker_start_marker(owner_pid),
+            )
+        })
+        .await;
+        match owner_res {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(JobError::NotStartable { id: jid, phase })) => {
+                self.cleanup_failed_launch(
+                    id.clone(),
+                    claim_token_owned,
+                    prev_phase,
+                    None,
+                    format!("owner registration superseded by {phase}"),
+                )
+                .await;
+                Err(SupervisorError::InvalidStartPhase { id: jid, phase })
+            }
+            Ok(Err(err)) => {
+                self.cleanup_failed_launch(
+                    id.clone(),
+                    claim_token_owned,
+                    prev_phase,
+                    None,
+                    format!("owner registration failed: {err}"),
+                )
+                .await;
+                Err(SupervisorError::Job(err))
+            }
+            Err(join_err) => {
+                let err = JobError::Io {
+                    path: id.to_string(),
+                    source: std::io::Error::other(join_err.to_string()),
+                };
+                self.cleanup_failed_launch(
+                    id.clone(),
+                    claim_token_owned,
+                    prev_phase,
+                    None,
+                    format!("owner registration join failed: {err}"),
+                )
+                .await;
+                Err(SupervisorError::Job(err))
+            }
+        }
+    }
+
     async fn claim_startable_job(
         &self,
         store: &JobStore,
@@ -1611,22 +1726,11 @@ impl TrainerSupervisor {
         let id_for_claim = id.clone();
         let store_for_claim = store.clone();
         let claim_res = tokio::task::spawn_blocking(move || {
-            let (claimed, prev_phase) = store_for_claim.claim_for_run_with_liveness(
+            store_for_claim.claim_for_run_with_liveness(
                 &id_for_claim,
                 Some("claiming job for isolated worker launch".to_string()),
                 is_recorded_worker_live,
-            )?;
-            let owner_pid = std::process::id();
-            if let Some(tok) = claimed.claim_token.as_deref() {
-                let updated = store_for_claim.register_owner_for_claim(
-                    &id_for_claim,
-                    tok,
-                    Some(owner_pid),
-                    probe_worker_start_marker(owner_pid),
-                )?;
-                return Ok((updated, prev_phase));
-            }
-            Ok((claimed, prev_phase))
+            )
         })
         .await;
         match claim_res {

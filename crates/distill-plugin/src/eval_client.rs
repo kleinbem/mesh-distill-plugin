@@ -236,6 +236,7 @@ fn verify_candidate_on_models_endpoint(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(candidate_stem);
+    let mut filename_only_match: Option<String> = None;
     for entry in entries.iter().filter_map(Value::as_object) {
         let entry_id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
         let entry_sha = entry
@@ -264,13 +265,16 @@ fn verify_candidate_on_models_endpoint(
         } else if id_matches_digest {
             // Real `mesh-llm serve --gguf` embeds the full 64-hex SHA-256 directly in the model ID.
             return Ok(entry_id.to_string());
-        } else if id_matches_name {
-            return Err(EvalClientError::EndpointIdentityMismatch {
-                detail: format!(
-                    "{models_url} matched `{entry_id}` by filename only without digest proof (expected sha256 {expected_sha256}; use --promote-auto-serve or an endpoint exposing model_sha256 / local-gguf/sha256-<sha256>)"
-                ),
-            });
+        } else if id_matches_name && filename_only_match.is_none() {
+            filename_only_match = Some(entry_id.to_string());
         }
+    }
+    if let Some(entry_id) = filename_only_match {
+        return Err(EvalClientError::EndpointIdentityMismatch {
+            detail: format!(
+                "{models_url} matched `{entry_id}` by filename only without digest proof (expected sha256 {expected_sha256}; use --promote-auto-serve or an endpoint exposing model_sha256 / local-gguf/sha256-<sha256>)"
+            ),
+        });
     }
     Err(EvalClientError::EndpointIdentityMismatch {
         detail: format!(
@@ -829,5 +833,30 @@ mod tests {
             matches!(err, EvalClientError::HttpStatus { status: 502, ref body, .. } if body.contains("compute pp buffers")),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn verify_loaded_model_accepts_digest_entry_after_filename_alias() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gguf = dir.path().join("cand.gguf");
+        fs::write(&gguf, b"gguf-bytes").expect("write gguf");
+        let sha = distill_core::sha256_file(&gguf).expect("sha");
+        let expected_id = format!("local-gguf/sha256-{sha}");
+
+        let url = spawn_one_shot_http(
+            "200 OK",
+            json!({
+                "object": "list",
+                "data": [
+                    {"id": "cand", "object": "model"},
+                    {"id": expected_id, "object": "model"}
+                ]
+            })
+            .to_string(),
+        );
+        let agent = ureq::Agent::new_with_defaults();
+        let resolved = verify_candidate_on_models_endpoint(&agent, &url, None, "cand", &gguf, &sha)
+            .expect("digest-verified entry after filename alias must succeed");
+        assert_eq!(resolved, expected_id);
     }
 }

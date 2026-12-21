@@ -90,7 +90,8 @@ mesh-distill job plan \
   --base-model Qwen/Qwen3-4B \
   --train-sft data/prepared/train_sft.jsonl \
   --train-dpo data/prepared/train_dpo.jsonl \
-  --output-dir artifacts/v41
+  --output-dir artifacts/v41 \
+  --export-gguf
 mesh-distill job run <job-id>
 
 # 5. Evaluate Base vs. Tuned through real mesh-llm serve & enforce Go/No-Go promotion

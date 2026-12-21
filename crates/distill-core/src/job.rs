@@ -1032,6 +1032,48 @@ impl JobStore {
         Ok(Some(record))
     }
 
+    /// Finalize an abandoned running record whose cancellation was requested (`cancel_requested == true`)
+    /// once both its recorded worker process group and owning supervisor process are dead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError`] if loading or persisting fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
+    pub fn reconcile_abandoned_cancel_with_liveness<F>(
+        &self,
+        id: &JobId,
+        detail: String,
+        mut is_process_live: F,
+    ) -> Result<Option<JobRecord>, JobError>
+    where
+        F: FnMut(Option<u32>, Option<&str>) -> bool,
+    {
+        let _locks = self.acquire_locks()?;
+        let mut record = self.load(id)?;
+        if !record.phase.is_running()
+            || !record.cancel_requested
+            || is_process_live(record.worker_pgid, record.worker_start_marker.as_deref())
+            || is_process_live(record.owner_pid, record.owner_start_marker.as_deref())
+        {
+            return Ok(None);
+        }
+        record.worker_pgid = None;
+        record.worker_start_marker = None;
+        record.owner_pid = None;
+        record.owner_start_marker = None;
+        record.claim_token = None;
+        record.claim_previous_phase = None;
+        record.cancel_requested = false;
+        record.phase = JobPhase::Cancelled;
+        record.updated_at_unix_secs = now_unix_secs();
+        record.last_detail = Some(detail);
+        self.write_record_atomic(&record)?;
+        Ok(Some(record))
+    }
+
     /// Exclusively claim a `Planned` or `Preempted` job across processes and persist `RunningSft`
     /// before launching its isolated worker. Returns `(updated_record, previous_phase)`.
     ///

@@ -4,6 +4,7 @@ mod exec;
 mod gate;
 mod open_traffic;
 mod rubric;
+mod shell_readonly;
 
 pub use exec::{canonical_equal, grade_exec_task};
 pub use gate::{

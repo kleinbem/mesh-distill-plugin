@@ -676,6 +676,12 @@ fn register_compare_op(router: &mut OperationRouter) {
                     .map_err(|e| PluginError::invalid_params(format!("parse base: {e}")))?;
                 let tuned: EvalReport = serde_json::from_str(&tuned_raw)
                     .map_err(|e| PluginError::invalid_params(format!("parse tuned: {e}")))?;
+                validate_report_summary(&base).map_err(|reason| {
+                    PluginError::invalid_params(format!("invalid base report summary: {reason}"))
+                })?;
+                validate_report_summary(&tuned).map_err(|reason| {
+                    PluginError::invalid_params(format!("invalid tuned report summary: {reason}"))
+                })?;
                 validate_matched_cohort(&base, &tuned).map_err(|reason| {
                     PluginError::invalid_params(format!("cohort mismatch: {reason}"))
                 })?;

@@ -1680,6 +1680,8 @@ class ExecutionVerifiedV2Tests(unittest.TestCase):
                 strip_thinking(f"<think>scratch</think>\n{sql_with_think}"),
                 sql_with_think,
             )
+            deep_brackets = "[" * 1200
+            self.assertEqual(strip_thinking(deep_brackets), deep_brackets)
             u2028_tasks = root / "u2028_tasks.jsonl"
             u2028_tasks.write_text(
                 json.dumps(
