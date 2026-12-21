@@ -737,6 +737,29 @@ fn live_progress_updates_advance_dpo_and_ignore_stale_claims() {
     assert_eq!(dpo_upd.phase, JobPhase::RunningDpo);
     assert_eq!(dpo_upd.progress.as_ref().unwrap().stage, "dpo");
 
+    let _ = store
+        .transition_for_claim(&planned.id, Some(tok), JobPhase::ExportingGguf, None)
+        .unwrap();
+    // Training-phase progress writes cannot overwrite post-training phases.
+    assert!(
+        store
+            .update_progress_for_claim_in_phases(
+                &planned.id,
+                tok,
+                &[JobPhase::RunningSft, JobPhase::RunningDpo],
+                distill_core::JobProgress {
+                    stage: "fuse".to_string(),
+                    completed: Some(1),
+                    total: Some(1),
+                    loss: None,
+                    message: None,
+                    updated_at_unix_secs: 0,
+                },
+            )
+            .unwrap()
+            .is_none()
+    );
+
     assert!(
         store
             .update_progress_for_claim(

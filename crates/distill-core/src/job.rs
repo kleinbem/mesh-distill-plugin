@@ -1315,11 +1315,43 @@ impl JobStore {
         &self,
         id: &JobId,
         claim_token: &str,
+        progress: JobProgress,
+    ) -> Result<Option<JobRecord>, JobError> {
+        self.update_progress_for_claim_in_phases(
+            id,
+            claim_token,
+            &[
+                JobPhase::RunningSft,
+                JobPhase::RunningDpo,
+                JobPhase::ExportingGguf,
+                JobPhase::EvaluatingGate,
+            ],
+            progress,
+        )
+    }
+
+    /// Persist structured live substage progress only when the job is currently in one of
+    /// `allowed_phases` under `claim_token`, preventing late worker stdout progress from
+    /// overwriting post-training (`ExportingGguf`/`EvaluatingGate`) progress.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError`] if loading or persisting fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
+    pub fn update_progress_for_claim_in_phases(
+        &self,
+        id: &JobId,
+        claim_token: &str,
+        allowed_phases: &[JobPhase],
         mut progress: JobProgress,
     ) -> Result<Option<JobRecord>, JobError> {
         let _locks = self.acquire_locks()?;
         let mut record = self.load(id)?;
         if !record.phase.is_running()
+            || !allowed_phases.contains(&record.phase)
             || record.cancel_requested
             || record.claim_token.as_deref() != Some(claim_token)
         {

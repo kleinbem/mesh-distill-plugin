@@ -559,16 +559,33 @@ impl TrainerSupervisor {
                 if n == 0 {
                     break;
                 }
-                // If a line exceeded 8 KiB without newline, drain until the next newline or EOF.
+                // If a line exceeded 8 KiB without newline, drain in constant memory until newline or EOF.
                 if !buf.ends_with(b"\n") {
-                    let mut discard = Vec::new();
-                    let _ = reader.read_until(b'\n', &mut discard).await;
+                    loop {
+                        let Ok(chunk) = reader.fill_buf().await else {
+                            return;
+                        };
+                        if chunk.is_empty() {
+                            return;
+                        }
+                        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                            reader.consume(pos + 1);
+                            break;
+                        }
+                        let len = chunk.len();
+                        reader.consume(len);
+                    }
                 }
                 let line = String::from_utf8_lossy(&buf);
                 let Some(progress) = parse_worker_progress_line(&line) else {
                     continue;
                 };
-                let phase = if progress.stage.eq_ignore_ascii_case("dpo") {
+                let was_dpo = sup.active_progress.read().ok().and_then(|slot| {
+                    slot.as_ref()
+                        .filter(|s| s.job_id == job_id)
+                        .map(|s| s.phase)
+                }) == Some(JobPhase::RunningDpo);
+                let phase = if was_dpo || progress.stage.eq_ignore_ascii_case("dpo") {
                     JobPhase::RunningDpo
                 } else {
                     JobPhase::RunningSft
@@ -588,7 +605,12 @@ impl TrainerSupervisor {
                         let id_copy = job_id.clone();
                         let prog_copy = progress;
                         let _ = tokio::task::spawn_blocking(move || {
-                            store.update_progress_for_claim(&id_copy, &tok, prog_copy)
+                            store.update_progress_for_claim_in_phases(
+                                &id_copy,
+                                &tok,
+                                &[JobPhase::RunningSft, JobPhase::RunningDpo],
+                                prog_copy,
+                            )
                         })
                         .await;
                     }

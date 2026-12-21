@@ -510,14 +510,33 @@ fn spawn_ephemeral_eval_server(
     stop_flag: &Arc<AtomicBool>,
     preempt_flag: &Arc<AtomicBool>,
 ) -> Result<(EphemeralEvalServerGuard, String, String), PostTrainOutcome> {
+    if preempt_flag.load(Ordering::Relaxed) {
+        return Err(PostTrainOutcome::Preempted {
+            detail: "preempted ephemeral GGUF evaluation server for incoming local inference"
+                .to_string(),
+        });
+    }
+    if stop_flag.load(Ordering::Relaxed) {
+        return Err(PostTrainOutcome::Superseded);
+    }
     let canon_gguf = fs::canonicalize(gguf_path).map_err(|err| PostTrainOutcome::Failed {
         detail: format!(
             "failed canonicalizing candidate GGUF {}: {err}",
             gguf_path.display()
         ),
     })?;
-    check_auto_serve_memory_budget(&canon_gguf, ctx_size)
-        .map_err(|detail| PostTrainOutcome::Failed { detail })?;
+    if let Err(detail) = check_auto_serve_memory_budget(&canon_gguf, ctx_size) {
+        if preempt_flag.load(Ordering::Relaxed) {
+            return Err(PostTrainOutcome::Preempted {
+                detail: "preempted ephemeral GGUF evaluation server for incoming local inference"
+                    .to_string(),
+            });
+        }
+        if stop_flag.load(Ordering::Relaxed) {
+            return Err(PostTrainOutcome::Superseded);
+        }
+        return Err(PostTrainOutcome::Failed { detail });
+    }
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|err| PostTrainOutcome::Failed {
         detail: format!("failed binding ephemeral eval port: {err}"),
     })?;

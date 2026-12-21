@@ -482,7 +482,9 @@ pub fn probe_memory_availability() -> (Option<u64>, bool) {
     if std::env::consts::OS == "macos" && std::env::consts::ARCH == "aarch64" {
         return (None, true);
     }
-    (mem_available_mib, false)
+    // Keep discrete GPU availability unknown when `nvidia-smi` is absent or fails rather than
+    // reporting host `MemAvailable` as GPU VRAM.
+    (None, false)
 }
 
 const MIN_REAL_GGUF_BYTES: u64 = 16 * 1024 * 1024;
