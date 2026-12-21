@@ -663,8 +663,7 @@ fn map_live_eval_error(
     } else {
         let log_hint = server_log
             .and_then(|p| read_worker_error_tail(p, 0).map(|tail| (p, tail)))
-            .map(|(p, tail)| format!(" (server log {}: {tail})", p.display()))
-            .unwrap_or_default();
+            .map_or_default(|(p, tail)| format!(" (server log {}: {tail})", p.display()));
         PostTrainOutcome::Failed {
             detail: format!("live endpoint evaluation failed: {err}{log_hint}"),
         }
