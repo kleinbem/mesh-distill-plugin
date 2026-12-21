@@ -310,8 +310,7 @@ pub fn assemble_and_write_bundle_manifest(
     let trainer_versions = if worker_metrics.trainer_versions.is_empty() {
         existing
             .as_ref()
-            .map(|m| m.trainer_versions.clone())
-            .unwrap_or_default()
+            .map_or_default(|m| m.trainer_versions.clone())
     } else {
         worker_metrics.trainer_versions
     };
