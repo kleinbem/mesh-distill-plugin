@@ -120,18 +120,41 @@ pub struct JobLogsSnapshot {
     pub eval_server_log_tail: Vec<String>,
 }
 
-fn read_regular_log_tail_lines(path: &Path, max_lines: usize) -> Option<Vec<String>> {
+fn open_regular_log_readonly(path: &Path) -> Option<(File, u64)> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.file_type().is_file() {
+        return None;
+    }
+    Some((file, opened_meta.len()))
+}
+
+fn read_regular_log_tail_lines(path: &Path, max_lines: usize) -> Option<Vec<String>> {
+    let (mut file, len) = open_regular_log_readonly(path)?;
     let read_from = len.saturating_sub(MAX_TAIL_READ_BYTES);
     file.seek(SeekFrom::Start(read_from)).ok()?;
     let mut buf = Vec::new();
     file.take(MAX_TAIL_READ_BYTES).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
+    // If we seeked into the middle of a large log, discard the leading partial line/UTF-8 fragment.
+    let slice = if read_from > 0 {
+        buf.iter()
+            .position(|&b| b == b'\n')
+            .map_or(&buf[..], |nl| &buf[nl + 1..])
+    } else {
+        &buf[..]
+    };
+    let text = String::from_utf8_lossy(slice);
     let mut lines: Vec<String> = text
         .lines()
         .rev()
@@ -153,19 +176,23 @@ fn read_regular_log_tail_lines(path: &Path, max_lines: usize) -> Option<Vec<Stri
 pub fn read_job_logs(output_dir: &Path, job_id: &JobId, max_lines: usize) -> JobLogsSnapshot {
     let clamped = max_lines.clamp(1, 500);
     let worker_path = output_dir.join("worker.log");
-    let eval_path = output_dir
-        .join("export")
-        .join(format!("eval-server-{job_id}.log"));
+    let export_dir = output_dir.join("export");
+    let export_dir_safe = fs::symlink_metadata(&export_dir)
+        .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink());
+    let eval_path = export_dir.join(format!("eval-server-{job_id}.log"));
     let (worker_log_path, worker_log_tail) =
         match read_regular_log_tail_lines(&worker_path, clamped) {
             Some(lines) => (Some(worker_path), lines),
             None => (None, Vec::new()),
         };
-    let (eval_server_log_path, eval_server_log_tail) =
+    let (eval_server_log_path, eval_server_log_tail) = if export_dir_safe {
         match read_regular_log_tail_lines(&eval_path, clamped) {
             Some(lines) => (Some(eval_path), lines),
             None => (None, Vec::new()),
-        };
+        }
+    } else {
+        (None, Vec::new())
+    };
     JobLogsSnapshot {
         job_id: job_id.to_string(),
         worker_log_path,
@@ -178,8 +205,7 @@ pub fn read_job_logs(output_dir: &Path, job_id: &JobId, max_lines: usize) -> Job
 /// Read the last meaningful non-empty line written to `log_path` after `start_offset`.
 #[must_use]
 pub fn read_worker_error_tail(log_path: &Path, start_offset: u64) -> Option<String> {
-    let mut file = File::open(log_path).ok()?;
-    let len = file.metadata().ok()?.len();
+    let (mut file, len) = open_regular_log_readonly(log_path)?;
     if len <= start_offset {
         return None;
     }

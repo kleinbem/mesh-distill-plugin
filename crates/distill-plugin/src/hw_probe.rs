@@ -269,10 +269,10 @@ fn read_channel_mw(dir: &Path, ch: u8) -> Option<u64> {
 
 fn parse_thermal_millidegrees(raw: &str) -> Option<u32> {
     let val = raw.trim().parse::<i64>().ok()?;
-    let celsius = if val >= 1_000 { val / 1_000 } else { val };
-    (0..=150)
-        .contains(&celsius)
-        .then(|| u32::try_from(celsius).unwrap_or(0))
+    if !(0..=150_000).contains(&val) {
+        return None;
+    }
+    u32::try_from(val / 1_000).ok()
 }
 
 fn probe_linux_thermal_zones_max_celsius() -> Option<u32> {
@@ -284,7 +284,19 @@ fn probe_linux_thermal_zones_max_celsius() -> Option<u32> {
         if !name.to_string_lossy().starts_with("thermal_zone") {
             continue;
         }
-        if let Ok(raw) = fs::read_to_string(entry.path().join("temp"))
+        let zone_dir = entry.path();
+        if fs::read_to_string(zone_dir.join("mode"))
+            .is_ok_and(|m| m.trim().eq_ignore_ascii_case("disabled"))
+        {
+            continue;
+        }
+        // Jetson L4T exposes a virtual `PMIC-Die` zone reporting a constant 100000 mC (100 C).
+        if fs::read_to_string(zone_dir.join("type"))
+            .is_ok_and(|t| t.trim().eq_ignore_ascii_case("PMIC-Die"))
+        {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(zone_dir.join("temp"))
             && let Some(c) = parse_thermal_millidegrees(&raw)
         {
             best = Some(best.map_or(c, |prev| prev.max(c)));
@@ -756,9 +768,10 @@ mod tests {
     }
 
     #[test]
-    fn thermal_millidegrees_parser_handles_millidegrees_degrees_and_bounds() {
+    fn thermal_millidegrees_parser_handles_millidegrees_and_bounds() {
         assert_eq!(parse_thermal_millidegrees("48500\n"), Some(48));
-        assert_eq!(parse_thermal_millidegrees("62"), Some(62));
+        assert_eq!(parse_thermal_millidegrees("62"), Some(0));
+        assert_eq!(parse_thermal_millidegrees("0"), Some(0));
         assert_eq!(parse_thermal_millidegrees("-1000"), None);
         assert_eq!(parse_thermal_millidegrees("250000"), None);
         assert_eq!(parse_thermal_millidegrees("not-a-number"), None);

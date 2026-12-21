@@ -73,7 +73,7 @@ static SECRET_RULES: LazyLock<Vec<SecretRule>> = LazyLock::new(|| {
             "[REDACTED_PRIVATE_KEY]",
         ),
         (
-            r"(?i)\b(authorization\s*:\s*(?:bearer|basic)\s+)([A-Za-z0-9._~+/=-]{12,})",
+            r#"(?i)\b(authorization["']?\s*:\s*["']?(?:bearer|basic)\s+)([A-Za-z0-9._~+/=-]{12,})"#,
             "${1}[REDACTED_SECRET]",
         ),
         (
@@ -85,7 +85,7 @@ static SECRET_RULES: LazyLock<Vec<SecretRule>> = LazyLock::new(|| {
             "[REDACTED_SECRET]",
         ),
         (
-            r#"(?i)\b((?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd)\s*[:=]\s*["']?)([A-Za-z0-9_./+=-]{12,})(["']?)"#,
+            r#"(?i)\b((?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd)["']?\s*[:=]\s*["']?)([A-Za-z0-9_./+=-]{12,})(["']?)"#,
             "${1}[REDACTED_SECRET]${3}",
         ),
     ];
@@ -202,7 +202,18 @@ pub struct CapturePruneSummary {
     pub dry_run: bool,
 }
 
-fn reject_symlink(path: &Path) -> Result<(), CapturePrepError> {
+fn value_has_secrets(val: &Value, check_emails: bool) -> bool {
+    match val {
+        Value::String(s) => text_has_secrets(s, check_emails),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| value_has_secrets(item, check_emails)),
+        Value::Object(map) => map.values().any(|v| value_has_secrets(v, check_emails)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn open_regular_file_readonly(path: &Path) -> Result<(File, fs::Metadata), CapturePrepError> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
@@ -214,7 +225,63 @@ fn reject_symlink(path: &Path) -> Result<(), CapturePrepError> {
             ),
         });
     }
-    Ok(())
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = open_opts
+        .open(path)
+        .map_err(|source| CapturePrepError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+    let meta = file.metadata().map_err(|source| CapturePrepError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(CapturePrepError::Io {
+            path: path.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing non-regular capture file",
+            ),
+        });
+    }
+    Ok((file, meta))
+}
+
+fn lock_capture_sidecar(path: &Path) -> Result<File, CapturePrepError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path.file_name().map_or_else(
+        || "capture".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let lock_path = parent.join(format!(".{fname}.lock"));
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock_file = opts
+        .open(&lock_path)
+        .map_err(|source| CapturePrepError::Io {
+            path: lock_path.display().to_string(),
+            source,
+        })?;
+    lock_file.lock().map_err(|source| CapturePrepError::Io {
+        path: lock_path.display().to_string(),
+        source,
+    })?;
+    Ok(lock_file)
 }
 
 fn extract_ts_unix_secs(val: &Value) -> Option<u64> {
@@ -248,15 +315,7 @@ pub fn inspect_capture_file(
     check_emails: bool,
 ) -> Result<CaptureInspection, CapturePrepError> {
     let path = path.as_ref();
-    reject_symlink(path)?;
-    let meta = fs::metadata(path).map_err(|source| CapturePrepError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-    let file = File::open(path).map_err(|source| CapturePrepError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
+    let (file, meta) = open_regular_file_readonly(path)?;
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
     let mut summary = CaptureInspection {
@@ -308,7 +367,7 @@ pub fn inspect_capture_file(
                 summary.multi_draft_turns += 1;
             }
         }
-        if text_has_secrets(line, check_emails) {
+        if value_has_secrets(&val, check_emails) || text_has_secrets(line, check_emails) {
             summary.turns_with_secrets += 1;
         }
         if let Some(ts) = extract_ts_unix_secs(&val) {
@@ -382,36 +441,21 @@ pub fn prune_capture_file(
     dry_run: bool,
 ) -> Result<CapturePruneSummary, CapturePrepError> {
     let path = path.as_ref();
-    reject_symlink(path)?;
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let cutoff = max_age_days.map(|days| now_secs.saturating_sub(days.saturating_mul(86_400)));
 
-    let mut open_opts = OpenOptions::new();
-    open_opts.read(true);
-    if !dry_run {
-        open_opts.write(true);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = open_opts
-        .open(path)
-        .map_err(|source| CapturePrepError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-    if !dry_run {
-        file.lock().map_err(|source| CapturePrepError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-    }
+    // Serialize concurrent writers with a dedicated never-unlinked sidecar lock so Unix flock
+    // stays bound to one inode across rename and Windows can replace `path` after closing it.
+    let _sidecar_lock = if dry_run {
+        None
+    } else {
+        Some(lock_capture_sidecar(path)?)
+    };
 
-    let mut reader = BufReader::new(&file);
+    let (file, _meta) = open_regular_file_readonly(path)?;
+    let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
     let mut kept_bytes = Vec::new();
     let mut summary = CapturePruneSummary {
@@ -436,10 +480,16 @@ pub fn prune_capture_file(
         }
         let Ok(raw) = std::str::from_utf8(&buf) else {
             summary.lines_before += 1;
+            if drop_secrets && text_has_secrets(&String::from_utf8_lossy(&buf), check_emails) {
+                summary.lines_removed_secrets += 1;
+                continue;
+            }
             summary.lines_kept += 1;
-            kept_bytes.extend_from_slice(&buf);
-            if !buf.ends_with(b"\n") {
-                kept_bytes.push(b'\n');
+            if !dry_run {
+                kept_bytes.extend_from_slice(&buf);
+                if !buf.ends_with(b"\n") {
+                    kept_bytes.push(b'\n');
+                }
             }
             continue;
         };
@@ -448,22 +498,33 @@ pub fn prune_capture_file(
             continue;
         }
         summary.lines_before += 1;
+        let parsed = serde_json::from_str::<Value>(line).ok();
         if let Some(min_ts) = cutoff
-            && let Ok(val) = serde_json::from_str::<Value>(line)
-            && let Some(ts) = extract_ts_unix_secs(&val)
+            && let Some(val) = parsed.as_ref()
+            && let Some(ts) = extract_ts_unix_secs(val)
             && ts < min_ts
         {
             summary.lines_removed_age += 1;
             continue;
         }
-        if drop_secrets && text_has_secrets(line, check_emails) {
+        if drop_secrets
+            && (parsed
+                .as_ref()
+                .is_some_and(|v| value_has_secrets(v, check_emails))
+                || text_has_secrets(line, check_emails))
+        {
             summary.lines_removed_secrets += 1;
             continue;
         }
         summary.lines_kept += 1;
-        kept_bytes.extend_from_slice(line.as_bytes());
-        kept_bytes.push(b'\n');
+        if !dry_run {
+            kept_bytes.extend_from_slice(line.as_bytes());
+            kept_bytes.push(b'\n');
+        }
     }
+
+    // Close the source handle before atomic rename (required on Windows).
+    drop(reader);
 
     if !dry_run && (summary.lines_removed_age > 0 || summary.lines_removed_secrets > 0) {
         write_private_atomic(path, &kept_bytes)?;
@@ -478,13 +539,16 @@ mod tests {
     #[test]
     fn redacts_high_confidence_secrets_without_false_positives_on_benchmarks() {
         let sample = "Authorization: Bearer sk-live-1234567890abcdefghij\n\
+                      {\"Authorization\": \"Bearer abcdef1234567890\", \"api_key\": \"jsonsecretvalue98765\"}\n\
                       ghp_abcdefghijklmnopqrstuvwxyz123456\n\
                       AKIAIOSFODNN7EXAMPLE\n\
                       api_key=\"supersecretvalue987654\"\n\
                       -----BEGIN PRIVATE KEY-----\nMIIEvQIBADAN\n-----END PRIVATE KEY-----";
         let (scrubbed, hits) = redact_text(sample, false);
-        assert!(hits >= 5, "expected >= 5 redactions, got {hits}");
+        assert!(hits >= 7, "expected >= 7 redactions, got {hits}");
         assert!(!scrubbed.contains("sk-live-1234567890"));
+        assert!(!scrubbed.contains("abcdef1234567890"));
+        assert!(!scrubbed.contains("jsonsecretvalue98765"));
         assert!(!scrubbed.contains("ghp_abcdef"));
         assert!(!scrubbed.contains("AKIAIOSFODNN7EXAMPLE"));
         assert!(!scrubbed.contains("supersecretvalue987654"));
@@ -519,25 +583,28 @@ mod tests {
                 r#"{{"ts":{now},"synthesized":true,"drafts":[{{"a":1}},{{"a":2}}],"messages":[{{"role":"user","content":"token ghp_abcdefghijklmnopqrstuvwxyz123456"}}],"final":{{"content":"ok"}}}}"#
             ),
             format!(
+                r#"{{"ts":{now},"synthesized":true,"drafts":[{{"a":1}},{{"a":2}}],"messages":[{{"role":"user","content":"api_key=\"supersecretvalue987654\""}}],"final":{{"content":"ok"}}}}"#
+            ),
+            format!(
                 r#"{{"ts":{now},"synthesized":true,"drafts":[{{"a":1}},{{"a":2}}],"messages":[{{"role":"user","content":"clean"}}],"final":{{"content":"ok"}}}}"#
             ),
         ];
         fs::write(&cap, format!("{}\n", lines.join("\n"))).expect("write capture");
 
         let insp = inspect_capture_file(&cap, false).expect("inspect");
-        assert_eq!(insp.total_lines, 3);
-        assert_eq!(insp.synthesized_turns, 3);
-        assert_eq!(insp.multi_draft_turns, 3);
-        assert_eq!(insp.turns_with_secrets, 1);
+        assert_eq!(insp.total_lines, 4);
+        assert_eq!(insp.synthesized_turns, 4);
+        assert_eq!(insp.multi_draft_turns, 4);
+        assert_eq!(insp.turns_with_secrets, 2);
         assert_eq!(insp.oldest_ts_unix_secs, Some(old_ts));
 
         let dry = prune_capture_file(&cap, Some(30), true, false, true).expect("dry prune");
-        assert_eq!(dry.lines_before, 3);
+        assert_eq!(dry.lines_before, 4);
         assert_eq!(dry.lines_removed_age, 1);
-        assert_eq!(dry.lines_removed_secrets, 1);
+        assert_eq!(dry.lines_removed_secrets, 2);
         assert_eq!(dry.lines_kept, 1);
         // Dry run leaves file untouched.
-        assert_eq!(inspect_capture_file(&cap, false).unwrap().total_lines, 3);
+        assert_eq!(inspect_capture_file(&cap, false).unwrap().total_lines, 4);
 
         let real = prune_capture_file(&cap, Some(30), true, false, false).expect("real prune");
         assert_eq!(real.lines_kept, 1);

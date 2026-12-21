@@ -705,14 +705,14 @@ fn run_standalone_job(
             policy,
         );
         sup.set_mesh_llm_bin(plugin_args.mesh_llm.clone());
+        if plugin_args.max_temp_celsius.is_some() {
+            sup.set_max_temp_celsius(plugin_args.max_temp_celsius).await;
+        }
         if plugin_args.auto_resume_idle_secs > 0 {
             sup.set_auto_resume_cooldown(Some(Duration::from_secs(
                 plugin_args.auto_resume_idle_secs,
             )))
             .await;
-        }
-        if plugin_args.max_temp_celsius.is_some() {
-            sup.set_max_temp_celsius(plugin_args.max_temp_celsius).await;
         }
         let _ = sup.start_job(&id).await?;
         let sup_for_settle = sup.clone();

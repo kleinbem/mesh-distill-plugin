@@ -525,8 +525,12 @@ async fn resubscribe_observation(
 const STATUS_FRESH_FOR: Duration = Duration::from_secs(60);
 const STATUS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const STATUS_MIN_PUBLISH_GAP: Duration = Duration::from_millis(1_200);
+const TEMP_PROBE_TTL: Duration = Duration::from_secs(15);
 
-fn collect_status_telemetry(supervisor: &TrainerSupervisor) -> (Value, Option<Value>, Option<u32>) {
+fn collect_status_telemetry(
+    supervisor: &TrainerSupervisor,
+    probe_temp: bool,
+) -> (Value, Option<Value>, Option<u32>) {
     let mut counts = json!({
         "planned": 0_usize,
         "running": 0_usize,
@@ -585,7 +589,7 @@ fn collect_status_telemetry(supervisor: &TrainerSupervisor) -> (Value, Option<Va
                 "rollback_available": s.rollback_available,
             })
         });
-    let temp_c = probe_max_temp_celsius();
+    let temp_c = probe_temp.then(probe_max_temp_celsius).flatten();
     (counts, slot_summary, temp_c)
 }
 
@@ -597,6 +601,7 @@ fn spawn_status_publisher(
     tokio::spawn(async move {
         let notify = supervisor.status_notifier();
         let mut last_publish: Option<Instant> = None;
+        let mut cached_temp: Option<(Instant, Option<u32>)> = None;
         loop {
             if *stop_rx.borrow() {
                 let _ = context.withdraw_status().await;
@@ -622,11 +627,26 @@ fn spawn_status_publisher(
             notified.as_mut().enable();
 
             let st = supervisor.status().await;
+            let should_probe_temp =
+                cached_temp.is_none_or(|(at, _)| at.elapsed() >= TEMP_PROBE_TTL);
             let sup_for_snap = supervisor.clone();
-            let (job_counts, promoted_slot, board_temp_celsius) =
-                tokio::task::spawn_blocking(move || collect_status_telemetry(&sup_for_snap))
-                    .await
-                    .unwrap_or_else(|_| (json!({}), None, None));
+            let telemetry_fut = tokio::task::spawn_blocking(move || {
+                collect_status_telemetry(&sup_for_snap, should_probe_temp)
+            });
+            let (job_counts, promoted_slot, probed_temp) = tokio::select! {
+                biased;
+                () = wait_for_latched_stop(&mut stop_rx) => {
+                    let _ = context.withdraw_status().await;
+                    return;
+                }
+                res = telemetry_fut => res.unwrap_or_else(|_| (json!({}), None, None)),
+            };
+            let board_temp_celsius = if should_probe_temp {
+                cached_temp = Some((Instant::now(), probed_temp));
+                probed_temp
+            } else {
+                cached_temp.and_then(|(_, t)| t)
+            };
             let payload = json!({
                 "version": VERSION,
                 "observation_state": st.observation_state,
@@ -1372,13 +1392,13 @@ pub async fn run_mesh_plugin(args: PluginArgs) -> Result<()> {
         policy,
     );
     supervisor.set_mesh_llm_bin(args.mesh_llm.clone());
+    if args.max_temp_celsius.is_some() {
+        supervisor.set_max_temp_celsius(args.max_temp_celsius).await;
+    }
     if args.auto_resume_idle_secs > 0 {
         supervisor
             .set_auto_resume_cooldown(Some(Duration::from_secs(args.auto_resume_idle_secs)))
             .await;
-    }
-    if args.max_temp_celsius.is_some() {
-        supervisor.set_max_temp_celsius(args.max_temp_celsius).await;
     }
     let obs_handle = ObservationHandle::default();
     let plugin = build_plugin(&args, supervisor.clone(), &obs_handle);

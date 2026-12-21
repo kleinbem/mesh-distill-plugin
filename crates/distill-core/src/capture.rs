@@ -486,6 +486,7 @@ struct PrepAccumulator {
     kept_sft: Vec<PreparedSftRow>,
     kept_meta: Vec<PreparedProvenanceRow>,
     kept_dpo: Vec<Option<PreparedDpoRow>>,
+    kept_redacted: Vec<bool>,
 }
 
 impl PrepAccumulator {
@@ -495,6 +496,7 @@ impl PrepAccumulator {
             kept_sft: Vec::new(),
             kept_meta: Vec::new(),
             kept_dpo: Vec::new(),
+            kept_redacted: Vec::new(),
         }
     }
 
@@ -507,6 +509,7 @@ impl PrepAccumulator {
         options: &PrepareOptions,
         stats: &mut PrepareStats,
     ) {
+        let mut was_redacted = false;
         match options.secret_policy {
             SecretPolicy::Off => {}
             SecretPolicy::Drop => {
@@ -537,9 +540,10 @@ impl PrepAccumulator {
                         hits += r_hits;
                     }
                 }
-                if hits > 0 {
-                    stats.redacted_turns += 1;
+                if dpo_pair.as_ref().is_some_and(|d| d.chosen == d.rejected) {
+                    dpo_pair = None;
                 }
+                was_redacted = hits > 0;
             }
         }
         if let Some(&prev_idx) = self.seen_index.get(&norm) {
@@ -552,6 +556,7 @@ impl PrepAccumulator {
                 self.kept_sft[prev_idx] = new_sft;
                 self.kept_meta[prev_idx] = new_meta;
                 self.kept_dpo[prev_idx] = dpo_pair;
+                self.kept_redacted[prev_idx] = was_redacted;
             }
             return;
         }
@@ -560,6 +565,7 @@ impl PrepAccumulator {
         self.kept_sft.push(new_sft);
         self.kept_meta.push(new_meta);
         self.kept_dpo.push(dpo_pair);
+        self.kept_redacted.push(was_redacted);
     }
 
     fn ingest_record<F>(
@@ -796,6 +802,7 @@ where
 
     let dpo_rows: Vec<PreparedDpoRow> = acc.kept_dpo.into_iter().flatten().collect();
     stats.kept_examples = acc.kept_meta.len();
+    stats.redacted_turns = acc.kept_redacted.iter().filter(|&&r| r).count();
     stats.kept_replay = acc
         .kept_meta
         .iter()
@@ -1293,6 +1300,7 @@ where
 
     let dpo_rows: Vec<PreparedDpoRow> = acc.kept_dpo.into_iter().flatten().collect();
     stats.kept_examples = acc.kept_meta.len();
+    stats.redacted_turns = acc.kept_redacted.iter().filter(|&&r| r).count();
     stats.kept_refined = acc.kept_meta.iter().filter(|m| m.refined).count();
     stats.kept_multi_draft = acc.kept_meta.iter().filter(|m| m.num_drafts >= 2).count();
     stats.kept_recovered_drafts = acc

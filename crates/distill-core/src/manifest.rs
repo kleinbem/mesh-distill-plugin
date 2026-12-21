@@ -19,6 +19,24 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Compute lowercase hex SHA-256 by streaming from an arbitrary reader.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if reading from `reader` fails.
+pub fn sha256_reader<R: Read>(reader: &mut R) -> Result<String, std::io::Error> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 16 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// Compute lowercase hex SHA-256 of a file on disk without loading it entirely into RAM.
 ///
 /// # Errors
@@ -26,16 +44,7 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
 /// Returns [`std::io::Error`] if the file cannot be opened or read.
 pub fn sha256_file(path: impl AsRef<Path>) -> Result<String, std::io::Error> {
     let mut file = File::open(path.as_ref())?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0_u8; 16 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+    sha256_reader(&mut file)
 }
 
 /// Compute relative path -> SHA-256 map for every regular file under `root`.

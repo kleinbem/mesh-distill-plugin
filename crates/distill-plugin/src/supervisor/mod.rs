@@ -444,6 +444,19 @@ impl TrainerSupervisor {
             }
         };
 
+        let new_max_temp = match parsed.max_temp_celsius {
+            Some(0) => Some(None),
+            Some(c) if (40..=110).contains(&c) => Some(Some(c)),
+            Some(bad) => {
+                return Err(format!(
+                    "plugin setting `max_temp_celsius` must be 0 (disabled) or in 40..=110 (got {bad})"
+                ));
+            }
+            None => None,
+        };
+        let new_python = parse_nonempty_path(parsed.worker_python, "worker_python")?;
+        let new_script = parse_nonempty_path(parsed.worker_script, "worker_script")?;
+
         let new_store = if let Some(dir) = dir_to_open {
             let opened = tokio::task::spawn_blocking(move || JobStore::open(&dir))
                 .await
@@ -453,9 +466,6 @@ impl TrainerSupervisor {
         } else {
             None
         };
-
-        let new_python = parse_nonempty_path(parsed.worker_python, "worker_python")?;
-        let new_script = parse_nonempty_path(parsed.worker_script, "worker_script")?;
 
         {
             let mut cfg = self
@@ -481,20 +491,12 @@ impl TrainerSupervisor {
                 PreemptPolicy::AllowConcurrent
             };
         }
+        if let Some(limit) = new_max_temp {
+            self.set_max_temp_celsius(limit).await;
+        }
         if let Some(secs) = parsed.auto_resume_idle_secs {
             self.set_auto_resume_cooldown((secs > 0).then(|| Duration::from_secs(secs)))
                 .await;
-        }
-        if let Some(max_c) = parsed.max_temp_celsius {
-            if max_c == 0 {
-                self.set_max_temp_celsius(None).await;
-            } else if (40..=110).contains(&max_c) {
-                self.set_max_temp_celsius(Some(max_c)).await;
-            } else {
-                return Err(format!(
-                    "plugin setting `max_temp_celsius` must be 0 (disabled) or in 40..=110 (got {max_c})"
-                ));
-            }
         }
         Ok(())
     }
@@ -723,7 +725,7 @@ impl TrainerSupervisor {
                         "deferring auto-resume of {}: host temperature {current_celsius}C >= {max_celsius}C",
                         rec.id
                     );
-                    self.schedule_auto_resume_if_idle().await;
+                    // `enforce_thermal_ceiling` already released the admission slot and rescheduled auto-resume.
                     return;
                 }
                 Err(
@@ -1179,7 +1181,15 @@ impl TrainerSupervisor {
         self.schedule_auto_resume_if_idle().await;
     }
 
-    async fn clear_admitting(&self) {
+    pub(super) async fn clear_admitting(&self) {
+        self.clear_admitting_inner(true).await;
+    }
+
+    pub(super) async fn clear_admitting_quiet(&self) {
+        self.clear_admitting_inner(false).await;
+    }
+
+    async fn clear_admitting_inner(&self, notify_status: bool) {
         {
             let mut guard = self.inner.lock().await;
             guard.admitting = None;
@@ -1187,7 +1197,9 @@ impl TrainerSupervisor {
             guard.saw_started_during_admit = false;
         }
         self.finalizing_notify.notify_waiters();
-        self.status_notify.notify_waiters();
+        if notify_status {
+            self.status_notify.notify_waiters();
+        }
         self.schedule_auto_resume_if_idle().await;
     }
 

@@ -17,7 +17,7 @@ pub use job::{
 };
 pub use manifest::{
     BundleManifest, PrepareFilters, PrepareManifest, PrepareOutputs, hash_directory, sha256_bytes,
-    sha256_file,
+    sha256_file, sha256_reader,
 };
 pub use redact::{
     CaptureInspection, CapturePruneSummary, SecretPolicy, inspect_capture_file,
