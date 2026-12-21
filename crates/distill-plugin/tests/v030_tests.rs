@@ -433,6 +433,13 @@ async fn auto_serve_promotes_go_candidate() -> Result<()> {
     sup.start_job(&go_id).await?;
     let settled_go = sup.wait_until_settled(&go_id).await?;
     assert_eq!(settled_go.phase, JobPhase::Succeeded);
+    let eval_prog = settled_go
+        .progress
+        .as_ref()
+        .expect("eval_gate progress persisted");
+    assert_eq!(eval_prog.stage, "eval_gate");
+    assert_eq!(eval_prog.completed, Some(2));
+    assert_eq!(eval_prog.total, Some(2));
     let gguf = settled_go.promoted_gguf_path.expect("promoted gguf");
     let slot: PromotedSlot =
         serde_json::from_str(&fs::read_to_string(slot_dir.join("active.json"))?)?;
@@ -670,6 +677,7 @@ async fn ipc_publishes_plugin_status_and_exposes_job_status_and_export_plan() ->
             "export_gguf": true,
             "promote_base_report_path": dir.path().join("base.json").display().to_string(),
             "promote_auto_serve": true,
+            "promote_eval_ctx_size": 1024,
             "promote_tasks_path": dir.path().join("tasks.jsonl").display().to_string()
         }),
         &mut statuses,
@@ -677,6 +685,10 @@ async fn ipc_publishes_plugin_status_and_exposes_job_status_and_export_plan() ->
     .await?;
     let jid = planned["id"].as_str().expect("job id");
     assert_eq!(planned["spec"]["post_train"]["promote"]["auto_serve"], true);
+    assert_eq!(
+        planned["spec"]["post_train"]["promote"]["eval_ctx_size"],
+        1024
+    );
 
     let single = call_op(
         &mut stream,
@@ -704,5 +716,61 @@ async fn ipc_publishes_plugin_status_and_exposes_job_status_and_export_plan() ->
 
     drop(stream);
     let _ = timeout(Duration::from_secs(5), child.wait()).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_stdout_progress_surfaces_in_supervisor_status_and_job_record() -> Result<()> {
+    let dir = tempdir()?;
+    let store = JobStore::open(dir.path().join("jobs"))?;
+    let script = dir.path().join("progress_worker.py");
+    fs::write(
+        &script,
+        concat!(
+            "import json, sys, time\n",
+            "sys.stdin.readline()\n",
+            "print('MESH_DISTILL_PROGRESS:' + json.dumps({'stage':'sft','completed':1,'total':4,'loss':0.85,'message':'step 1/4'}), flush=True)\n",
+            "time.sleep(0.15)\n",
+            "print('MESH_DISTILL_PROGRESS:' + json.dumps({'stage':'dpo','completed':2,'total':2,'loss':0.31,'message':'step 2/2'}), flush=True)\n",
+            "time.sleep(0.35)\n",
+        ),
+    )?;
+    let planned = store.plan(JobSpec::new(
+        "Qwen/Qwen3-0.6B".to_string(),
+        dir.path().join("sft.jsonl"),
+        dir.path().join("out"),
+    ))?;
+    let sup = TrainerSupervisor::new(
+        store.clone(),
+        PYTHON_BIN.clone(),
+        script,
+        PreemptPolicy::AllowConcurrent,
+    );
+    let _ = sup.start_job(&planned.id).await?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_dpo = false;
+    while Instant::now() < deadline {
+        let st = sup.status().await;
+        if st.active_job_phase == Some(JobPhase::RunningDpo)
+            && st
+                .active_job_progress
+                .as_ref()
+                .is_some_and(|p| p.stage == "dpo" && p.completed == Some(2))
+        {
+            saw_dpo = true;
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(saw_dpo, "expected live DPO progress in SupervisorStatus");
+
+    let final_rec = sup.wait_until_settled(&planned.id).await?;
+    assert_eq!(final_rec.phase, JobPhase::Succeeded);
+    let persisted = final_rec.progress.expect("progress persisted on JobRecord");
+    assert_eq!(persisted.stage, "dpo");
+    assert_eq!(persisted.completed, Some(2));
+    assert_eq!(persisted.total, Some(2));
+    assert!(sup.status().await.active_job_progress.is_none());
     Ok(())
 }

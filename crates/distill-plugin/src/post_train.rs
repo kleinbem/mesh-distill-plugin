@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use distill_core::{
-    JobError, JobId, JobPhase, JobRecord, JobSpec, JobStore, PostTrainPipeline,
+    JobError, JobId, JobPhase, JobProgress, JobRecord, JobSpec, JobStore, PostTrainPipeline,
     PostTrainPromoteSpec, PostTrainQuantizeSpec, Split, sha256_file,
 };
 use distill_export::{
@@ -24,9 +24,10 @@ use distill_verify::{
 use serde::Deserialize;
 
 use crate::eval_client::{
-    EvalClientError, GradeEndpointOptions, evaluate_ephemeral_candidate_endpoint,
-    evaluate_verified_candidate_endpoint, write_eval_report,
+    EvalClientError, GradeEndpointOptions, evaluate_ephemeral_candidate_endpoint_with_progress,
+    evaluate_verified_candidate_endpoint_with_progress, write_eval_report,
 };
+use crate::hw_probe::check_auto_serve_memory_budget;
 use crate::paths::{default_promoted_slot_dir, resolve_mesh_llm_bin};
 use crate::worker_log::read_worker_error_tail;
 use crate::worker_proc::probe_worker_start_marker;
@@ -49,6 +50,8 @@ pub struct PostTrainOptions {
     pub promote_eval_url: Option<String>,
     /// Spawn a temporary local `mesh-llm serve --local-model-only --gguf <candidate>` server for hands-free gating.
     pub promote_auto_serve: bool,
+    /// Optional context window (`--ctx-size`) for `promote_auto_serve`.
+    pub promote_eval_ctx_size: Option<u32>,
     /// Optional `mesh-llm` binary override for `promote_auto_serve` (CLI-only).
     pub promote_mesh_llm_bin: Option<PathBuf>,
     /// Optional benchmark `tasks.jsonl` path used with `promote_eval_url` or `promote_auto_serve`.
@@ -71,6 +74,7 @@ pub fn build_post_train_pipeline(
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty())
         || opts.promote_auto_serve
+        || opts.promote_eval_ctx_size.is_some()
         || opts.promote_mesh_llm_bin.is_some()
         || opts.promote_tasks.is_some()
         || opts.promote_slot_dir.is_some();
@@ -97,6 +101,7 @@ pub fn build_post_train_pipeline(
             mesh_llm_bin: opts.promote_mesh_llm_bin,
             tasks_path: opts.promote_tasks,
             eval_model: None,
+            eval_ctx_size: opts.promote_eval_ctx_size,
             slot_dir: opts
                 .promote_slot_dir
                 .unwrap_or_else(default_promoted_slot_dir),
@@ -511,6 +516,8 @@ fn spawn_ephemeral_eval_server(
             gguf_path.display()
         ),
     })?;
+    check_auto_serve_memory_budget(&canon_gguf, ctx_size)
+        .map_err(|detail| PostTrainOutcome::Failed { detail })?;
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|err| PostTrainOutcome::Failed {
         detail: format!("failed binding ephemeral eval port: {err}"),
     })?;
@@ -701,7 +708,9 @@ fn prepare_live_eval_target(
             .output_dir
             .join("export")
             .join(format!("eval-server-{job_id}.log"));
-        let eval_ctx_size = spec.max_seq_len.clamp(2048, 4096);
+        let eval_ctx_size = prom
+            .eval_ctx_size
+            .unwrap_or_else(|| spec.max_seq_len.clamp(2048, 4096));
         let (guard, url, served_model_id) = spawn_ephemeral_eval_server(
             store,
             job_id,
@@ -734,9 +743,15 @@ fn prepare_live_eval_target(
     }
 }
 
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "evaluation stage coordinates job spec, promotion config, export plan, host binary, and stop/preempt flags"
+    reason = "evaluation stage coordinates job spec, promotion config, export plan, host binary, progress callback, and stop/preempt flags"
 )]
 fn obtain_tuned_eval_report(
     store: &JobStore,
@@ -749,6 +764,7 @@ fn obtain_tuned_eval_report(
     default_mesh_llm_bin: &str,
     cancel_flag: &Arc<AtomicBool>,
     preempt_flag: &Arc<AtomicBool>,
+    on_progress: &(dyn Fn(JobPhase, JobProgress) + Send + Sync),
 ) -> Result<EvalReport, PostTrainOutcome> {
     if let Some(target) = prepare_live_eval_target(
         store,
@@ -782,21 +798,41 @@ fn obtain_tuned_eval_report(
             timeout_secs: 180,
             api_key: None,
         };
+        let mut last_persisted = Instant::now()
+            .checked_sub(Duration::from_secs(2))
+            .unwrap_or_else(Instant::now);
+        let mut progress_cb = |done: usize, total: usize, task_id: &str| {
+            let progress = JobProgress {
+                stage: "eval_gate".to_string(),
+                completed: Some(done as u64),
+                total: Some(total as u64),
+                loss: None,
+                message: Some(format!("graded {done}/{total} ({task_id})")),
+                updated_at_unix_secs: current_unix_secs(),
+            };
+            on_progress(JobPhase::EvaluatingGate, progress.clone());
+            if done == 1 || done == total || last_persisted.elapsed() >= Duration::from_secs(1) {
+                let _ = store.update_progress_for_claim(job_id, active_tok, progress);
+                last_persisted = Instant::now();
+            }
+        };
         let eval_res = if let Some(served_id) = target.ephemeral_model_id.as_deref() {
-            evaluate_ephemeral_candidate_endpoint(
+            evaluate_ephemeral_candidate_endpoint_with_progress(
                 &grade_opts,
                 prom.eval_model.as_deref().unwrap_or(served_id),
                 &plan.quant_gguf,
                 manifest_sha,
                 cancel_flag,
+                Some(&mut progress_cb),
             )
         } else {
-            evaluate_verified_candidate_endpoint(
+            evaluate_verified_candidate_endpoint_with_progress(
                 &grade_opts,
                 &stem,
                 &plan.quant_gguf,
                 manifest_sha,
                 cancel_flag,
+                Some(&mut progress_cb),
             )
         };
         let rep = eval_res.map_err(|err| {
@@ -884,6 +920,7 @@ fn run_promote_stage(
     default_mesh_llm_bin: &str,
     cancel_flag: &Arc<AtomicBool>,
     preempt_flag: &Arc<AtomicBool>,
+    on_progress: &(dyn Fn(JobPhase, JobProgress) + Send + Sync),
 ) -> PostTrainOutcome {
     let Some(manifest_sha) = manifest.quant_gguf_sha256.as_deref() else {
         return PostTrainOutcome::Failed {
@@ -905,6 +942,7 @@ fn run_promote_stage(
         default_mesh_llm_bin,
         cancel_flag,
         preempt_flag,
+        on_progress,
     ) {
         Ok(r) => r,
         Err(outcome) => return outcome,
@@ -974,7 +1012,7 @@ fn run_promote_stage(
     clippy::too_many_arguments,
     reason = "post-train executor binds job store, claim, spec, pipeline, host binary, and stop/preempt flags"
 )]
-pub(crate) fn execute_post_train<F>(
+pub(crate) fn execute_post_train<F, P>(
     store: &JobStore,
     job_id: &JobId,
     claim_token: Option<&str>,
@@ -984,9 +1022,11 @@ pub(crate) fn execute_post_train<F>(
     cancel_flag: &Arc<AtomicBool>,
     preempt_flag: &Arc<AtomicBool>,
     on_phase_entered: F,
+    on_progress: P,
 ) -> PostTrainOutcome
 where
     F: FnOnce(),
+    P: Fn(JobPhase, JobProgress) + Send + Sync,
 {
     let Some(quant_spec) = &pipeline.quantize else {
         on_phase_entered();
@@ -1009,12 +1049,32 @@ where
         Ok(tok) => tok,
         Err(outcome) => return outcome,
     };
+    let quant_start = JobProgress {
+        stage: "quantize".to_string(),
+        completed: Some(0),
+        total: Some(1),
+        loss: None,
+        message: Some("converting and quantizing GGUF".to_string()),
+        updated_at_unix_secs: current_unix_secs(),
+    };
+    on_progress(JobPhase::ExportingGguf, quant_start.clone());
+    let _ = store.update_progress_for_claim(job_id, active_tok, quant_start);
 
     let (plan, manifest) =
         match run_quantize_stage(job_id, spec, quant_spec, cancel_flag, preempt_flag) {
             Ok(pair) => pair,
             Err(outcome) => return outcome,
         };
+    let quant_done = JobProgress {
+        stage: "quantize".to_string(),
+        completed: Some(1),
+        total: Some(1),
+        loss: None,
+        message: Some("quantized GGUF verified".to_string()),
+        updated_at_unix_secs: current_unix_secs(),
+    };
+    on_progress(JobPhase::ExportingGguf, quant_done.clone());
+    let _ = store.update_progress_for_claim(job_id, active_tok, quant_done);
 
     let Some(prom_spec) = &pipeline.promote else {
         return PostTrainOutcome::Completed {
@@ -1033,6 +1093,16 @@ where
     ) {
         return outcome;
     }
+    let eval_start = JobProgress {
+        stage: "eval_gate".to_string(),
+        completed: Some(0),
+        total: None,
+        loss: None,
+        message: Some("preparing evaluation endpoint".to_string()),
+        updated_at_unix_secs: current_unix_secs(),
+    };
+    on_progress(JobPhase::EvaluatingGate, eval_start.clone());
+    let _ = store.update_progress_for_claim(job_id, active_tok, eval_start);
 
     run_promote_stage(
         store,
@@ -1045,5 +1115,6 @@ where
         default_mesh_llm_bin,
         cancel_flag,
         preempt_flag,
+        &on_progress,
     )
 }

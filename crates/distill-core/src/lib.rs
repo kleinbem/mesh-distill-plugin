@@ -11,8 +11,8 @@ pub use capture::{
     prepare_open_traffic_dataset,
 };
 pub use job::{
-    JobError, JobId, JobPhase, JobRecord, JobSpec, JobStore, LlamaCppExportSpec, PostTrainPipeline,
-    PostTrainPromoteSpec, PostTrainQuantizeSpec,
+    JobError, JobId, JobPhase, JobProgress, JobRecord, JobSpec, JobStore, LlamaCppExportSpec,
+    PostTrainPipeline, PostTrainPromoteSpec, PostTrainQuantizeSpec,
 };
 pub use manifest::{
     BundleManifest, PrepareFilters, PrepareManifest, PrepareOutputs, hash_directory, sha256_bytes,

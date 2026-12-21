@@ -252,24 +252,68 @@ def build_mlx_lora_config(
 _MISSING_MODULE_RE = re.compile(
     r"ModuleNotFoundError:\s+No module named ['\"]([^'\"]+)['\"]"
 )
+_MLX_ITER_RE = re.compile(r"Iter\s+(\d+):\s+Train loss\s+([0-9]+(?:\.[0-9]+)?)")
 
 
-def _run_mlx_subprocess(cmd: list[str]) -> int:
-    proc = subprocess.Popen(
+def _emit_progress(
+    stage: str,
+    *,
+    completed: int | None = None,
+    total: int | None = None,
+    loss: float | None = None,
+    message: str | None = None,
+) -> None:
+    payload: dict[str, Any] = {"stage": stage}
+    if completed is not None:
+        payload["completed"] = completed
+    if total is not None:
+        payload["total"] = total
+    if loss is not None:
+        payload["loss"] = loss
+    if message:
+        payload["message"] = message
+    print(
+        f"MESH_DISTILL_PROGRESS:{json.dumps(payload, separators=(',', ':'))}",
+        flush=True,
+    )
+
+
+def _run_mlx_subprocess(
+    cmd: list[str],
+    *,
+    progress_stage: str | None = None,
+    total_iters: int | None = None,
+) -> int:
+    missing_mod: str | None = None
+    with subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         text=True,
-    )
-    missing_mod: str | None = None
-    assert proc.stderr is not None
-    for line in proc.stderr:
-        sys.stderr.write(line)
-        sys.stderr.flush()
-        match = _MISSING_MODULE_RE.search(line)
-        if match is not None:
-            missing_mod = match.group(1)
-    rc = proc.wait()
+    ) as proc:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stderr.write(line)
+            sys.stderr.flush()
+            match = _MISSING_MODULE_RE.search(line)
+            if match is not None:
+                missing_mod = match.group(1)
+            if progress_stage is not None:
+                iter_match = _MLX_ITER_RE.search(line)
+                if iter_match is not None:
+                    step = int(iter_match.group(1))
+                    loss_val = float(iter_match.group(2))
+                    _emit_progress(
+                        progress_stage,
+                        completed=step,
+                        total=total_iters,
+                        loss=loss_val,
+                        message=f"iter {step}/{total_iters}"
+                        if total_iters
+                        else f"iter {step}",
+                    )
+        rc = proc.wait()
     if rc != 0 and missing_mod is not None:
         raise ModuleNotFoundError(f"No module named '{missing_mod}'", name=missing_mod)
     return rc
@@ -281,9 +325,16 @@ def _mlx_module_cmd(subcommand: str) -> list[str]:
     return [sys.executable, "-m", "mlx_lm", subcommand]
 
 
-def run_mlx_lora(config_path: Path) -> int:
+def run_mlx_lora(
+    config_path: Path,
+    *,
+    progress_stage: str | None = None,
+    total_iters: int | None = None,
+) -> int:
     cmd = [*_mlx_module_cmd("lora"), "--config", str(config_path)]
-    return _run_mlx_subprocess(cmd)
+    return _run_mlx_subprocess(
+        cmd, progress_stage=progress_stage, total_iters=total_iters
+    )
 
 
 def run_mlx_fuse(base_model: str, adapter_dir: Path, fused_dir: Path) -> int:
@@ -359,7 +410,14 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
         )
         cfg_path = sft_dir / "mlx_lora_config.yaml"
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-        sft_rc = run_mlx_lora(cfg_path)
+        sft_iters = int(cfg["iters"])
+        _emit_progress(
+            "sft",
+            completed=0,
+            total=sft_iters,
+            message=f"starting MLX SFT ({profile['preset']})",
+        )
+        sft_rc = run_mlx_lora(cfg_path, progress_stage="sft", total_iters=sft_iters)
         if sft_rc != 0:
             raise RuntimeError(f"mlx_lm lora SFT exited with {sft_rc}")
         _ensure_compat_adapter_filenames(sft_adapter)
@@ -371,6 +429,8 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                 f"mlx_lm lora produced incomplete adapter at {sft_adapter}"
             )
         _write_stage_stamp(sft_adapter, sft_digest)
+    else:
+        _emit_progress("sft", message="resumed cached MLX SFT adapter")
 
     final_adapter = sft_adapter
     if dpo_path_raw:
@@ -421,7 +481,16 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                     dpo_cfg_path.write_text(
                         json.dumps(dpo_cfg, indent=2) + "\n", encoding="utf-8"
                     )
-                    dpo_rc = run_mlx_lora(dpo_cfg_path)
+                    dpo_iters = int(dpo_cfg["iters"])
+                    _emit_progress(
+                        "dpo",
+                        completed=0,
+                        total=dpo_iters,
+                        message="starting MLX preference refinement",
+                    )
+                    dpo_rc = run_mlx_lora(
+                        dpo_cfg_path, progress_stage="dpo", total_iters=dpo_iters
+                    )
                     if dpo_rc != 0:
                         raise RuntimeError(
                             f"mlx_lm preference refinement exited with {dpo_rc}"
@@ -437,14 +506,19 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                     _write_stage_stamp(dpo_adapter, dpo_digest)
                     final_adapter = dpo_adapter
             else:
+                _emit_progress("dpo", message="resumed cached MLX DPO adapter")
                 final_adapter = dpo_adapter
     elif (out_dir / "dpo").exists():
         shutil.rmtree(out_dir / "dpo")
 
     fused_dir = out_dir / "export" / "fused-safetensors"
+    _emit_progress(
+        "fuse", completed=0, total=1, message="fusing MLX adapter to SafeTensors"
+    )
     fuse_rc = run_mlx_fuse(base_model, final_adapter, fused_dir)
     if fuse_rc != 0:
         raise RuntimeError(f"mlx_lm fuse exited with {fuse_rc}")
+    _emit_progress("fuse", completed=1, total=1, message="fused SafeTensors ready")
     export_dir = out_dir / "export"
     export_dir.mkdir(parents=True, exist_ok=True)
     sel_tmp = export_dir / f".selected_adapter.{os.getpid()}.tmp"

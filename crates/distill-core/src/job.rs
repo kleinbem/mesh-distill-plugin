@@ -296,6 +296,9 @@ pub struct PostTrainPromoteSpec {
     /// Optional model identifier sent in live evaluation requests (defaults to `base_model`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_model: Option<String>,
+    /// Optional context window size (`--ctx-size`) for `auto_serve` evaluation (default: `max_seq_len` clamped to `2048..=4096`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_ctx_size: Option<u32>,
     /// Destination promotion slot directory receiving `active.json`.
     pub slot_dir: PathBuf,
 }
@@ -449,68 +452,106 @@ impl JobSpec {
                 )));
             }
         }
-        if let Some(post) = &self.post_train
-            && let Some(prom) = &post.promote
-        {
-            if post.quantize.is_none() {
-                return Err(JobError::InvalidSpec(
-                    "post_train.promote requires post_train.quantize to be enabled".to_string(),
-                ));
-            }
-            if prom.base_report_path.as_os_str().is_empty() || prom.slot_dir.as_os_str().is_empty()
-            {
-                return Err(JobError::InvalidSpec(
-                    "post_train.promote requires non-empty base_report_path and slot_dir"
-                        .to_string(),
-                ));
-            }
-            let live_url = prom
-                .eval_base_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|u| !u.is_empty());
-            let has_tuned = prom
-                .tuned_report_path
-                .as_ref()
-                .is_some_and(|p| !p.as_os_str().is_empty());
-            let has_tasks = prom
-                .tasks_path
-                .as_ref()
-                .is_some_and(|p| !p.as_os_str().is_empty());
-            if prom.auto_serve {
-                if live_url.is_some() || has_tuned {
-                    return Err(JobError::InvalidSpec(
-                        "post_train.promote.auto_serve cannot be combined with eval_base_url or tuned_report_path"
-                            .to_string(),
-                    ));
-                }
-                if !has_tasks {
-                    return Err(JobError::InvalidSpec(
-                        "post_train.promote requires non-empty tasks_path when auto_serve is enabled"
-                            .to_string(),
-                    ));
-                }
-            } else if let Some(url) = live_url {
-                if !is_loopback_eval_url(url) {
-                    return Err(JobError::InvalidSpec(format!(
-                        "post_train.promote.eval_base_url must be a loopback http:// URL (got {url})"
-                    )));
-                }
-                if !has_tasks {
-                    return Err(JobError::InvalidSpec(
-                        "post_train.promote requires non-empty tasks_path when eval_base_url is set"
-                            .to_string(),
-                    ));
-                }
-            } else if !has_tuned {
-                return Err(JobError::InvalidSpec(
-                    "post_train.promote requires tuned_report_path, eval_base_url, or auto_serve"
-                        .to_string(),
-                ));
-            }
+        if let Some(post) = &self.post_train {
+            validate_post_train_pipeline(post)?;
         }
         Ok(())
     }
+}
+
+fn validate_post_train_pipeline(post: &PostTrainPipeline) -> Result<(), JobError> {
+    let Some(prom) = &post.promote else {
+        return Ok(());
+    };
+    if post.quantize.is_none() {
+        return Err(JobError::InvalidSpec(
+            "post_train.promote requires post_train.quantize to be enabled".to_string(),
+        ));
+    }
+    if prom.base_report_path.as_os_str().is_empty() || prom.slot_dir.as_os_str().is_empty() {
+        return Err(JobError::InvalidSpec(
+            "post_train.promote requires non-empty base_report_path and slot_dir".to_string(),
+        ));
+    }
+    let live_url = prom
+        .eval_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    let has_tuned = prom
+        .tuned_report_path
+        .as_ref()
+        .is_some_and(|p| !p.as_os_str().is_empty());
+    let has_tasks = prom
+        .tasks_path
+        .as_ref()
+        .is_some_and(|p| !p.as_os_str().is_empty());
+    if let Some(ctx) = prom.eval_ctx_size {
+        if !prom.auto_serve {
+            return Err(JobError::InvalidSpec(
+                "post_train.promote.eval_ctx_size requires post_train.promote.auto_serve"
+                    .to_string(),
+            ));
+        }
+        if !(512..=32_768).contains(&ctx) {
+            return Err(JobError::InvalidSpec(format!(
+                "post_train.promote.eval_ctx_size must be in 512..=32768 (got {ctx})"
+            )));
+        }
+    }
+    if prom.auto_serve {
+        if live_url.is_some() || has_tuned {
+            return Err(JobError::InvalidSpec(
+                "post_train.promote.auto_serve cannot be combined with eval_base_url or tuned_report_path"
+                    .to_string(),
+            ));
+        }
+        if !has_tasks {
+            return Err(JobError::InvalidSpec(
+                "post_train.promote requires non-empty tasks_path when auto_serve is enabled"
+                    .to_string(),
+            ));
+        }
+    } else if let Some(url) = live_url {
+        if !is_loopback_eval_url(url) {
+            return Err(JobError::InvalidSpec(format!(
+                "post_train.promote.eval_base_url must be a loopback http:// URL (got {url})"
+            )));
+        }
+        if !has_tasks {
+            return Err(JobError::InvalidSpec(
+                "post_train.promote requires non-empty tasks_path when eval_base_url is set"
+                    .to_string(),
+            ));
+        }
+    } else if !has_tuned {
+        return Err(JobError::InvalidSpec(
+            "post_train.promote requires tuned_report_path, eval_base_url, or auto_serve"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Structured live execution progress for an active training or post-training job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobProgress {
+    /// Current substage (`"sft"`, `"dpo"`, `"fuse"`, `"quantize"`, `"eval_gate"`).
+    pub stage: String,
+    /// Completed steps or evaluated tasks in the current substage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<u64>,
+    /// Total expected steps or tasks in the current substage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    /// Latest training loss when reported by the worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss: Option<f64>,
+    /// Short human-readable status note (e.g. `"task eval-12"` or `"epoch 2/4"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Unix timestamp (seconds) when this progress snapshot was recorded.
+    pub updated_at_unix_secs: u64,
 }
 
 /// Durable job record persisted atomically by [`JobStore`].
@@ -528,6 +569,9 @@ pub struct JobRecord {
     pub preempt_count: u32,
     /// Human-readable note from the most recent phase transition.
     pub last_detail: Option<String>,
+    /// Most recent structured substage progress snapshot while running (or final completed substage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
     /// Path to promoted GGUF once `EvaluatingGate` succeeds.
     pub promoted_gguf_path: Option<PathBuf>,
     /// Active isolated worker process-group ID while `phase` is `RunningSft` or `RunningDpo`.
@@ -661,6 +705,7 @@ impl JobStore {
             updated_at_unix_secs: now,
             preempt_count: 0,
             last_detail: None,
+            progress: None,
             promoted_gguf_path: None,
             worker_pgid: None,
             worker_start_marker: None,
@@ -1140,6 +1185,7 @@ impl JobStore {
         record.claim_token = Some(Uuid::new_v4().to_string());
         record.claim_previous_phase = Some(prev);
         record.cancel_requested = false;
+        record.progress = None;
         record.updated_at_unix_secs = now_unix_secs();
         record.last_detail = detail;
         if let Err(err) = self.write_record_atomic(&record) {
@@ -1253,6 +1299,43 @@ impl JobStore {
         record.updated_at_unix_secs = now_unix_secs();
         self.write_record_atomic(&record)?;
         Ok(record)
+    }
+
+    /// Persist structured live substage progress for an active claim without overwriting terminal or
+    /// cancelled state. Advances `RunningSft` to `RunningDpo` automatically when `progress.stage == "dpo"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError`] if loading or persisting fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal write mutex was poisoned by a panic in another thread.
+    pub fn update_progress_for_claim(
+        &self,
+        id: &JobId,
+        claim_token: &str,
+        mut progress: JobProgress,
+    ) -> Result<Option<JobRecord>, JobError> {
+        let _locks = self.acquire_locks()?;
+        let mut record = self.load(id)?;
+        if !record.phase.is_running()
+            || record.cancel_requested
+            || record.claim_token.as_deref() != Some(claim_token)
+        {
+            return Ok(None);
+        }
+        let now = now_unix_secs();
+        if progress.updated_at_unix_secs == 0 {
+            progress.updated_at_unix_secs = now;
+        }
+        if record.phase == JobPhase::RunningSft && progress.stage.eq_ignore_ascii_case("dpo") {
+            record.phase = JobPhase::RunningDpo;
+        }
+        record.progress = Some(progress);
+        record.updated_at_unix_secs = now;
+        self.write_record_atomic(&record)?;
+        Ok(Some(record))
     }
 
     /// Record durable cross-process cancellation intent before signalling an active worker.

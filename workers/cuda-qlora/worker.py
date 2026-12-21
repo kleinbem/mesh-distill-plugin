@@ -80,7 +80,31 @@ def _select_preset() -> str:
     return "cloud-24gb"
 
 
+def _emit_progress(
+    stage: str,
+    *,
+    completed: int | None = None,
+    total: int | None = None,
+    loss: float | None = None,
+    message: str | None = None,
+) -> None:
+    payload: dict[str, Any] = {"stage": stage}
+    if completed is not None:
+        payload["completed"] = completed
+    if total is not None:
+        payload["total"] = total
+    if loss is not None:
+        payload["loss"] = loss
+    if message:
+        payload["message"] = message
+    print(
+        f"MESH_DISTILL_PROGRESS:{json.dumps(payload, separators=(',', ':'))}",
+        flush=True,
+    )
+
+
 def run_worker_job(envelope: dict[str, Any]) -> None:
+    os.environ["MESH_DISTILL_PROGRESS"] = "1"
     gate0_src = _repo_gate0_src()
     if gate0_src.is_dir():
         sys.path.insert(0, str(gate0_src))
@@ -113,6 +137,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
     )
 
     if not _adapter_matches_spec(sft_adapter, sft_digest):
+        _emit_progress("sft", completed=0, message=f"starting SFT ({preset})")
         if sft_adapter.exists():
             shutil.rmtree(sft_adapter)
         sft_rc = train_lora.main(
@@ -141,6 +166,8 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
             raise RuntimeError(f"train_lora exited with {sft_rc}")
         if sft_adapter.is_dir():
             _write_stage_stamp(sft_adapter, sft_digest)
+    else:
+        _emit_progress("sft", message="resumed cached SFT adapter")
 
     final_adapter = sft_adapter
     if dpo_path_raw:
@@ -166,6 +193,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                 }
             )
             if not _adapter_matches_spec(dpo_adapter, dpo_digest):
+                _emit_progress("dpo", completed=0, message="starting DPO refinement")
                 if dpo_adapter.exists():
                     shutil.rmtree(dpo_adapter)
                 dpo_rc = train_dpo.main(
@@ -192,8 +220,13 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                     raise RuntimeError(f"train_dpo exited with {dpo_rc}")
                 if dpo_adapter.is_dir():
                     _write_stage_stamp(dpo_adapter, dpo_digest)
+            else:
+                _emit_progress("dpo", message="resumed cached DPO adapter")
             final_adapter = dpo_adapter
 
+    _emit_progress(
+        "fuse", completed=0, total=1, message="fusing LoRA adapter to SafeTensors"
+    )
     fuse_rc = fuse_and_export.main(
         [
             "--base-model",
@@ -207,6 +240,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
     )
     if fuse_rc != 0:
         raise RuntimeError(f"fuse_and_export exited with {fuse_rc}")
+    _emit_progress("fuse", completed=1, total=1, message="fused SafeTensors ready")
     export_dir = out_dir / "export"
     export_dir.mkdir(parents=True, exist_ok=True)
     sel_tmp = export_dir / f".selected_adapter.{os.getpid()}.tmp"

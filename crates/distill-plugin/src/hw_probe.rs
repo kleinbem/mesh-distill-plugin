@@ -448,6 +448,121 @@ fn probe_worker_deps(resolved_python: &str, apple_silicon: bool) -> WorkerDepsPr
     probe
 }
 
+/// Result of estimating whether an ephemeral `mesh-llm serve --gguf` instance fits in current
+/// host VRAM or unified memory before spawning it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoServeMemoryBudget {
+    /// Size of the candidate GGUF file in MiB.
+    pub gguf_mib: u64,
+    /// Conservative estimated VRAM / unified-RAM requirement in MiB (weights + KV + runtime headroom).
+    pub estimated_need_mib: u64,
+    /// Detected currently free VRAM (discrete GPU) or available RAM (unified memory), if known.
+    pub available_mib: Option<u64>,
+    /// Whether the host uses unified CPU/GPU memory (e.g. Jetson Tegra / Apple Silicon).
+    pub unified_memory: bool,
+}
+
+/// Lightweight live memory probe (`(available_mib, unified_memory)`) used for pre-flight checks
+/// without running the slower Python dependency probe.
+#[must_use]
+pub fn probe_memory_availability() -> (Option<u64>, bool) {
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let mem_total_mib = parse_meminfo_kb(&meminfo, "MemTotal:").map(|k| k / 1024);
+    let mem_available_mib = parse_meminfo_kb(&meminfo, "MemAvailable:").map(|k| k / 1024);
+    let jetson_tegra = Path::new("/etc/nv_tegra_release").is_file()
+        || fs::read_to_string("/proc/device-tree/compatible")
+            .is_ok_and(|c| c.contains("nvidia,tegra"));
+    if jetson_tegra {
+        return (mem_available_mib, true);
+    }
+    let gpus = probe_nvidia_gpus(false, mem_total_mib, mem_available_mib);
+    if let Some(best_free) = gpus.iter().filter_map(|g| g.vram_free_mib).max() {
+        return (Some(best_free), false);
+    }
+    if std::env::consts::OS == "macos" && std::env::consts::ARCH == "aarch64" {
+        return (None, true);
+    }
+    (mem_available_mib, false)
+}
+
+const MIN_REAL_GGUF_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Pure estimator comparing `gguf_bytes` + `--ctx-size` headroom against `available_mib`.
+///
+/// Synthetic fixtures smaller than `16 MiB` bypass the block (`estimated_need_mib == 0`) so test
+/// mocks never false-fail. When `available_mib` is `None` (unsupported OS/driver), the check passes.
+///
+/// # Errors
+///
+/// Returns an operator-actionable diagnostic string when `available_mib` is strictly below the
+/// estimated requirement.
+pub fn evaluate_auto_serve_memory_budget(
+    gguf_bytes: u64,
+    ctx_size: u32,
+    available_mib: Option<u64>,
+    unified_memory: bool,
+) -> Result<AutoServeMemoryBudget, String> {
+    if gguf_bytes < MIN_REAL_GGUF_BYTES {
+        return Ok(AutoServeMemoryBudget {
+            gguf_mib: gguf_bytes.div_ceil(1024 * 1024),
+            estimated_need_mib: 0,
+            available_mib,
+            unified_memory,
+        });
+    }
+    let gguf_mib = gguf_bytes.div_ceil(1024 * 1024);
+    let kv_compute_mib = ((u64::from(ctx_size).saturating_mul(256)) / 2048).max(192);
+    // Unified-memory boards (e.g. Jetson Orin Nano) require extra non-swappable pinned GPU/kernel
+    // headroom beyond weights + KV cache for CUDA compute buffers.
+    let runtime_headroom_mib = if unified_memory { 1024 } else { 256 };
+    let estimated_need_mib = gguf_mib
+        .saturating_add(gguf_mib / 4)
+        .saturating_add(kv_compute_mib)
+        .saturating_add(runtime_headroom_mib);
+    let budget = AutoServeMemoryBudget {
+        gguf_mib,
+        estimated_need_mib,
+        available_mib,
+        unified_memory,
+    };
+    if let Some(avail) = available_mib
+        && avail < estimated_need_mib
+    {
+        let kind = if unified_memory {
+            "unified RAM"
+        } else {
+            "free GPU VRAM"
+        };
+        return Err(format!(
+            "insufficient {kind} for ephemeral auto-serve evaluation: candidate GGUF ({gguf_mib} MiB) with --ctx-size {ctx_size} needs ~{estimated_need_mib} MiB, but only {avail} MiB is available (evict/stop concurrent models, lower --promote-eval-ctx-size, or use --promote-eval-url on a peer)"
+        ));
+    }
+    Ok(budget)
+}
+
+/// Check whether the host currently has enough VRAM or unified RAM to launch an ephemeral
+/// `mesh-llm serve --local-model-only --gguf <gguf_path> --ctx-size <ctx_size> --parallel 1`.
+///
+/// # Errors
+///
+/// Returns an operator-actionable diagnostic string if `gguf_path` cannot be stat'd or host memory
+/// is below the conservative estimate.
+pub fn check_auto_serve_memory_budget(
+    gguf_path: &Path,
+    ctx_size: u32,
+) -> Result<AutoServeMemoryBudget, String> {
+    let gguf_bytes = fs::metadata(gguf_path)
+        .map_err(|err| {
+            format!(
+                "failed inspecting candidate GGUF {}: {err}",
+                gguf_path.display()
+            )
+        })?
+        .len();
+    let (available_mib, unified_memory) = probe_memory_availability();
+    evaluate_auto_serve_memory_budget(gguf_bytes, ctx_size, available_mib, unified_memory)
+}
+
 /// Probe host RAM, swap, GPU/Jetson/Apple Silicon topology, INA3221 power telemetry, and required CLI tools.
 #[must_use]
 pub fn run_preflight(mesh_llm_bin: &str, worker_python: &str) -> PreflightReport {
@@ -542,5 +657,39 @@ mod tests {
         assert_eq!(read_channel_mw(dir.path(), 2), None);
         assert_eq!(parse_sysctl_bytes_to_mib("34359738368\n"), Some(32_768));
         assert_eq!(parse_sysctl_bytes_to_mib("0"), None);
+    }
+
+    #[test]
+    fn auto_serve_memory_budget_catches_tight_tegra_and_allows_fixtures_and_headroom() {
+        // Synthetic test fixtures (< 16 MiB) always pass regardless of low available memory.
+        let tiny = evaluate_auto_serve_memory_budget(64, 2048, Some(128), true)
+            .expect("tiny fixture must pass");
+        assert_eq!(tiny.estimated_need_mib, 0);
+
+        // Real 380 MiB Qwen3-0.6B GGUF on Jetson Orin Nano with 1531 MiB available (host holds 5.8 GiB):
+        // needs ~380 + 95 + 256 + 1024 = 1755 MiB -> rejected upfront with actionable guidance.
+        let tight_err =
+            evaluate_auto_serve_memory_budget(380 * 1024 * 1024, 2048, Some(1531), true)
+                .unwrap_err();
+        assert!(tight_err.contains("unified RAM"));
+        assert!(tight_err.contains("1531 MiB"));
+        assert!(tight_err.contains("--promote-eval-ctx-size"));
+
+        // Same model on idle Orin Nano with 4096 MiB available succeeds.
+        let ok = evaluate_auto_serve_memory_budget(380 * 1024 * 1024, 2048, Some(4096), true)
+            .expect("idle host must pass");
+        assert_eq!(ok.gguf_mib, 380);
+        assert!(ok.estimated_need_mib <= 4096);
+
+        // Discrete GPU with 1200 MiB free VRAM passes for a 380 MiB GGUF (needs ~987 MiB).
+        let discrete_ok =
+            evaluate_auto_serve_memory_budget(380 * 1024 * 1024, 2048, Some(1200), false)
+                .expect("discrete gpu with 1200 MiB free must pass");
+        assert!(!discrete_ok.unified_memory);
+
+        // Unknown available memory (`None`) never false-fails.
+        let unknown = evaluate_auto_serve_memory_budget(2500 * 1024 * 1024, 4096, None, true)
+            .expect("unknown availability must pass");
+        assert!(unknown.available_mib.is_none());
     }
 }

@@ -165,6 +165,8 @@ struct PlanJobOpArgs {
     #[serde(default)]
     promote_auto_serve: bool,
     #[serde(default)]
+    promote_eval_ctx_size: Option<u32>,
+    #[serde(default)]
     promote_tasks_path: Option<String>,
     #[serde(default)]
     promote_slot_dir: Option<String>,
@@ -491,6 +493,8 @@ fn spawn_status_publisher(
                 "idle_gpu": st.idle_gpu,
                 "active_inference_count": st.active_inference_count,
                 "active_job_id": st.active_job_id,
+                "active_job_phase": st.active_job_phase,
+                "active_job_progress": st.active_job_progress,
                 "active_worker_pid": st.active_worker_pid,
                 "preemptions_total": st.preemptions_total,
                 "auto_resume_idle_secs": st.auto_resume_idle_secs,
@@ -724,6 +728,7 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
                         promote_tuned_report: args.promote_tuned_report_path.map(PathBuf::from),
                         promote_eval_url: args.promote_eval_base_url,
                         promote_auto_serve: args.promote_auto_serve,
+                        promote_eval_ctx_size: args.promote_eval_ctx_size,
                         promote_mesh_llm_bin: None,
                         promote_tasks: args.promote_tasks_path.map(PathBuf::from),
                         promote_slot_dir: args.promote_slot_dir.map(PathBuf::from),

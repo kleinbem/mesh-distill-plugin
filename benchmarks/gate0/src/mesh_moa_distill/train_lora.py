@@ -330,6 +330,31 @@ def run_training(config: dict[str, Any]) -> dict[str, Any]:
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
 
+    import os
+
+    callbacks: list[Any] = []
+    if os.environ.get("MESH_DISTILL_PROGRESS") == "1":
+        from transformers import TrainerCallback  # pyright: ignore[reportMissingImports]
+
+        class _MeshProgressCallback(TrainerCallback):  # type: ignore[misc]
+            def on_log(
+                self, args: Any, state: Any, control: Any, logs: Any = None, **kwargs: Any
+            ) -> None:
+                step = int(getattr(state, "global_step", 0))
+                total = int(getattr(state, "max_steps", 0))
+                payload: dict[str, Any] = {"stage": "sft", "completed": step}
+                if total > 0:
+                    payload["total"] = total
+                    payload["message"] = f"step {step}/{total}"
+                if isinstance(logs, dict) and isinstance(logs.get("loss"), (int, float)):
+                    payload["loss"] = round(float(logs["loss"]), 4)
+                print(
+                    f"MESH_DISTILL_PROGRESS:{json.dumps(payload, separators=(',', ':'))}",
+                    flush=True,
+                )
+
+        callbacks.append(_MeshProgressCallback())
+
     t0 = time.monotonic()
     trainer = SFTTrainer(
         model=model,
@@ -338,11 +363,11 @@ def run_training(config: dict[str, Any]) -> dict[str, Any]:
         eval_dataset=eval_dataset,
         processing_class=tokenizer,
         peft_config=peft_config,
+        callbacks=callbacks,
     )
     train_output = trainer.train()
     wall_secs = round(time.monotonic() - t0, 2)
 
-    import os
     import shutil
 
     adapter_dir = out_dir / "adapter"

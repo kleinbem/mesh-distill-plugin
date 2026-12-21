@@ -584,6 +584,7 @@ fn run_job_cli(plugin_args: &mesh_distill::cli::PluginArgs, action: JobCmd) -> R
                 promote_tuned_report: args.promote_tuned_report,
                 promote_eval_url: args.promote_eval_url,
                 promote_auto_serve: args.promote_auto_serve,
+                promote_eval_ctx_size: args.promote_eval_ctx_size,
                 promote_mesh_llm_bin: if args.promote_auto_serve
                     && plugin_args.mesh_llm != "mesh-llm"
                 {

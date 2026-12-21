@@ -629,3 +629,129 @@ fn schema_enums_cli_tasks_and_json_parser_edge_cases() {
     let eval_only = load_tasks(&tasks_path, &[Split::Eval]).unwrap();
     assert_eq!(eval_only.len(), 1);
 }
+
+#[test]
+fn eval_ctx_size_validation_enforces_auto_serve_and_bounds() {
+    let dir = tempdir().expect("tempdir");
+
+    let mut bad_no_auto = JobSpec::new(
+        "Qwen/Qwen3-4B".to_string(),
+        dir.path().join("train_sft.jsonl"),
+        dir.path().join("out-bad-ctx"),
+    );
+    bad_no_auto.post_train = Some(distill_core::PostTrainPipeline {
+        quantize: Some(distill_core::PostTrainQuantizeSpec::default()),
+        promote: Some(distill_core::PostTrainPromoteSpec {
+            base_report_path: dir.path().join("base.json"),
+            tuned_report_path: Some(dir.path().join("tuned.json")),
+            eval_base_url: None,
+            auto_serve: false,
+            mesh_llm_bin: None,
+            tasks_path: None,
+            eval_model: None,
+            eval_ctx_size: Some(1024),
+            slot_dir: dir.path().join("slot"),
+        }),
+    });
+    assert!(bad_no_auto.validate().is_err());
+
+    let mut bad_low = JobSpec::new(
+        "Qwen/Qwen3-4B".to_string(),
+        dir.path().join("train_sft.jsonl"),
+        dir.path().join("out-low-ctx"),
+    );
+    bad_low.post_train = Some(distill_core::PostTrainPipeline {
+        quantize: Some(distill_core::PostTrainQuantizeSpec::default()),
+        promote: Some(distill_core::PostTrainPromoteSpec {
+            base_report_path: dir.path().join("base.json"),
+            tuned_report_path: None,
+            eval_base_url: None,
+            auto_serve: true,
+            mesh_llm_bin: None,
+            tasks_path: Some(dir.path().join("tasks.jsonl")),
+            eval_model: None,
+            eval_ctx_size: Some(256),
+            slot_dir: dir.path().join("slot"),
+        }),
+    });
+    assert!(bad_low.validate().is_err());
+
+    bad_low
+        .post_train
+        .as_mut()
+        .unwrap()
+        .promote
+        .as_mut()
+        .unwrap()
+        .eval_ctx_size = Some(1024);
+    assert!(bad_low.validate().is_ok());
+}
+
+#[test]
+fn live_progress_updates_advance_dpo_and_ignore_stale_claims() {
+    let dir = tempdir().expect("tempdir");
+    let store = JobStore::open(dir.path().join("jobs")).unwrap();
+    let planned = store
+        .plan(JobSpec::new(
+            "Qwen/Qwen3-4B".to_string(),
+            dir.path().join("train_sft.jsonl"),
+            dir.path().join("out-progress"),
+        ))
+        .unwrap();
+    let (claimed, _) = store.claim_for_run(&planned.id, None).unwrap();
+    let tok = claimed.claim_token.as_deref().unwrap();
+
+    let sft_upd = store
+        .update_progress_for_claim(
+            &planned.id,
+            tok,
+            distill_core::JobProgress {
+                stage: "sft".to_string(),
+                completed: Some(10),
+                total: Some(40),
+                loss: Some(0.55),
+                message: Some("step 10/40".to_string()),
+                updated_at_unix_secs: 0,
+            },
+        )
+        .unwrap()
+        .expect("sft progress updated");
+    assert_eq!(sft_upd.phase, JobPhase::RunningSft);
+    assert_eq!(sft_upd.progress.as_ref().unwrap().completed, Some(10));
+
+    let dpo_upd = store
+        .update_progress_for_claim(
+            &planned.id,
+            tok,
+            distill_core::JobProgress {
+                stage: "dpo".to_string(),
+                completed: Some(3),
+                total: Some(12),
+                loss: Some(0.22),
+                message: Some("step 3/12".to_string()),
+                updated_at_unix_secs: 0,
+            },
+        )
+        .unwrap()
+        .expect("dpo progress updated");
+    assert_eq!(dpo_upd.phase, JobPhase::RunningDpo);
+    assert_eq!(dpo_upd.progress.as_ref().unwrap().stage, "dpo");
+
+    assert!(
+        store
+            .update_progress_for_claim(
+                &planned.id,
+                "stale-token",
+                distill_core::JobProgress {
+                    stage: "fuse".to_string(),
+                    completed: Some(1),
+                    total: Some(1),
+                    loss: None,
+                    message: None,
+                    updated_at_unix_secs: 0,
+                },
+            )
+            .unwrap()
+            .is_none()
+    );
+}

@@ -412,6 +412,9 @@ pub struct JobPlanArgs {
     /// Spawn a temporary local `mesh-llm serve --local-model-only --gguf <candidate>` server for hands-free `#2575` gating.
     #[arg(long)]
     pub promote_auto_serve: bool,
+    /// Optional context window (`--ctx-size`, `512..=32768`) for `--promote-auto-serve` (defaults to `max_seq_len` clamped to `2048..=4096`).
+    #[arg(long)]
+    pub promote_eval_ctx_size: Option<u32>,
     /// Optional benchmark `tasks.jsonl` path used with `--promote-eval-url` or `--promote-auto-serve`.
     #[arg(long)]
     pub promote_tasks: Option<PathBuf>,

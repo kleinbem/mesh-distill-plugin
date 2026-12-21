@@ -289,7 +289,7 @@ fn verify_candidate_on_models_endpoint(
 ///
 /// Returns [`EvalClientError`] if the URL is invalid, tasks cannot be loaded, or an HTTP call fails.
 pub fn evaluate_endpoint(opts: &GradeEndpointOptions<'_>) -> Result<EvalReport, EvalClientError> {
-    evaluate_endpoint_internal(opts, None, None)
+    evaluate_endpoint_internal(opts, None, None, None)
 }
 
 /// Verify via `GET {base_url}/models` and per-response metadata that the live server is serving the
@@ -306,6 +306,34 @@ pub fn evaluate_verified_candidate_endpoint(
     candidate_gguf: &Path,
     expected_sha256: &str,
     cancel_flag: &AtomicBool,
+) -> Result<EvalReport, EvalClientError> {
+    evaluate_verified_candidate_endpoint_with_progress(
+        opts,
+        candidate_stem,
+        candidate_gguf,
+        expected_sha256,
+        cancel_flag,
+        None,
+    )
+}
+
+/// Progress callback invoked after each graded evaluation task with `(completed, total, task_id)`.
+pub type EvalProgressCallback<'a> = &'a mut dyn FnMut(usize, usize, &str);
+
+/// Variant of [`evaluate_verified_candidate_endpoint`] reporting `(completed, total, task_id)`
+/// after each graded task.
+///
+/// # Errors
+///
+/// Returns [`EvalClientError`] if endpoint verification fails, evaluation is cancelled, or an HTTP
+/// request fails.
+pub fn evaluate_verified_candidate_endpoint_with_progress(
+    opts: &GradeEndpointOptions<'_>,
+    candidate_stem: &str,
+    candidate_gguf: &Path,
+    expected_sha256: &str,
+    cancel_flag: &AtomicBool,
+    on_progress: Option<EvalProgressCallback<'_>>,
 ) -> Result<EvalReport, EvalClientError> {
     if cancel_flag.load(Ordering::Relaxed) {
         return Err(EvalClientError::Cancelled);
@@ -329,6 +357,7 @@ pub fn evaluate_verified_candidate_endpoint(
         &pinned_opts,
         Some((&verified_model_id, expected_sha256)),
         Some(cancel_flag),
+        on_progress,
     )
 }
 
@@ -350,6 +379,31 @@ pub fn evaluate_ephemeral_candidate_endpoint(
     candidate_gguf: &Path,
     expected_sha256: &str,
     cancel_flag: &AtomicBool,
+) -> Result<EvalReport, EvalClientError> {
+    evaluate_ephemeral_candidate_endpoint_with_progress(
+        opts,
+        served_model_id,
+        candidate_gguf,
+        expected_sha256,
+        cancel_flag,
+        None,
+    )
+}
+
+/// Variant of [`evaluate_ephemeral_candidate_endpoint`] reporting `(completed, total, task_id)`
+/// after each graded task.
+///
+/// # Errors
+///
+/// Returns [`EvalClientError`] if digest verification fails, evaluation is cancelled, or an HTTP
+/// request fails.
+pub fn evaluate_ephemeral_candidate_endpoint_with_progress(
+    opts: &GradeEndpointOptions<'_>,
+    served_model_id: &str,
+    candidate_gguf: &Path,
+    expected_sha256: &str,
+    cancel_flag: &AtomicBool,
+    on_progress: Option<EvalProgressCallback<'_>>,
 ) -> Result<EvalReport, EvalClientError> {
     if cancel_flag.load(Ordering::Relaxed) {
         return Err(EvalClientError::Cancelled);
@@ -376,6 +430,7 @@ pub fn evaluate_ephemeral_candidate_endpoint(
         &pinned_opts,
         Some((served_model_id, expected_sha256)),
         Some(cancel_flag),
+        on_progress,
     )
 }
 
@@ -419,6 +474,7 @@ fn evaluate_endpoint_internal(
     opts: &GradeEndpointOptions<'_>,
     expected_identity: Option<(&str, &str)>,
     cancel_flag: Option<&AtomicBool>,
+    mut on_progress: Option<EvalProgressCallback<'_>>,
 ) -> Result<EvalReport, EvalClientError> {
     let base = validate_http_url(opts.base_url, opts.api_key.is_some())?;
     let endpoint = format!("{base}/chat/completions");
@@ -451,9 +507,10 @@ fn evaluate_endpoint_internal(
 
     let agent = build_ureq_agent(opts.timeout_secs);
 
-    let mut results = Vec::with_capacity(tasks.len());
+    let total_tasks = tasks.len();
+    let mut results = Vec::with_capacity(total_tasks);
     let mut reported_model: Option<String> = None;
-    for task in &tasks {
+    for (idx, task) in tasks.iter().enumerate() {
         if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(EvalClientError::Cancelled);
         }
@@ -471,6 +528,9 @@ fn evaluate_endpoint_internal(
             reported_model = task_model;
         }
         results.push(graded);
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(idx + 1, total_tasks, &task.id);
+        }
     }
 
     if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {

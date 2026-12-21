@@ -4,10 +4,70 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use distill_core::JobId;
+use distill_core::{JobId, JobProgress};
+use serde::Deserialize;
 
 const MAX_TAIL_READ_BYTES: u64 = 64 * 1024;
 const MAX_DETAIL_CHARS: usize = 240;
+const MAX_STAGE_CHARS: usize = 32;
+const MAX_PROGRESS_MSG_CHARS: usize = 200;
+
+/// Line prefix emitted by Python workers on stdout for structured live progress reporting.
+pub const WORKER_PROGRESS_PREFIX: &str = "MESH_DISTILL_PROGRESS:";
+
+#[derive(Debug, Deserialize)]
+struct RawWorkerProgress {
+    stage: String,
+    #[serde(default)]
+    completed: Option<u64>,
+    #[serde(default)]
+    total: Option<u64>,
+    #[serde(default)]
+    loss: Option<f64>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    updated_at_unix_secs: Option<u64>,
+}
+
+fn sanitize_bounded(raw: &str, max_chars: usize) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max_chars)
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Parse a structured `MESH_DISTILL_PROGRESS:{...}` line emitted by a worker subprocess.
+#[must_use]
+pub fn parse_worker_progress_line(line: &str) -> Option<JobProgress> {
+    let payload = line.trim().strip_prefix(WORKER_PROGRESS_PREFIX)?.trim();
+    let raw: RawWorkerProgress = serde_json::from_str(payload).ok()?;
+    let stage = sanitize_bounded(&raw.stage, MAX_STAGE_CHARS)?;
+    let loss = raw.loss.filter(|v| v.is_finite());
+    let message = raw
+        .message
+        .as_deref()
+        .and_then(|m| sanitize_bounded(m, MAX_PROGRESS_MSG_CHARS));
+    let updated_at_unix_secs = raw
+        .updated_at_unix_secs
+        .filter(|&ts| ts > 0)
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        });
+    Some(JobProgress {
+        stage,
+        completed: raw.completed,
+        total: raw.total,
+        loss,
+        message,
+        updated_at_unix_secs,
+    })
+}
 
 /// Open `<output_dir>/worker.log` for appending (refusing symlinks), write a run banner,
 /// and return the file handle, path, and byte offset after the banner.
@@ -92,5 +152,23 @@ mod tests {
             tail,
             "missing Python dependency 'bitsandbytes'; run 'mesh-distill setup-worker'"
         );
+    }
+
+    #[test]
+    fn parse_worker_progress_line_validates_and_sanitizes_payload() {
+        assert!(parse_worker_progress_line("regular stdout line").is_none());
+        assert!(parse_worker_progress_line("MESH_DISTILL_PROGRESS:{bad json").is_none());
+        assert!(parse_worker_progress_line(r#"MESH_DISTILL_PROGRESS:{"stage":"   "}"#).is_none());
+
+        let parsed = parse_worker_progress_line(
+            r#"MESH_DISTILL_PROGRESS:{"stage":"sft","completed":15,"total":60,"loss":0.42,"message":"step 15/60"}"#,
+        )
+        .expect("valid progress line");
+        assert_eq!(parsed.stage, "sft");
+        assert_eq!(parsed.completed, Some(15));
+        assert_eq!(parsed.total, Some(60));
+        assert_eq!(parsed.loss, Some(0.42));
+        assert_eq!(parsed.message.as_deref(), Some("step 15/60"));
+        assert!(parsed.updated_at_unix_secs > 0);
     }
 }

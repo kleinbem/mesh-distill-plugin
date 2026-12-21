@@ -97,7 +97,7 @@ class MlxLoraWorkerTests(unittest.TestCase):
             out_dir = root / "mlx-out"
             calls = {"lora": 0, "fuse": 0}
 
-            def _fake_lora(cfg_path: Path) -> int:
+            def _fake_lora(cfg_path: Path, *_args: Any, **_kwargs: Any) -> int:
                 calls["lora"] += 1
                 cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
                 ad_dir = Path(cfg["adapter_path"])
@@ -153,6 +153,30 @@ class MlxLoraWorkerTests(unittest.TestCase):
 
             with mock.patch.object(sys, "stdin", io.StringIO("")):
                 self.assertEqual(mod.main(), 2)
+
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf):
+                rc = mod._run_mlx_subprocess(
+                    [
+                        sys.executable,
+                        "-c",
+                        "print('Iter 5: Train loss 0.750, It/sec 2.1')",
+                    ],
+                    progress_stage="sft",
+                    total_iters=20,
+                )
+            self.assertEqual(rc, 0)
+            lines = [
+                line
+                for line in buf.getvalue().splitlines()
+                if line.startswith("MESH_DISTILL_PROGRESS:")
+            ]
+            self.assertEqual(len(lines), 1)
+            parsed = json.loads(lines[0].split("MESH_DISTILL_PROGRESS:", 1)[1])
+            self.assertEqual(parsed["stage"], "sft")
+            self.assertEqual(parsed["completed"], 5)
+            self.assertEqual(parsed["total"], 20)
+            self.assertAlmostEqual(parsed["loss"], 0.75)
 
 
 from typing import Any  # noqa: E402
