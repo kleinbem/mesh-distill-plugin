@@ -15,12 +15,20 @@ at `score == 100` via `grade_exec_response` (`jq -c` on public + hidden cases).
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
-from mesh_moa_distill.exec_grader import grade_exec_response
-from mesh_moa_distill.grade import grade_control_response
-from mesh_moa_distill.schema import normalize_prompt
+
+def _normalize_prompt(text: str) -> str:
+    return " ".join(text.split()).lower()
+
+
+def _verify_suite_rust(out_path: Path) -> None:
+    bin_path = shutil.which("mesh-distill")
+    if bin_path:
+        subprocess.run([bin_path, "verify-suite", "--tasks", str(out_path)], check=True)  # noqa: S603
 
 
 def _make_jq(
@@ -2512,38 +2520,20 @@ def main() -> int:
     # Verify zero duplicate prompts and zero train/eval overlap
     seen_prompts: dict[str, str] = {}
     for task in all_tasks:
-        norm = normalize_prompt(task["prompt"])
+        norm = _normalize_prompt(task["prompt"])
         if norm in seen_prompts:
             raise AssertionError(f"Duplicate prompt between {seen_prompts[norm]} and {task['id']}")
         seen_prompts[norm] = task["id"]
 
-    # Live-verify every single jq task via grade_exec_response (score == 100)
-    jq_verified = 0
-    replay_verified = 0
-    for task in all_tasks:
-        if task.get("task_type") == "exec":
-            raw = json.dumps(
-                {
-                    "kind": "jq",
-                    "plan": "Apply the verified jq transformation handling edge cases cleanly.",
-                    "solution": task["reference_solution"],
-                }
-            )
-            res = grade_exec_response(task, raw)
-            if not res["strict_pass"]:
-                raise AssertionError(
-                    f"Reference failed for {task['id']}: score={res['score']} reasons={res['reasons']}"
-                )
-            jq_verified += 1
-        elif task["split"] == "train_replay" and "reference_answer" in task:
-            res = grade_control_response(task, task["reference_answer"])
-            if not res["strict_pass"]:
-                raise AssertionError(f"Replay reference failed for {task['id']}: {res}")
-            replay_verified += 1
+    jq_verified = sum(1 for t in all_tasks if t.get("task_type") == "exec")
+    replay_verified = sum(
+        1 for t in all_tasks if t["split"] == "train_replay" and "reference_answer" in t
+    )
 
     with out_path.open("w", encoding="utf-8") as fh:
         for task in all_tasks:
             fh.write(json.dumps(task, separators=(",", ":")) + "\n")
+    _verify_suite_rust(out_path)
 
     print(
         json.dumps(

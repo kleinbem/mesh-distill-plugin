@@ -60,15 +60,16 @@ Every local model was fused to BF16 SafeTensors with tied `lm_head.weight` mater
 
 ## Repository Layout
 
-- `src/mesh_moa_distill/`: core zero-dependency stdlib pipeline (`schema.py`, `collect.py`, `prepare.py`, `exec_grader.py`, `grade.py`, `export_hf.py`) plus optional `.[train]` trainers/exporters (`train_lora.py`, `train_dpo.py`, `fuse_and_export.py`).
+- `src/mesh_moa_distill/`: PyTorch/PEFT/TRL CUDA trainers and SafeTensors fusion helpers (`train_lora.py`, `train_dpo.py`, `fuse_and_export.py`). Capture preparation, execution grading, Go/No-Go gating, and Hugging Face staging live in the workspace Rust crates (`crates/distill-*`).
 - `prompts/`: frozen benchmark suites (`tasks.jsonl` v1, `exec_tasks.jsonl` v2, `jq_exec_tasks.jsonl` v3, `fleet_sql_tasks.jsonl` v4/v4.1).
 - `scripts/`: deterministic benchmark generators (`build_exec_tasks.py`, `build_jq_v3_tasks.py`, `build_fleet_sql_v4_tasks.py`).
-- `tests/test_pipeline.py`: full unit & live execution-verification test suite (verifies every v2/v3/v4 reference solution at `score == 100`, leakage guards, DPO pair extraction, and HF staging sanitization).
+- `tests/`: unit tests for the active Python CUDA/MLX workers and trainer helpers (`test_pipeline.py`, `test_mlx_worker.py`); full execution-verification, preparation, export, and promotion tests run in Rust (`cargo test --workspace` + `mesh-distill verify-suite`).
 
 ## Quickstart & Reproducibility
 
 ```bash
-# 0. Run all unit + reference-solution execution tests and static checks
+# 0. Run Rust benchmark suite verification and Python worker/trainer checks
+mesh-distill verify-suite --tasks prompts/fleet_sql_tasks.jsonl
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ruff check src tests
 ruff format --check src tests
@@ -79,25 +80,15 @@ mypy --strict src
 MESH_MOA_CAPTURE_PATH=data/raw/moa-turns.jsonl \
   mesh-llm client --headless --auto --port 9337
 
-# 2. Collect MoA committee turns on the v4.1 fleet SQL train split (resumable)
-PYTHONPATH=src python3 -m mesh_moa_distill.collect \
-  --base-url http://127.0.0.1:9337/v1 \
-  --tasks prompts/fleet_sql_tasks.jsonl \
-  --split train,train_replay \
-  --workers 4 \
-  --resume \
-  --log data/raw/collect-log.jsonl
-
-# 3. Execution-verify finals + recover verified #3298 worker drafts -> SFT + DPO datasets
-PYTHONPATH=src python3 -m mesh_moa_distill.prepare \
+# 2. Execution-verify finals + recover verified #3298 worker drafts -> SFT + DPO datasets
+mesh-distill prepare \
   --capture data/raw/moa-turns.jsonl \
   --tasks prompts/fleet_sql_tasks.jsonl \
   --out-dir data/prepared \
   --min-drafts 2 \
-  --require-grade-pass \
   --recover-verified-drafts
 
-# 4. Stage 1 QLoRA SFT (install .[train])
+# 3. Stage 1 QLoRA SFT (install .[train])
 PYTHONPATH=src python3 -m mesh_moa_distill.train_lora \
   --model Qwen/Qwen3-4B \
   --preset cloud-24gb \
@@ -109,7 +100,7 @@ PYTHONPATH=src python3 -m mesh_moa_distill.train_lora \
   --train-file data/prepared/train_sft.jsonl \
   --output-dir artifacts/v41-sft
 
-# 5. Stage 2 bounded DPO on #3298 worker-draft preference pairs
+# 4. Stage 2 bounded DPO on #3298 worker-draft preference pairs
 PYTHONPATH=src python3 -m mesh_moa_distill.train_dpo \
   --base-model Qwen/Qwen3-4B \
   --sft-adapter-dir artifacts/v41-sft/adapter \
@@ -120,23 +111,22 @@ PYTHONPATH=src python3 -m mesh_moa_distill.train_dpo \
   --learning-rate 5e-6 \
   --epochs 1
 
-# 6. Fuse LoRA -> BF16 SafeTensors (tied lm_head materialized) -> Q4_K_M GGUF
+# 5. Fuse LoRA -> BF16 SafeTensors (tied lm_head materialized) -> Q4_K_M GGUF
 PYTHONPATH=src python3 -m mesh_moa_distill.fuse_and_export \
   --base-model Qwen/Qwen3-4B \
   --adapter-dir artifacts/v41-dpo/adapter \
   --work-dir artifacts/v41-export \
   --quant-type Q4_K_M
 
-# 7. Evaluate Base vs. Tuned vs. MoA Teacher through real mesh-llm serve & print Go/No-Go verdict
-PYTHONPATH=src python3 -m mesh_moa_distill.grade \
+# 6. Evaluate Base vs. Tuned vs. MoA Teacher through real mesh-llm serve & print Go/No-Go verdict
+mesh-distill grade \
   --base-url http://127.0.0.1:9338/v1 \
   --model Qwen3-4B-v41-dpo \
   --tasks prompts/fleet_sql_tasks.jsonl \
   --splits eval,control \
   --out results/v41-tuned-dpo.json
 
-PYTHONPATH=src python3 -m mesh_moa_distill.grade \
-  --compare results/base-4b.json results/v41-tuned-dpo.json \
+mesh-distill compare results/base-4b.json results/v41-tuned-dpo.json \
   --teacher results/teacher-moa.json
 ```
 

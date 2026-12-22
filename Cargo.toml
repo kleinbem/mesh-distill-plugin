@@ -47,6 +47,12 @@ strip = "symbols"
 opt-level = "z"
 [profile.release.package.clap_builder]
 opt-level = "z"
+[profile.release.package.ureq]
+opt-level = "z"
+[profile.release.package.rustls]
+opt-level = "z"
+[profile.release.package.webpki-roots]
+opt-level = "z"
 [profile.release.package.rmcp]
 opt-level = "z"
 [profile.release.package.schemars]

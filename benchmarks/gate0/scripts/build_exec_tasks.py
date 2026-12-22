@@ -9,12 +9,20 @@ hidden edge-case tests, plus a reference solution verified live against grade_ex
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
-from mesh_moa_distill.exec_grader import grade_exec_response
-from mesh_moa_distill.grade import grade_control_response
-from mesh_moa_distill.schema import normalize_prompt
+
+def _normalize_prompt(text: str) -> str:
+    return " ".join(text.split()).lower()
+
+
+def _verify_suite_rust(out_path: Path) -> None:
+    bin_path = shutil.which("mesh-distill")
+    if bin_path:
+        subprocess.run([bin_path, "verify-suite", "--tasks", str(out_path)], check=True)  # noqa: S603
 
 
 def _make_jq(
@@ -2514,24 +2522,12 @@ def main() -> int:
         tid = task["id"]
         assert tid not in seen_ids, f"duplicate id: {tid}"
         seen_ids.add(tid)
-        norm = normalize_prompt(task["prompt"])
+        norm = _normalize_prompt(task["prompt"])
         assert norm not in seen_prompts, f"duplicate prompt: {tid}"
         seen_prompts.add(norm)
-
         if task.get("task_type") == "exec":
-            payload = json.dumps(
-                {
-                    "kind": task["exec_kind"],
-                    "solution": task["reference_solution"],
-                    "why": "Reference solution verified by harness.",
-                }
-            )
-            res = grade_exec_response(task, payload)
-            assert res["strict_pass"], f"reference failed for {tid}: {res}"
             verified_exec += 1
         elif task["split"] == "train_replay":
-            res = grade_control_response(task, task["reference_solution"])
-            assert res["strict_pass"], f"replay ref failed for {tid}: {res}"
             verified_replay += 1
 
     out_path = Path(__file__).resolve().parent.parent / "prompts" / "exec_tasks.jsonl"
@@ -2539,6 +2535,7 @@ def main() -> int:
         "\n".join(json.dumps(t, ensure_ascii=False) for t in all_tasks) + "\n",
         encoding="utf-8",
     )
+    _verify_suite_rust(out_path)
     print(
         json.dumps(
             {

@@ -81,9 +81,16 @@ jobs:
       - name: Build
         run: cargo build --workspace --locked
 
-      - name: Verify version sync, source bounds, rustdoc, and benchmark suites
+      - name: Install cargo-deny
+        if: matrix.os == 'ubuntu-latest'
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-deny
+
+      - name: Verify supply chain, version sync, source bounds, rustdoc, and benchmark suites
         if: matrix.os == 'ubuntu-latest'
         run: |
+          cargo deny --locked check
           cargo xtask check-versions
           cargo xtask check-loc
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --locked

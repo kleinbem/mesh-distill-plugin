@@ -77,13 +77,6 @@ ignore_missing_imports = true
 pythonVersion = "3.11"
 extraPaths = ["src"]
 include = ["src", "tests"]
-strict = [
-    "src/mesh_moa_distill/schema.py",
-    "src/mesh_moa_distill/grade.py",
-    "src/mesh_moa_distill/prepare.py",
-    "src/mesh_moa_distill/export_hf.py",
-    "src/mesh_moa_distill/collect.py",
-]
 typeCheckingMode = "standard"
 reportUnusedImport = "error"
 reportUnusedVariable = "error"
