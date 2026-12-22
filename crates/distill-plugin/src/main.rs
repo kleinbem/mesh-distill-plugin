@@ -25,7 +25,13 @@ use distill_verify::{
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
-use mesh_distill::cli::{BundleCmd, CaptureCmd, Cli, Command, JobCmd, SlotCmd, StageHfCmd};
+use mesh_distill::cli::{
+    BundleCmd, CaptureCmd, Cli, Command, DistillArgs, JobCmd, SlotCmd, StageHfCmd,
+};
+use mesh_distill::distill_flow::{
+    DistillExecMode, DistillOptions, DistillRunMode, DistillSource, DistillStatus,
+    run_distill_async,
+};
 use mesh_distill::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
 use mesh_distill::hw_probe::run_preflight;
 use mesh_distill::mesh_adapter::{build_manifest, resolved_plugin_name_from_env, run_mesh_plugin};
@@ -717,6 +723,7 @@ fn dispatch_artifact_or_job_command(
         },
         Command::StageHf { target } => cmd_stage_hf(*target),
         Command::Job { action } => run_job_cli(&plugin_args, action),
+        Command::Distill(args) => run_standalone_distill(&plugin_args, *args),
         Command::Plugin => run_async_plugin(plugin_args),
         _ => unreachable!("handled by dispatch_command"),
     }
@@ -797,6 +804,135 @@ fn run_job_cli(plugin_args: &mesh_distill::cli::PluginArgs, action: JobCmd) -> R
     }
 }
 
+async fn build_standalone_supervisor(
+    store: JobStore,
+    plugin_args: &mesh_distill::cli::PluginArgs,
+) -> TrainerSupervisor {
+    let policy = if plugin_args.no_preempt {
+        PreemptPolicy::AllowConcurrent
+    } else {
+        PreemptPolicy::PreemptOnInference
+    };
+    let sup = TrainerSupervisor::new(
+        store,
+        plugin_args.worker_python.clone(),
+        plugin_args.worker_script.clone(),
+        policy,
+    );
+    sup.set_mesh_llm_bin(plugin_args.mesh_llm.clone());
+    if plugin_args.max_temp_celsius.is_some() {
+        sup.set_max_temp_celsius(plugin_args.max_temp_celsius).await;
+    }
+    if plugin_args.min_free_disk_gib.is_some() {
+        sup.set_min_free_disk_gib(plugin_args.min_free_disk_gib)
+            .await;
+    }
+    if plugin_args.max_power_mw.is_some() {
+        sup.set_max_power_mw(plugin_args.max_power_mw).await;
+    }
+    if plugin_args.max_wall_secs.is_some() {
+        sup.set_max_wall_secs(plugin_args.max_wall_secs).await;
+    }
+    if plugin_args.auto_resume_idle_secs > 0 {
+        sup.set_auto_resume_cooldown(Some(Duration::from_secs(plugin_args.auto_resume_idle_secs)))
+            .await;
+    }
+    sup
+}
+
+fn run_standalone_distill(
+    plugin_args: &mesh_distill::cli::PluginArgs,
+    args: DistillArgs,
+) -> Result<()> {
+    let store = JobStore::open(plugin_args.resolved_jobs_dir()).context("open JobStore")?;
+    let json_out = args.json;
+    let opts = DistillOptions {
+        captures: args.captures,
+        source: if args.open_traffic {
+            DistillSource::OpenTraffic {
+                holdout_tasks: args.holdout_tasks,
+            }
+        } else {
+            DistillSource::Benchmark { tasks: args.tasks }
+        },
+        prepare: PrepareOptions {
+            min_drafts: args.min_drafts,
+            verification: if args.no_grade_filter {
+                VerificationMode::Unfiltered
+            } else {
+                VerificationMode::RequireScore {
+                    min_score: args.min_score,
+                }
+            },
+            draft_recovery: if args.recover_verified_drafts {
+                DraftRecovery::RecoverVerified
+            } else {
+                DraftRecovery::Disabled
+            },
+            secret_policy: args.secret_policy,
+            redact_emails: args.redact_emails,
+        },
+        work_dir: args.work_dir,
+        base_model: args.base_model,
+        base_model_revision: args.base_model_revision,
+        recipe: args.recipe,
+        min_examples: args.min_examples as usize,
+        max_seq_len: args.max_seq_len,
+        lora_r: args.lora_r,
+        lora_alpha: args.lora_alpha,
+        checkpoint_interval_steps: args.checkpoint_interval_steps,
+        max_wall_secs: args.max_wall_secs,
+        license: args.license,
+        post_train: PostTrainOptions {
+            export_gguf: args.export_gguf,
+            skippy_quantize_bin: args.skippy_quantize,
+            promote_base_report: args.promote_base_report,
+            promote_tuned_report: args.promote_tuned_report,
+            promote_eval_url: args.promote_eval_url,
+            promote_auto_serve: args.promote_auto_serve,
+            promote_eval_ctx_size: args.promote_eval_ctx_size,
+            promote_mesh_llm_bin: if args.promote_auto_serve && plugin_args.mesh_llm != "mesh-llm" {
+                Some(std::path::PathBuf::from(&plugin_args.mesh_llm))
+            } else {
+                None
+            },
+            promote_tasks: args.promote_tasks,
+            promote_slot_dir: args.promote_slot_dir,
+        },
+        run_mode: if args.dry_run {
+            DistillRunMode::DryRun
+        } else {
+            DistillRunMode::Execute
+        },
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let report = rt.block_on(async move {
+        let sup = build_standalone_supervisor(store, plugin_args).await;
+        run_distill_async(opts, sup, DistillExecMode::StartAndWait).await
+    })?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "mesh-distill distill {:?}: recipe={} sft={} dpo={} ({})",
+            report.status,
+            report.recipe,
+            report.prepare_stats.kept_examples,
+            report.prepare_stats.kept_dpo_pairs,
+            report.detail
+        );
+    }
+    match report.status {
+        DistillStatus::DryRunReady | DistillStatus::Completed | DistillStatus::Started => Ok(()),
+        DistillStatus::InsufficientYield | DistillStatus::Preempted | DistillStatus::Failed => {
+            bail!("{}", report.detail)
+        }
+    }
+}
+
 fn run_standalone_job(
     store: &JobStore,
     plugin_args: &mesh_distill::cli::PluginArgs,
@@ -809,37 +945,7 @@ fn run_standalone_job(
         .build()?;
     let store = store.clone();
     rt.block_on(async move {
-        let policy = if plugin_args.no_preempt {
-            PreemptPolicy::AllowConcurrent
-        } else {
-            PreemptPolicy::PreemptOnInference
-        };
-        let sup = TrainerSupervisor::new(
-            store,
-            plugin_args.worker_python.clone(),
-            plugin_args.worker_script.clone(),
-            policy,
-        );
-        sup.set_mesh_llm_bin(plugin_args.mesh_llm.clone());
-        if plugin_args.max_temp_celsius.is_some() {
-            sup.set_max_temp_celsius(plugin_args.max_temp_celsius).await;
-        }
-        if plugin_args.min_free_disk_gib.is_some() {
-            sup.set_min_free_disk_gib(plugin_args.min_free_disk_gib)
-                .await;
-        }
-        if plugin_args.max_power_mw.is_some() {
-            sup.set_max_power_mw(plugin_args.max_power_mw).await;
-        }
-        if plugin_args.max_wall_secs.is_some() {
-            sup.set_max_wall_secs(plugin_args.max_wall_secs).await;
-        }
-        if plugin_args.auto_resume_idle_secs > 0 {
-            sup.set_auto_resume_cooldown(Some(Duration::from_secs(
-                plugin_args.auto_resume_idle_secs,
-            )))
-            .await;
-        }
+        let sup = build_standalone_supervisor(store, plugin_args).await;
         let _ = sup.start_job(&id).await?;
         let sup_for_settle = sup.clone();
         let id_for_settle = id.clone();

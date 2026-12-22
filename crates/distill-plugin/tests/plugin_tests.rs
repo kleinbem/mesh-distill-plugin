@@ -177,6 +177,7 @@ fn manifest_declares_model_trainer_observation_status_and_operations() {
         "rollback",
         "slot_status",
         "verify_bundle",
+        "distill",
     ] {
         assert!(
             manifest.operations.iter().any(|o| o.name == op),
@@ -241,6 +242,142 @@ fn cli_bundle_verify_passes_valid_and_fails_tampered_bundle() {
     assert!(!bad_out.status.success());
     let bad_parsed: Value = serde_json::from_slice(&bad_out.stdout).expect("tampered json");
     assert_eq!(bad_parsed["status"], "tampered");
+}
+
+fn setup_distill_fixture(dir: &Path) -> (PathBuf, PathBuf) {
+    let tasks = dir.join("tasks.jsonl");
+    let capture = dir.join("moa-turns.jsonl");
+    fs::write(
+        &tasks,
+        concat!(
+            "{\"id\":\"tr-1\",\"split\":\"train_replay\",\"prompt\":\"What is 2+2?\",\"answer_any\":[\"4\"],\"answer_forbidden\":[]}\n",
+            "{\"id\":\"tr-2\",\"split\":\"train_replay\",\"prompt\":\"What is 3+3?\",\"answer_any\":[\"6\"],\"answer_forbidden\":[]}\n"
+        ),
+    )
+    .expect("write tasks");
+    fs::write(
+        &capture,
+        concat!(
+            "{\"ts\":1740000001,\"synthesized\":true,\"messages\":[{\"role\":\"user\",\"content\":\"What is 2+2?\"}],\"drafts\":[{\"model\":\"a\",\"content\":\"4\"},{\"model\":\"b\",\"content\":\"four\"}],\"final\":{\"content\":\"4\"}}\n",
+            "{\"ts\":1740000002,\"synthesized\":true,\"messages\":[{\"role\":\"user\",\"content\":\"What is 3+3?\"}],\"drafts\":[{\"model\":\"a\",\"content\":\"6\"},{\"model\":\"b\",\"content\":\"six\"}],\"final\":{\"content\":\"6\"}}\n"
+        ),
+    )
+    .expect("write capture");
+    (tasks, capture)
+}
+
+#[test]
+fn cli_distill_dry_run_and_yield_gate_leave_work_dir_untouched() {
+    let dir = tempdir().expect("tempdir");
+    let (tasks, capture) = setup_distill_fixture(dir.path());
+    let jobs_dir = dir.path().join("jobs");
+    let dry_work = dir.path().join("dry-work");
+    let bin = env!("CARGO_BIN_EXE_mesh-distill");
+
+    let dry_ok = std::process::Command::new(bin)
+        .args([
+            "--jobs-dir",
+            &jobs_dir.display().to_string(),
+            "distill",
+            "--capture",
+            &capture.display().to_string(),
+            "--tasks",
+            &tasks.display().to_string(),
+            "--work-dir",
+            &dry_work.display().to_string(),
+            "--min-examples",
+            "2",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .expect("distill dry-run");
+    assert!(
+        dry_ok.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&dry_ok.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&dry_ok.stdout).expect("dry json");
+    assert_eq!(dry_json["status"], "dry_run_ready");
+    assert_eq!(dry_json["prepare_stats"]["kept_examples"], 2);
+    assert!(!dry_work.exists(), "dry-run must not mutate work_dir");
+
+    let low_yield = std::process::Command::new(bin)
+        .args([
+            "--jobs-dir",
+            &jobs_dir.display().to_string(),
+            "distill",
+            "--capture",
+            &capture.display().to_string(),
+            "--tasks",
+            &tasks.display().to_string(),
+            "--work-dir",
+            &dry_work.display().to_string(),
+            "--min-examples",
+            "5",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .expect("distill low yield");
+    assert!(!low_yield.status.success());
+    let low_json: Value = serde_json::from_slice(&low_yield.stdout).expect("low json");
+    assert_eq!(low_json["status"], "insufficient_yield");
+}
+
+#[test]
+fn cli_distill_end_to_end_runs_worker_and_verifies_bundle_manifest() {
+    let dir = tempdir().expect("tempdir");
+    let (tasks, capture) = setup_distill_fixture(dir.path());
+    let jobs_dir = dir.path().join("jobs");
+    let live_work = dir.path().join("live-work");
+    let bin = env!("CARGO_BIN_EXE_mesh-distill");
+
+    let fake_worker = dir.path().join("fake_distill_worker.py");
+    fs::write(
+        &fake_worker,
+        "import json, pathlib, sys\n\
+         env = json.loads(sys.stdin.readline())\n\
+         out = pathlib.Path(env['spec']['output_dir'])\n\
+         ad = out / 'sft' / 'adapter'\n\
+         ad.mkdir(parents=True, exist_ok=True)\n\
+         (ad / 'adapter_model.safetensors').write_bytes(b'ok-weights')\n\
+         (ad / 'tokenizer_config.json').write_text('{\"bos\":1}', encoding='utf-8')\n\
+         (out / 'worker-metrics.json').write_text(json.dumps({'elapsed_secs':1.0,'tokens_per_sec':123.4}), encoding='utf-8')\n",
+    )
+    .unwrap();
+    let live = std::process::Command::new(bin)
+        .args([
+            "--jobs-dir",
+            &jobs_dir.display().to_string(),
+            "--worker-python",
+            &PYTHON_BIN.display().to_string(),
+            "--worker-script",
+            &fake_worker.display().to_string(),
+            "--no-preempt",
+            "distill",
+            "--capture",
+            &capture.display().to_string(),
+            "--tasks",
+            &tasks.display().to_string(),
+            "--work-dir",
+            &live_work.display().to_string(),
+            "--min-examples",
+            "2",
+            "--json",
+        ])
+        .output()
+        .expect("distill live");
+    assert!(
+        live.status.success(),
+        "live distill failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&live.stdout),
+        String::from_utf8_lossy(&live.stderr)
+    );
+    let live_json: Value = serde_json::from_slice(&live.stdout).expect("live json");
+    assert_eq!(live_json["status"], "completed");
+    assert_eq!(live_json["job"]["phase"], "succeeded");
+    assert_eq!(live_json["bundle_verification"]["status"], "verified");
 }
 
 #[cfg(unix)]
@@ -657,7 +794,7 @@ async fn handshake_and_subscribe(stream: &mut LocalStream, settings_jobs_dir: &P
             .iter()
             .any(|c| c == "model-trainer.v1")
     );
-    assert_eq!(manifest.operations.len(), 20);
+    assert_eq!(manifest.operations.len(), 21);
 
     let sub_req = loop {
         let env = timeout(Duration::from_secs(10), read_envelope(stream)).await??;

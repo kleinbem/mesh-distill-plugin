@@ -37,6 +37,9 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::cli::{DEFAULT_WORKER_PYTHON, DEFAULT_WORKER_SCRIPT, PluginArgs};
+use crate::distill_flow::{
+    DistillExecMode, DistillOptions, DistillRunMode, DistillSource, run_distill_async,
+};
 use crate::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
 use crate::hw_probe::{probe_max_temp_celsius, run_preflight};
 use crate::paths::default_promoted_slot_dir;
@@ -317,6 +320,96 @@ struct VerifyBundleOpArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "JSON-schema op mirrors CLI distill flags"
+)]
+struct DistillOpArgs {
+    capture_paths: Vec<String>,
+    work_dir: String,
+    #[serde(default)]
+    tasks_path: Option<String>,
+    #[serde(default)]
+    open_traffic: bool,
+    #[serde(default)]
+    holdout_tasks_path: Option<String>,
+    #[serde(default = "default_distill_base_model")]
+    base_model: String,
+    #[serde(default)]
+    base_model_revision: Option<String>,
+    #[serde(default)]
+    recipe: Option<String>,
+    #[serde(default = "default_distill_min_drafts")]
+    min_drafts: usize,
+    #[serde(default = "default_distill_min_score")]
+    min_score: u32,
+    #[serde(default)]
+    no_grade_filter: bool,
+    #[serde(default)]
+    recover_verified_drafts: bool,
+    #[serde(default = "default_distill_secret_policy")]
+    secret_policy: String,
+    #[serde(default)]
+    redact_emails: bool,
+    #[serde(default = "default_distill_min_examples")]
+    min_examples: usize,
+    #[serde(default = "default_seq_len")]
+    max_seq_len: u32,
+    #[serde(default = "default_lora_r")]
+    lora_r: u32,
+    #[serde(default = "default_lora_alpha")]
+    lora_alpha: u32,
+    #[serde(default)]
+    checkpoint_interval_steps: Option<u32>,
+    #[serde(default)]
+    max_wall_secs: Option<u64>,
+    #[serde(default)]
+    license: Option<String>,
+    #[serde(default)]
+    export_gguf: bool,
+    #[serde(default)]
+    promote_base_report_path: Option<String>,
+    #[serde(default)]
+    promote_tuned_report_path: Option<String>,
+    #[serde(default)]
+    promote_eval_base_url: Option<String>,
+    #[serde(default)]
+    promote_auto_serve: bool,
+    #[serde(default)]
+    promote_eval_ctx_size: Option<u32>,
+    #[serde(default)]
+    promote_tasks_path: Option<String>,
+    #[serde(default)]
+    promote_slot_dir: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+fn default_distill_base_model() -> String {
+    "Qwen/Qwen3-4B".to_string()
+}
+
+const fn default_distill_min_examples() -> usize {
+    10
+}
+
+const fn default_distill_min_drafts() -> usize {
+    2
+}
+
+const fn default_distill_min_score() -> u32 {
+    100
+}
+
+fn default_distill_secret_policy() -> String {
+    "redact".to_string()
+}
+
+fn trim_non_blank(opt: Option<String>) -> Option<String> {
+    opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct GradeOpArgs {
     base_url: String,
     model: String,
@@ -496,6 +589,10 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
         .item(operation::<VerifyBundleOpArgs>(
             "verify_bundle",
             "Cryptographically verify a #1923 bundle-manifest.json against adapter, fused SafeTensors, tokenizer, and GGUF artifacts.",
+        ))
+        .item(operation::<DistillOpArgs>(
+            "distill",
+            "Run one-shot #2575/#1923 distillation (prepare -> min_examples yield gate -> plan -> start preemptible job, or side-effect-free dry_run).",
         ))
         .build()
 }
@@ -1493,6 +1590,108 @@ fn register_capture_and_slot_ops(router: &mut OperationRouter) {
     );
 }
 
+fn register_distill_op(router: &mut OperationRouter, supervisor: TrainerSupervisor) {
+    router.add_json::<DistillOpArgs, Value, _>(
+        json_schema_operation::<DistillOpArgs>(
+            "distill",
+            "Run one-shot #2575/#1923 distillation (prepare -> min_examples yield gate -> plan -> start preemptible job, or side-effect-free dry_run).",
+        ),
+        move |args, _ctx| {
+            let sup = supervisor.clone();
+            Box::pin(async move {
+                let captures: Vec<PathBuf> = args
+                    .capture_paths
+                    .into_iter()
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+                if captures.is_empty() {
+                    return Err(PluginError::invalid_params(
+                        "capture_paths must contain at least one path",
+                    ));
+                }
+                let work_dir = args.work_dir.trim();
+                if work_dir.is_empty() {
+                    return Err(PluginError::invalid_params("work_dir must be non-empty"));
+                }
+                let recipe = match trim_non_blank(args.recipe).as_deref() {
+                    Some(raw) => {
+                        Some(TrainRecipe::from_str(raw).map_err(PluginError::invalid_params)?)
+                    }
+                    None => None,
+                };
+                let secret_policy = SecretPolicy::from_str(args.secret_policy.trim())
+                    .map_err(PluginError::invalid_params)?;
+                let opts = DistillOptions {
+                    captures,
+                    source: if args.open_traffic {
+                        DistillSource::OpenTraffic {
+                            holdout_tasks: trim_non_blank(args.holdout_tasks_path)
+                                .map(PathBuf::from),
+                        }
+                    } else {
+                        DistillSource::Benchmark {
+                            tasks: trim_non_blank(args.tasks_path).map(PathBuf::from),
+                        }
+                    },
+                    prepare: PrepareOptions {
+                        min_drafts: args.min_drafts,
+                        verification: if args.no_grade_filter {
+                            VerificationMode::Unfiltered
+                        } else {
+                            VerificationMode::RequireScore {
+                                min_score: args.min_score,
+                            }
+                        },
+                        draft_recovery: if args.recover_verified_drafts {
+                            DraftRecovery::RecoverVerified
+                        } else {
+                            DraftRecovery::Disabled
+                        },
+                        secret_policy,
+                        redact_emails: args.redact_emails,
+                    },
+                    work_dir: PathBuf::from(work_dir),
+                    base_model: args.base_model,
+                    base_model_revision: trim_non_blank(args.base_model_revision),
+                    recipe,
+                    min_examples: args.min_examples,
+                    max_seq_len: args.max_seq_len,
+                    lora_r: args.lora_r,
+                    lora_alpha: args.lora_alpha,
+                    checkpoint_interval_steps: args.checkpoint_interval_steps,
+                    max_wall_secs: args.max_wall_secs,
+                    license: trim_non_blank(args.license),
+                    post_train: PostTrainOptions {
+                        export_gguf: args.export_gguf,
+                        skippy_quantize_bin: None,
+                        promote_base_report: trim_non_blank(args.promote_base_report_path)
+                            .map(PathBuf::from),
+                        promote_tuned_report: trim_non_blank(args.promote_tuned_report_path)
+                            .map(PathBuf::from),
+                        promote_eval_url: trim_non_blank(args.promote_eval_base_url),
+                        promote_auto_serve: args.promote_auto_serve,
+                        promote_eval_ctx_size: args.promote_eval_ctx_size,
+                        promote_mesh_llm_bin: None,
+                        promote_tasks: trim_non_blank(args.promote_tasks_path).map(PathBuf::from),
+                        promote_slot_dir: trim_non_blank(args.promote_slot_dir).map(PathBuf::from),
+                    },
+                    run_mode: if args.dry_run {
+                        DistillRunMode::DryRun
+                    } else {
+                        DistillRunMode::Execute
+                    },
+                };
+                let report = run_distill_async(opts, sup, DistillExecMode::StartDetached)
+                    .await
+                    .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                serde_json::to_value(report).map_err(|e| PluginError::internal(e.to_string()))
+            })
+        },
+    );
+}
+
 /// Resolve the active plugin name from `MESH_LLM_PLUGIN_NAME`, treating empty or whitespace-only values as unset.
 #[must_use]
 pub fn resolved_plugin_name_from_env() -> String {
@@ -1544,6 +1743,7 @@ pub fn build_plugin(
     register_job_ops(&mut router, supervisor.clone());
     register_job_logs_op(&mut router, supervisor.clone());
     register_export_and_eval_ops(&mut router);
+    register_distill_op(&mut router, supervisor.clone());
 
     let init_caps = caps;
     let init_settings_sup = supervisor.clone();

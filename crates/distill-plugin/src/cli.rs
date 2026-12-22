@@ -373,6 +373,9 @@ pub enum Command {
         #[command(subcommand)]
         action: JobCmd,
     },
+
+    /// One-shot end-to-end `#2575`/`#1923` distillation: prepare -> yield gate -> plan -> run -> bundle verify.
+    Distill(Box<DistillArgs>),
 }
 
 /// Subcommands under `mesh-distill stage-hf`.
@@ -459,6 +462,119 @@ pub enum StageHfCmd {
         )]
         source_repo_url: String,
     },
+}
+
+/// Arguments for `mesh-distill distill`.
+#[derive(Debug, Clone, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flag struct mirrors prepare + job plan + dry-run flags"
+)]
+pub struct DistillArgs {
+    /// One or more `#3298` `moa-turns.jsonl` capture files.
+    #[arg(long = "capture", required = true, num_args = 1..)]
+    pub captures: Vec<PathBuf>,
+    /// Benchmark task JSONL suite (defaults to `benchmarks/gate0/prompts/fleet_sql_tasks.jsonl` when `--open-traffic` is omitted).
+    #[arg(long)]
+    pub tasks: Option<PathBuf>,
+    /// Verify open-traffic `#3298` turns via JSON-Schema, `OpenAI` tool-call contracts, and draft consensus without a training `tasks.jsonl`.
+    #[arg(long)]
+    pub open_traffic: bool,
+    /// Optional held-out evaluation `tasks.jsonl` suite whose `eval`/`control` prompts must be blocked in `--open-traffic` mode.
+    #[arg(long)]
+    pub holdout_tasks: Option<PathBuf>,
+    /// Working directory receiving `prepared/` and `artifacts/`.
+    #[arg(long, default_value = "distill-run")]
+    pub work_dir: PathBuf,
+    /// Base Hugging Face model ID.
+    #[arg(long, default_value = "Qwen/Qwen3-4B")]
+    pub base_model: String,
+    /// Optional pinned Hugging Face revision/commit SHA for `base_model`.
+    #[arg(long)]
+    pub base_model_revision: Option<String>,
+    /// Optional explicit recipe (`sft-lora` or `sft-dpo-lora`); auto-selected from extracted DPO pairs when omitted.
+    #[arg(long)]
+    pub recipe: Option<distill_core::TrainRecipe>,
+    /// Minimum `#3298` worker drafts required per captured turn.
+    #[arg(long, default_value_t = 2)]
+    pub min_drafts: usize,
+    /// Minimum deterministic rubric score required (`0..=100`).
+    #[arg(
+        long,
+        default_value_t = 100,
+        value_parser = clap::value_parser!(u32).range(0..=100)
+    )]
+    pub min_score: u32,
+    /// Skip deterministic task grading (`VerificationMode::Unfiltered`).
+    #[arg(long)]
+    pub no_grade_filter: bool,
+    /// Rescue unverified reducer finals using verified `#3298` worker drafts.
+    #[arg(long)]
+    pub recover_verified_drafts: bool,
+    /// How to handle credentials/secrets detected in captured turns (`redact`, `drop`, or `off`).
+    #[arg(long, default_value = "redact")]
+    pub secret_policy: distill_core::SecretPolicy,
+    /// Also scrub or drop email addresses in addition to credentials/secrets.
+    #[arg(long)]
+    pub redact_emails: bool,
+    /// Minimum prepared SFT rows required before launching a training job (`1..=1000000`).
+    #[arg(
+        long,
+        default_value_t = 10,
+        value_parser = clap::value_parser!(u32).range(1..=1_000_000)
+    )]
+    pub min_examples: u32,
+    /// Maximum sequence length in tokens.
+    #[arg(long, default_value_t = 2048)]
+    pub max_seq_len: u32,
+    /// `LoRA` rank `r`.
+    #[arg(long, default_value_t = 16)]
+    pub lora_r: u32,
+    /// `LoRA` scaling factor `alpha`.
+    #[arg(long, default_value_t = 32)]
+    pub lora_alpha: u32,
+    /// Optional mid-epoch checkpoint save cadence in optimizer steps (`1..=10000`).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+    pub checkpoint_interval_steps: Option<u32>,
+    /// Optional per-job wall-time ceiling in seconds (`60..=604800`) before clean checkpoint preemption.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(60..=604_800))]
+    pub max_wall_secs: Option<u64>,
+    /// Optional SPDX license or provenance declaration recorded in `bundle-manifest.json`.
+    #[arg(long)]
+    pub license: Option<String>,
+    /// Run post-training GGUF conversion and quantization (`ExportingGguf`).
+    #[arg(long)]
+    pub export_gguf: bool,
+    /// Optional `skippy-quantize` executable path used when `--export-gguf` is set.
+    #[arg(long)]
+    pub skippy_quantize: Option<PathBuf>,
+    /// Optional baseline evaluation report JSON enabling post-export Go/No-Go comparison and slot promotion (`EvaluatingGate`).
+    #[arg(long)]
+    pub promote_base_report: Option<PathBuf>,
+    /// Optional live `OpenAI`-compatible `/v1` endpoint URL to grade during post-export promotion.
+    #[arg(long)]
+    pub promote_eval_url: Option<String>,
+    /// Spawn a temporary local `mesh-llm serve --local-model-only --gguf <candidate>` server for hands-free `#2575` gating.
+    #[arg(long)]
+    pub promote_auto_serve: bool,
+    /// Optional context window (`--ctx-size`, `512..=32768`) for `--promote-auto-serve`.
+    #[arg(long)]
+    pub promote_eval_ctx_size: Option<u32>,
+    /// Optional benchmark `tasks.jsonl` path used with `--promote-eval-url` or `--promote-auto-serve`.
+    #[arg(long)]
+    pub promote_tasks: Option<PathBuf>,
+    /// Optional pre-computed tuned evaluation report JSON used when `--promote-eval-url` is omitted.
+    #[arg(long)]
+    pub promote_tuned_report: Option<PathBuf>,
+    /// Destination promotion slot directory (`active.json`) used with `--promote-base-report`.
+    #[arg(long)]
+    pub promote_slot_dir: Option<PathBuf>,
+    /// Preview preparation, yield gate, and job config without mutating `work_dir` or `JobStore`.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Emit structured JSON instead of human-readable text.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Arguments for `mesh-distill job plan`.

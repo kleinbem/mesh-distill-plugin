@@ -441,5 +441,32 @@ async fn assert_ipc_verify_bundle(
     )
     .await?;
     assert_eq!(verified["status"], "verified");
+
+    // Exercise `distill` over IPC in dry_run mode against a 1-row plain-text suite.
+    let tasks = root.join("ipc-tasks.jsonl");
+    let cap = root.join("ipc-distill-cap.jsonl");
+    fs::write(
+        &tasks,
+        "{\"id\":\"tr-ipc\",\"split\":\"train_replay\",\"prompt\":\"Say hi\",\"answer_any\":[\"hi\"],\"answer_forbidden\":[]}\n",
+    )?;
+    fs::write(
+        &cap,
+        "{\"ts\":1740000001,\"synthesized\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Say hi\"}],\"drafts\":[{\"model\":\"a\",\"content\":\"hi\"},{\"model\":\"b\",\"content\":\"hello\"}],\"final\":{\"content\":\"hi\"}}\n",
+    )?;
+    let distill_dry = call_op(
+        stream,
+        9,
+        "distill",
+        json!({
+            "capture_paths": [cap.display().to_string()],
+            "tasks_path": tasks.display().to_string(),
+            "work_dir": root.join("ipc-distill-work").display().to_string(),
+            "min_examples": 1,
+            "dry_run": true
+        }),
+        statuses,
+    )
+    .await?;
+    assert_eq!(distill_dry["status"], "dry_run_ready");
     Ok(())
 }
