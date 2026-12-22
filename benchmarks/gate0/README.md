@@ -80,7 +80,15 @@ mypy --strict src
 MESH_MOA_CAPTURE_PATH=data/raw/moa-turns.jsonl \
   mesh-llm client --headless --auto --port 9337
 
-# 2. Execution-verify finals + recover verified #3298 worker drafts -> SFT + DPO datasets
+# 2. Submit train + train_replay benchmark tasks (with system prompts) through the capturing endpoint
+mesh-distill grade \
+  --base-url http://127.0.0.1:9337/v1 \
+  --model auto \
+  --tasks prompts/fleet_sql_tasks.jsonl \
+  --splits train,train_replay \
+  --out results/teacher-train-capture.json
+
+# 3. Execution-verify finals + recover verified #3298 worker drafts -> SFT + DPO datasets
 mesh-distill prepare \
   --capture data/raw/moa-turns.jsonl \
   --tasks prompts/fleet_sql_tasks.jsonl \
@@ -88,7 +96,7 @@ mesh-distill prepare \
   --min-drafts 2 \
   --recover-verified-drafts
 
-# 3. Stage 1 QLoRA SFT (install .[train])
+# 4. Stage 1 QLoRA SFT (install .[train])
 PYTHONPATH=src python3 -m mesh_moa_distill.train_lora \
   --model Qwen/Qwen3-4B \
   --preset cloud-24gb \
@@ -100,7 +108,7 @@ PYTHONPATH=src python3 -m mesh_moa_distill.train_lora \
   --train-file data/prepared/train_sft.jsonl \
   --output-dir artifacts/v41-sft
 
-# 4. Stage 2 bounded DPO on #3298 worker-draft preference pairs
+# 5. Stage 2 bounded DPO on #3298 worker-draft preference pairs
 PYTHONPATH=src python3 -m mesh_moa_distill.train_dpo \
   --base-model Qwen/Qwen3-4B \
   --sft-adapter-dir artifacts/v41-sft/adapter \
@@ -111,14 +119,14 @@ PYTHONPATH=src python3 -m mesh_moa_distill.train_dpo \
   --learning-rate 5e-6 \
   --epochs 1
 
-# 5. Fuse LoRA -> BF16 SafeTensors (tied lm_head materialized) -> Q4_K_M GGUF
+# 6. Fuse LoRA -> BF16 SafeTensors (tied lm_head materialized) -> Q4_K_M GGUF
 PYTHONPATH=src python3 -m mesh_moa_distill.fuse_and_export \
   --base-model Qwen/Qwen3-4B \
   --adapter-dir artifacts/v41-dpo/adapter \
   --work-dir artifacts/v41-export \
   --quant-type Q4_K_M
 
-# 6. Evaluate Base vs. Tuned vs. MoA Teacher through real mesh-llm serve & print Go/No-Go verdict
+# 7. Evaluate Base vs. Tuned vs. MoA Teacher through real mesh-llm serve & print Go/No-Go verdict
 mesh-distill grade \
   --base-url http://127.0.0.1:9338/v1 \
   --model Qwen3-4B-v41-dpo \

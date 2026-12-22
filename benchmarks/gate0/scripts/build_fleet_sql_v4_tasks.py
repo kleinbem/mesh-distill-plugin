@@ -21,6 +21,7 @@ import json
 import shutil
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -29,10 +30,25 @@ def _normalize_prompt(text: str) -> str:
     return " ".join(text.split()).lower()
 
 
-def _verify_suite_rust(out_path: Path) -> None:
-    bin_path = shutil.which("mesh-distill")
-    if bin_path:
-        subprocess.run([bin_path, "verify-suite", "--tasks", str(out_path)], check=True)  # noqa: S603
+def _write_and_verify_suite(out_path: Path, payload: str) -> bool:
+    tmp_path = out_path.with_suffix(".jsonl.tmp")
+    tmp_path.write_text(payload, encoding="utf-8")
+    try:
+        bin_path = shutil.which("mesh-distill")
+        if bin_path:
+            subprocess.run([bin_path, "verify-suite", "--tasks", str(tmp_path)], check=True)  # noqa: S603
+            verified = True
+        else:
+            print(
+                "warning: mesh-distill not found on PATH; wrote unverified suite",
+                file=sys.stderr,
+            )
+            verified = False
+        tmp_path.replace(out_path)
+        return verified
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 FLEET_DDL = """CREATE TABLE clusters(id INT PRIMARY KEY, name TEXT, region TEXT, tier TEXT, archived_at INT);
@@ -1211,22 +1227,23 @@ def main() -> int:
             raise AssertionError(f"Duplicate prompt between {seen_prompts[norm]} and {task['id']}")
         seen_prompts[norm] = task["id"]
 
-    sql_verified = 0
+    sql_count = 0
+    replay_ref_count = 0
     non_empty_all_3 = 0
     for task in all_tasks:
         if task.get("task_type") == "exec":
-            sql_verified += 1
+            sql_count += 1
             if (
                 task["public_cases"][0]["expected"]
                 and task["hidden_cases"][0]["expected"]
                 and task["hidden_cases"][1]["expected"]
             ):
                 non_empty_all_3 += 1
+        elif task["split"] == "train_replay" and "reference_answer" in task:
+            replay_ref_count += 1
 
-    with out_path.open("w", encoding="utf-8") as fh:
-        for task in all_tasks:
-            fh.write(json.dumps(task, separators=(",", ":")) + "\n")
-    _verify_suite_rust(out_path)
+    payload = "".join(json.dumps(task, separators=(",", ":")) + "\n" for task in all_tasks)
+    verified = _write_and_verify_suite(out_path, payload)
 
     print(
         json.dumps(
@@ -1237,7 +1254,11 @@ def main() -> int:
                 "train_replay": len(replay),
                 "eval_sql": len(eval_sql),
                 "control": len(control),
-                "sql_references_live_verified_100": sql_verified,
+                "verification": "passed" if verified else "skipped (mesh-distill not in PATH)",
+                "generated_sql_references": sql_count,
+                "generated_replay_references": replay_ref_count,
+                "verified_sql_references": sql_count if verified else 0,
+                "verified_replay_references": replay_ref_count if verified else 0,
                 "non_empty_on_all_3_fixtures": non_empty_all_3,
             },
             indent=2,

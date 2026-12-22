@@ -107,23 +107,58 @@ fn cmd_check_versions(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_bump(root: &Path, ver: &str) -> Result<(), String> {
+fn restore_file(path: &Path, original: Option<&str>) {
+    if let Some(content) = original {
+        let _ = fs::write(path, content);
+    }
+}
+
+fn apply_bump_with<F>(root: &Path, ver: &str, refresh_lock: F) -> Result<(), String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
     if !is_valid_semver(ver) {
         return Err(format!("invalid semver: {ver}"));
     }
-    for rel in ["Cargo.toml", "plugin.toml"] {
-        let path = root.join(rel);
-        let text = fs::read_to_string(&path).map_err(|e| format!("read {rel}: {e}"))?;
-        let updated = replace_line_prefix(&text, "version = \"", "\"", ver)
-            .ok_or_else(|| format!("version line not found in {rel}"))?;
-        fs::write(&path, updated).map_err(|e| format!("write {rel}: {e}"))?;
+
+    let cargo_path = root.join("Cargo.toml");
+    let plugin_path = root.join("plugin.toml");
+    let lock_path = root.join("Cargo.lock");
+
+    let orig_cargo =
+        fs::read_to_string(&cargo_path).map_err(|e| format!("read Cargo.toml: {e}"))?;
+    let orig_plugin =
+        fs::read_to_string(&plugin_path).map_err(|e| format!("read plugin.toml: {e}"))?;
+    let orig_lock = fs::read_to_string(&lock_path).ok();
+
+    let next_cargo = replace_line_prefix(&orig_cargo, "version = \"", "\"", ver)
+        .ok_or_else(|| "version line not found in Cargo.toml".to_string())?;
+    let next_plugin = replace_line_prefix(&orig_plugin, "version = \"", "\"", ver)
+        .ok_or_else(|| "version line not found in plugin.toml".to_string())?;
+
+    let result = (|| -> Result<(), String> {
+        fs::write(&cargo_path, &next_cargo).map_err(|e| format!("write Cargo.toml: {e}"))?;
+        fs::write(&plugin_path, &next_plugin).map_err(|e| format!("write plugin.toml: {e}"))?;
+        refresh_lock(root)?;
+        cmd_check_versions(root)
+    })();
+
+    if result.is_err() {
+        restore_file(&cargo_path, Some(&orig_cargo));
+        restore_file(&plugin_path, Some(&orig_plugin));
+        restore_file(&lock_path, orig_lock.as_deref());
     }
-    let mut meta = Command::new("cargo");
-    meta.current_dir(root)
-        .args(["metadata", "--format-version", "1", "--offline"])
-        .stdout(Stdio::null());
-    run(&mut meta)?;
-    cmd_check_versions(root)
+    result
+}
+
+fn cmd_bump(root: &Path, ver: &str) -> Result<(), String> {
+    apply_bump_with(root, ver, |dir| {
+        let mut meta = Command::new("cargo");
+        meta.current_dir(dir)
+            .args(["metadata", "--format-version", "1", "--offline"])
+            .stdout(Stdio::null());
+        run(&mut meta)
+    })
 }
 
 fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -237,7 +272,7 @@ fn cmd_fmt(root: &Path) -> Result<(), String> {
         )?;
     }
     if cmd_exists("nix") {
-        let _ = run_in(root, "nix", &["fmt"]);
+        run_in(root, "nix", &["fmt"])?;
     }
     Ok(())
 }
@@ -305,6 +340,10 @@ fn cmd_preflight(root: &Path) -> Result<(), String> {
     }
     if cmd_exists("cargo-deny") {
         run_in(root, "cargo", &["deny", "--locked", "check"])?;
+    } else {
+        eprintln!(
+            "warning: cargo-deny not installed; skipping deny.toml check (install cargo-deny or enter `nix develop`)"
+        );
     }
     if cmd_exists("nix-check-workarounds") {
         run_in(root, "nix-check-workarounds", &["."])?;
@@ -361,7 +400,9 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_toml_version, is_valid_semver, replace_line_prefix};
+    use super::{apply_bump_with, extract_toml_version, is_valid_semver, replace_line_prefix};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn parses_valid_semver_and_rejects_malformed() {
@@ -381,5 +422,39 @@ mod tests {
             updated.as_deref(),
             Some("[workspace.package]\nversion = \"0.7.1\"\nedition = \"2024\"\n")
         );
+    }
+
+    #[test]
+    fn bump_restores_manifests_and_lockfile_on_failure() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("xtask-bump-rollback-{nanos}"));
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let cargo_orig = "[workspace.package]\nversion = \"0.7.0\"\n";
+        let plugin_orig = "version = \"0.7.0\"\n";
+        let lock_orig = "# lock v0.7.0\n";
+        assert!(fs::write(dir.join("Cargo.toml"), cargo_orig).is_ok());
+        assert!(fs::write(dir.join("plugin.toml"), plugin_orig).is_ok());
+        assert!(fs::write(dir.join("Cargo.lock"), lock_orig).is_ok());
+
+        let err = apply_bump_with(&dir, "0.7.1", |root| {
+            let _ = fs::write(root.join("Cargo.lock"), "# corrupted\n");
+            Err("simulated metadata failure".to_string())
+        });
+        assert!(err.is_err());
+        assert_eq!(
+            fs::read_to_string(dir.join("Cargo.toml")).ok().as_deref(),
+            Some(cargo_orig)
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("plugin.toml")).ok().as_deref(),
+            Some(plugin_orig)
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("Cargo.lock")).ok().as_deref(),
+            Some(lock_orig)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

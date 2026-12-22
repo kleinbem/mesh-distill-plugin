@@ -43,45 +43,70 @@ fn load_report(path: &Path) -> Result<EvalReport> {
 
 fn verify_suite_references(tasks_path: &Path) -> Result<()> {
     let tasks = load_tasks(tasks_path, &[]).context("load tasks")?;
-    let mut verified = 0_usize;
+    let mut verified_exec = 0_usize;
+    let mut verified_replay = 0_usize;
     for task in &tasks {
-        if let TaskSpec::Exec {
-            exec_kind,
-            schema_mode,
-            reference_solution: Some(ref_sol),
-            ..
-        } = &task.spec
-        {
-            let payload = match schema_mode {
-                SchemaMode::PlanFirst => json!({
-                    "kind": exec_kind.as_str(),
-                    "plan": "Execute deterministic reference solution.",
-                    "solution": ref_sol,
-                }),
-                SchemaMode::Compact => json!({
-                    "kind": exec_kind.as_str(),
-                    "solution": ref_sol,
-                    "why": "Reference verification.",
-                }),
-            };
-            let raw = serde_json::to_string(&payload)?;
-            let graded = grade_task(task, &raw);
-            if !graded.strict_pass {
-                bail!(
-                    "reference solution failed for {}: score={} reasons={:?}",
-                    task.id,
-                    graded.score,
-                    graded.reasons
-                );
+        match &task.spec {
+            TaskSpec::Exec {
+                exec_kind,
+                schema_mode,
+                reference_solution: Some(ref_sol),
+                ..
+            } => {
+                let payload = match schema_mode {
+                    SchemaMode::PlanFirst => json!({
+                        "kind": exec_kind.as_str(),
+                        "plan": "Execute deterministic reference solution.",
+                        "solution": ref_sol,
+                    }),
+                    SchemaMode::Compact => json!({
+                        "kind": exec_kind.as_str(),
+                        "solution": ref_sol,
+                        "why": "Reference verification.",
+                    }),
+                };
+                let raw = serde_json::to_string(&payload)?;
+                let graded = grade_task(task, &raw);
+                if !graded.strict_pass {
+                    bail!(
+                        "reference solution failed for {}: score={} reasons={:?}",
+                        task.id,
+                        graded.score,
+                        graded.reasons
+                    );
+                }
+                verified_exec += 1;
             }
-            verified += 1;
+            TaskSpec::Control { .. } => {
+                if let Some(ref_ans) = task
+                    .raw_json
+                    .get("reference_answer")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    let graded = grade_task(task, ref_ans);
+                    if !graded.strict_pass {
+                        bail!(
+                            "reference answer failed for {}: score={} reasons={:?}",
+                            task.id,
+                            graded.score,
+                            graded.reasons
+                        );
+                    }
+                    verified_replay += 1;
+                }
+            }
+            TaskSpec::Exec {
+                reference_solution: None,
+                ..
+            }
+            | TaskSpec::CliOps { .. } => {}
         }
     }
-    if verified == 0 {
+    if verified_exec == 0 && verified_replay == 0 {
         bail!("no reference solutions found in {}", tasks_path.display());
     }
     println!(
-        "verified {verified} reference solution(s) across {} total tasks in {}",
+        "verified {verified_exec} exec reference(s) and {verified_replay} replay/control reference(s) across {} total tasks in {}",
         tasks.len(),
         tasks_path.display()
     );
