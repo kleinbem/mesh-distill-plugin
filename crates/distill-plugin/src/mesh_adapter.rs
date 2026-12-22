@@ -38,7 +38,7 @@ use tokio::task::JoinHandle;
 
 use crate::cli::{DEFAULT_WORKER_PYTHON, DEFAULT_WORKER_SCRIPT, PluginArgs};
 use crate::distill_flow::{
-    DistillExecMode, DistillOptions, DistillRunMode, DistillSource, run_distill_async,
+    DistillExecMode, DistillOptions, DistillRunMode, resolve_distill_source, run_distill_async,
 };
 use crate::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
 use crate::hw_probe::{probe_max_temp_celsius, run_preflight};
@@ -1623,18 +1623,15 @@ fn register_distill_op(router: &mut OperationRouter, supervisor: TrainerSupervis
                 };
                 let secret_policy = SecretPolicy::from_str(args.secret_policy.trim())
                     .map_err(PluginError::invalid_params)?;
+                let source = resolve_distill_source(
+                    args.open_traffic,
+                    trim_non_blank(args.tasks_path).map(PathBuf::from),
+                    trim_non_blank(args.holdout_tasks_path).map(PathBuf::from),
+                )
+                .map_err(|e| PluginError::invalid_params(e.to_string()))?;
                 let opts = DistillOptions {
                     captures,
-                    source: if args.open_traffic {
-                        DistillSource::OpenTraffic {
-                            holdout_tasks: trim_non_blank(args.holdout_tasks_path)
-                                .map(PathBuf::from),
-                        }
-                    } else {
-                        DistillSource::Benchmark {
-                            tasks: trim_non_blank(args.tasks_path).map(PathBuf::from),
-                        }
-                    },
+                    source,
                     prepare: PrepareOptions {
                         min_drafts: args.min_drafts,
                         verification: if args.no_grade_filter {

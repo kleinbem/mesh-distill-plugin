@@ -29,8 +29,8 @@ use mesh_distill::cli::{
     BundleCmd, CaptureCmd, Cli, Command, DistillArgs, JobCmd, SlotCmd, StageHfCmd,
 };
 use mesh_distill::distill_flow::{
-    DistillExecMode, DistillOptions, DistillRunMode, DistillSource, DistillStatus,
-    run_distill_async,
+    DistillExecMode, DistillOptions, DistillRunMode, DistillStatus, preview_distill_dry_run,
+    resolve_distill_source, run_distill_async,
 };
 use mesh_distill::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
 use mesh_distill::hw_probe::run_preflight;
@@ -844,17 +844,11 @@ fn run_standalone_distill(
     plugin_args: &mesh_distill::cli::PluginArgs,
     args: DistillArgs,
 ) -> Result<()> {
-    let store = JobStore::open(plugin_args.resolved_jobs_dir()).context("open JobStore")?;
     let json_out = args.json;
+    let source = resolve_distill_source(args.open_traffic, args.tasks, args.holdout_tasks)?;
     let opts = DistillOptions {
         captures: args.captures,
-        source: if args.open_traffic {
-            DistillSource::OpenTraffic {
-                holdout_tasks: args.holdout_tasks,
-            }
-        } else {
-            DistillSource::Benchmark { tasks: args.tasks }
-        },
+        source,
         prepare: PrepareOptions {
             min_drafts: args.min_drafts,
             verification: if args.no_grade_filter {
@@ -905,14 +899,19 @@ fn run_standalone_distill(
             DistillRunMode::Execute
         },
     };
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-    let report = rt.block_on(async move {
-        let sup = build_standalone_supervisor(store, plugin_args).await;
-        run_distill_async(opts, sup, DistillExecMode::StartAndWait).await
-    })?;
+    let report = if opts.run_mode == DistillRunMode::DryRun {
+        preview_distill_dry_run(&opts)?
+    } else {
+        let store = JobStore::open(plugin_args.resolved_jobs_dir()).context("open JobStore")?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        rt.block_on(async move {
+            let sup = build_standalone_supervisor(store, plugin_args).await;
+            run_distill_async(opts, sup, DistillExecMode::StartAndWait).await
+        })?
+    };
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

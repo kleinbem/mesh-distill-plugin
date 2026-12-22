@@ -1,8 +1,9 @@
 //! One-shot end-to-end `#2575`/`#1923` distillation orchestrator (`mesh-distill distill`).
 //!
 //! Composes `#3298` capture preparation (benchmark or `--open-traffic`), a minimum-yield gate,
-//! durable `JobStore` planning, preemptible `TrainerSupervisor` execution, and post-training
-//! cryptographic `bundle-manifest.json` verification.
+//! immutable per-run dataset/artifact directories, durable `JobStore` planning, preemptible
+//! `TrainerSupervisor` execution, and post-training cryptographic `bundle-manifest.json`
+//! verification bound to the settled job ID.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,12 +65,39 @@ pub enum DistillSource {
     },
 }
 
+/// Validate and build a [`DistillSource`] while rejecting incompatible `tasks` / `holdout_tasks`
+/// combinations.
+///
+/// # Errors
+///
+/// Returns an error if `tasks` is passed alongside `open_traffic`, or if `holdout_tasks` is
+/// passed without `open_traffic`.
+pub fn resolve_distill_source(
+    open_traffic: bool,
+    tasks: Option<PathBuf>,
+    holdout_tasks: Option<PathBuf>,
+) -> Result<DistillSource> {
+    if open_traffic {
+        if tasks.is_some() {
+            bail!(
+                "tasks cannot be combined with open_traffic (pass holdout_tasks to block held-out eval/control prompts)"
+            );
+        }
+        Ok(DistillSource::OpenTraffic { holdout_tasks })
+    } else {
+        if holdout_tasks.is_some() {
+            bail!("holdout_tasks is only valid when open_traffic is enabled");
+        }
+        Ok(DistillSource::Benchmark { tasks })
+    }
+}
+
 /// Whether [`run_distill_async`] previews the pipeline without side effects or launches training.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DistillRunMode {
-    /// Preview preparation, yield gate, and job validation in a scratch directory without mutating `work_dir` or `JobStore`.
+    /// Preview preparation, yield gate, and job validation in a private `0700` scratch directory without mutating `work_dir` or `JobStore`.
     DryRun,
-    /// Write `work_dir/prepared`, persist the durable job, and launch training.
+    /// Write an immutable per-run directory under `work_dir/runs/`, persist the durable job, and launch training.
     Execute,
 }
 
@@ -82,7 +110,7 @@ pub struct DistillOptions {
     pub source: DistillSource,
     /// `#3298` preparation filtering, draft recovery, and secret-redaction policy.
     pub prepare: PrepareOptions,
-    /// Root working directory receiving `prepared/` and `artifacts/`.
+    /// Root working directory receiving isolated per-run `runs/<run_id>/{prepared,artifacts}` directories.
     pub work_dir: PathBuf,
     /// Base Hugging Face model ID (e.g. `"Qwen/Qwen3-4B"`).
     pub base_model: String,
@@ -115,10 +143,10 @@ pub struct DistillOptions {
 pub struct DistillReport {
     /// Final or launched pipeline status.
     pub status: DistillStatus,
-    /// Prepared dataset directory (`None` on `--dry-run`, which uses an ephemeral scratch dir).
+    /// Immutable prepared dataset directory for this run (`None` on `--dry-run` or `insufficient_yield`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepared_dir: Option<PathBuf>,
-    /// Artifact output directory (`<work_dir>/artifacts`).
+    /// Immutable artifact output directory for this run (`<work_dir>/runs/<run_id>/artifacts`).
     pub artifacts_dir: PathBuf,
     /// Counters returned by `#3298` capture preparation.
     pub prepare_stats: PrepareStats,
@@ -129,7 +157,7 @@ pub struct DistillReport {
     /// Durable job record once planned/started (`None` on `--dry-run` or `insufficient_yield`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<JobRecord>,
-    /// Cryptographic `bundle-manifest.json` verification report when training finished with a bundle.
+    /// Cryptographic `bundle-manifest.json` verification report when training finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_verification: Option<BundleVerificationReport>,
     /// Concise human-readable status summary.
@@ -141,8 +169,16 @@ struct ScratchDirGuard(PathBuf);
 impl ScratchDirGuard {
     fn create() -> Result<Self> {
         let dir = std::env::temp_dir().join(format!("mesh-distill-dryrun-{}", Uuid::new_v4()));
-        fs::create_dir_all(&dir)
-            .with_context(|| format!("create dry-run scratch dir {}", dir.display()))?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&dir)
+            .with_context(|| format!("create private dry-run scratch dir {}", dir.display()))?;
         Ok(Self(dir))
     }
 
@@ -171,6 +207,7 @@ fn ensure_not_symlink_dir(path: &Path, label: &str) -> Result<()> {
 
 fn validate_distill_inputs(
     opts: &DistillOptions,
+    run_root: &Path,
 ) -> Result<Option<distill_core::PostTrainPipeline>> {
     if opts.captures.is_empty() {
         bail!("at least one capture file is required");
@@ -188,16 +225,16 @@ fn validate_distill_inputs(
     }
     if opts.run_mode == DistillRunMode::Execute {
         ensure_not_symlink_dir(&opts.work_dir, "work_dir")?;
-        ensure_not_symlink_dir(&opts.work_dir.join("prepared"), "prepared dir")?;
-        ensure_not_symlink_dir(&opts.work_dir.join("artifacts"), "artifacts dir")?;
+        ensure_not_symlink_dir(&opts.work_dir.join("runs"), "runs dir")?;
     }
     let post_train = build_post_train_pipeline(opts.post_train.clone())?;
     let probe_spec = build_job_spec(
         opts,
-        opts.work_dir.join("prepared").join("train_sft.jsonl"),
+        run_root.join("prepared").join("train_sft.jsonl"),
         opts.recipe
             .filter(|r| *r == TrainRecipe::SftDpoLora)
-            .map(|_| opts.work_dir.join("prepared").join("train_dpo.jsonl")),
+            .map(|_| run_root.join("prepared").join("train_dpo.jsonl")),
+        run_root.join("artifacts"),
         post_train.clone(),
     );
     probe_spec
@@ -210,12 +247,13 @@ fn build_job_spec(
     opts: &DistillOptions,
     train_sft_path: PathBuf,
     train_dpo_path: Option<PathBuf>,
+    output_dir: PathBuf,
     post_train: Option<distill_core::PostTrainPipeline>,
 ) -> JobSpec {
     let mut spec = JobSpec::new(
         opts.base_model.trim().to_string(),
         train_sft_path,
-        opts.work_dir.join("artifacts"),
+        output_dir,
     );
     spec.base_model_revision = opts
         .base_model_revision
@@ -279,22 +317,30 @@ struct PreparedReady {
     spec: JobSpec,
 }
 
+fn reserve_immutable_run_dir(work_dir: &Path, run_id: &str) -> Result<PathBuf> {
+    let runs_dir = work_dir.join("runs");
+    fs::create_dir_all(&runs_dir)
+        .with_context(|| format!("create runs dir {}", runs_dir.display()))?;
+    let run_root = runs_dir.join(run_id);
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(false);
+    builder
+        .create(&run_root)
+        .with_context(|| format!("reserve immutable run dir {}", run_root.display()))?;
+    Ok(run_root)
+}
+
 fn execute_prepare_and_gate(opts: &DistillOptions) -> Result<PreparedStage> {
-    let post_train = validate_distill_inputs(opts)?;
-    let artifacts_dir = opts.work_dir.join("artifacts");
+    let run_id = format!("distill-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let planned_run_root = opts.work_dir.join("runs").join(&run_id);
+    let post_train = validate_distill_inputs(opts, &planned_run_root)?;
+    let artifacts_dir = planned_run_root.join("artifacts");
     let is_dry_run = opts.run_mode == DistillRunMode::DryRun;
 
-    let scratch_guard = if is_dry_run {
-        Some(ScratchDirGuard::create()?)
-    } else {
-        None
-    };
-    let target_prepared_dir = scratch_guard.as_ref().map_or_else(
-        || opts.work_dir.join("prepared"),
-        |g| g.path().to_path_buf(),
-    );
-
-    let stats = run_prepare_stage(opts, &target_prepared_dir)?;
+    // Prepare in a private 0700 scratch dir first so dry-runs and insufficient-yield runs leave
+    // work_dir untouched and never collide with an earlier running or preempted job's inputs.
+    let scratch_guard = ScratchDirGuard::create()?;
+    let stats = run_prepare_stage(opts, scratch_guard.path())?;
     let dpo_available = stats.kept_dpo_pairs > 0;
     let effective_recipe = match opts.recipe {
         Some(r) => r,
@@ -305,7 +351,7 @@ fn execute_prepare_and_gate(opts: &DistillOptions) -> Result<PreparedStage> {
     if stats.kept_examples < opts.min_examples {
         return Ok(PreparedStage::EarlyReturn(Box::new(DistillReport {
             status: DistillStatus::InsufficientYield,
-            prepared_dir: (!is_dry_run).then_some(target_prepared_dir),
+            prepared_dir: None,
             artifacts_dir,
             min_examples: opts.min_examples,
             recipe: effective_recipe.to_string(),
@@ -322,7 +368,7 @@ fn execute_prepare_and_gate(opts: &DistillOptions) -> Result<PreparedStage> {
     if effective_recipe == TrainRecipe::SftDpoLora && !dpo_available {
         return Ok(PreparedStage::EarlyReturn(Box::new(DistillReport {
             status: DistillStatus::InsufficientYield,
-            prepared_dir: (!is_dry_run).then_some(target_prepared_dir),
+            prepared_dir: None,
             artifacts_dir,
             min_examples: opts.min_examples,
             recipe: effective_recipe.to_string(),
@@ -351,29 +397,77 @@ fn execute_prepare_and_gate(opts: &DistillOptions) -> Result<PreparedStage> {
         })));
     }
 
-    let train_sft_path = target_prepared_dir.join("train_sft.jsonl");
+    let run_root = reserve_immutable_run_dir(&opts.work_dir, &run_id)?;
+    let prepared_dir = run_root.join("prepared");
+    fs::create_dir_all(&prepared_dir)
+        .with_context(|| format!("create prepared dir {}", prepared_dir.display()))?;
+    for entry in fs::read_dir(scratch_guard.path())
+        .with_context(|| format!("list scratch dir {}", scratch_guard.path().display()))?
+    {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            let dest = prepared_dir.join(entry.file_name());
+            fs::copy(entry.path(), &dest).with_context(|| {
+                format!(
+                    "copy prepared dataset file {} -> {}",
+                    entry.path().display(),
+                    dest.display()
+                )
+            })?;
+        }
+    }
+
+    let train_sft_path = prepared_dir.join("train_sft.jsonl");
     let train_dpo_path = (effective_recipe == TrainRecipe::SftDpoLora && dpo_available)
-        .then(|| target_prepared_dir.join("train_dpo.jsonl"));
-    let spec = build_job_spec(opts, train_sft_path, train_dpo_path, post_train);
+        .then(|| prepared_dir.join("train_dpo.jsonl"));
+    let spec = build_job_spec(
+        opts,
+        train_sft_path,
+        train_dpo_path,
+        run_root.join("artifacts"),
+        post_train,
+    );
     spec.validate()
         .map_err(|e| anyhow::anyhow!("invalid planned job spec: {e}"))?;
 
     Ok(PreparedStage::Ready(Box::new(PreparedReady {
-        prepared_dir: target_prepared_dir,
+        prepared_dir,
         stats,
         spec,
     })))
 }
 
-fn verify_bundle_if_present(artifacts_dir: &Path) -> Option<BundleVerificationReport> {
-    let manifest_path = artifacts_dir.join("bundle-manifest.json");
-    if fs::symlink_metadata(&manifest_path).is_err() {
-        return None;
+/// Preview a `--dry-run` distillation without opening `JobStore` or starting a `TrainerSupervisor`.
+///
+/// # Errors
+///
+/// Returns an error if options are invalid or capture preparation fails.
+pub fn preview_distill_dry_run(opts: &DistillOptions) -> Result<DistillReport> {
+    if opts.run_mode != DistillRunMode::DryRun {
+        bail!("preview_distill_dry_run requires DistillRunMode::DryRun");
     }
+    match execute_prepare_and_gate(opts)? {
+        PreparedStage::EarlyReturn(report) => Ok(*report),
+        PreparedStage::Ready(_) => bail!("dry-run unexpectedly reached Ready state"),
+    }
+}
+
+fn verify_bundle_for_job(artifacts_dir: &Path, expected_job_id: &str) -> BundleVerificationReport {
+    let manifest_path = artifacts_dir.join("bundle-manifest.json");
     match verify_bundle_manifest(artifacts_dir) {
-        Ok(report) => Some(report),
-        Err(err) => Some(BundleVerificationReport {
-            status: BundleVerifyStatus::Tampered,
+        Ok(mut report) => {
+            if report.job_id.as_deref() != Some(expected_job_id) {
+                let msg = format!(
+                    "bundle-manifest.json job_id {:?} does not match settled job {:?}",
+                    report.job_id, expected_job_id
+                );
+                report.status = BundleVerifyStatus::Tampered;
+                report.errors.push(msg);
+            }
+            report
+        }
+        Err(err) => BundleVerificationReport {
+            status: BundleVerifyStatus::Incomplete,
             manifest_path,
             bundle_dir: artifacts_dir.to_path_buf(),
             schema_version: 0,
@@ -382,8 +476,8 @@ fn verify_bundle_if_present(artifacts_dir: &Path) -> Option<BundleVerificationRe
             recipe: None,
             gate_decision: None,
             checks: Vec::new(),
-            errors: vec![format!("bundle verification error: {err}")],
-        }),
+            errors: vec![format!("bundle verification failed: {err}")],
+        },
     }
 }
 
@@ -392,27 +486,29 @@ fn summarize_settled_distill(
     bundle_verification: Option<&BundleVerificationReport>,
 ) -> (DistillStatus, String) {
     match final_rec.phase {
-        JobPhase::Succeeded => {
-            if let Some(bv) = bundle_verification
-                && bv.status != BundleVerifyStatus::Verified
-            {
-                (
-                    DistillStatus::Failed,
-                    format!(
-                        "job {} finished ({:?}) but bundle verification returned {:?}: {}",
-                        final_rec.id,
-                        final_rec.phase,
-                        bv.status,
-                        bv.errors.join("; ")
-                    ),
-                )
-            } else {
-                (
-                    DistillStatus::Completed,
-                    format!("job {} completed ({:?})", final_rec.id, final_rec.phase),
-                )
-            }
-        }
+        JobPhase::Succeeded => match bundle_verification {
+            Some(bv) if bv.status == BundleVerifyStatus::Verified => (
+                DistillStatus::Completed,
+                format!("job {} completed and bundle verified", final_rec.id),
+            ),
+            Some(bv) => (
+                DistillStatus::Failed,
+                format!(
+                    "job {} finished ({:?}) but bundle verification returned {:?}: {}",
+                    final_rec.id,
+                    final_rec.phase,
+                    bv.status,
+                    bv.errors.join("; ")
+                ),
+            ),
+            None => (
+                DistillStatus::Failed,
+                format!(
+                    "job {} finished ({:?}) without a verified bundle-manifest.json",
+                    final_rec.id, final_rec.phase
+                ),
+            ),
+        },
         JobPhase::Preempted => (
             DistillStatus::Preempted,
             format!(
@@ -455,8 +551,8 @@ pub async fn run_distill_async(
         .await
         .context("distill plan task join failed")??;
 
-    let started = supervisor.start_job(&planned.id).await?;
     if mode == DistillExecMode::StartDetached {
+        let started = supervisor.start_job(&planned.id).await?;
         return Ok(DistillReport {
             status: DistillStatus::Started,
             prepared_dir: Some(prepared_dir),
@@ -473,14 +569,26 @@ pub async fn run_distill_async(
         });
     }
 
+    // Register Ctrl-C handling before start_job spawns the worker process group.
+    let (sig_tx, mut sig_rx) = tokio::sync::oneshot::channel::<()>();
+    let sig_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = sig_tx.send(());
+        }
+    });
+    tokio::task::yield_now().await;
+
+    let _ = supervisor.start_job(&planned.id).await?;
     let sup_for_settle = supervisor.clone();
     let id_for_settle = planned.id.clone();
     let mut settle_task =
         tokio::spawn(async move { sup_for_settle.wait_until_settled(&id_for_settle).await });
     let final_rec = tokio::select! {
-        settled = &mut settle_task => settled.context("join distill settlement task")??,
-        sig = tokio::signal::ctrl_c() => {
-            sig.context("install Ctrl-C handler")?;
+        settled = &mut settle_task => {
+            sig_task.abort();
+            settled.context("join distill settlement task")??
+        }
+        _ = &mut sig_rx => {
             let _ = supervisor.preempt_active("interrupted by Ctrl-C").await;
             supervisor.shutdown().await;
             settle_task.await.context("join distill settlement after Ctrl-C")??
@@ -489,9 +597,12 @@ pub async fn run_distill_async(
 
     let bundle_verification = if final_rec.phase == JobPhase::Succeeded {
         let art = artifacts_dir.clone();
-        tokio::task::spawn_blocking(move || verify_bundle_if_present(&art))
-            .await
-            .context("distill bundle verify join failed")?
+        let expected_id = final_rec.id.as_str().to_string();
+        Some(
+            tokio::task::spawn_blocking(move || verify_bundle_for_job(&art, &expected_id))
+                .await
+                .context("distill bundle verify join failed")?,
+        )
     } else {
         None
     };

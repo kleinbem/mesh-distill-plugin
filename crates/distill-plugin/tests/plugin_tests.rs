@@ -270,14 +270,14 @@ fn setup_distill_fixture(dir: &Path) -> (PathBuf, PathBuf) {
 fn cli_distill_dry_run_and_yield_gate_leave_work_dir_untouched() {
     let dir = tempdir().expect("tempdir");
     let (tasks, capture) = setup_distill_fixture(dir.path());
-    let jobs_dir = dir.path().join("jobs");
     let dry_work = dir.path().join("dry-work");
+    let nested_jobs_dir = dry_work.join("nested-jobs");
     let bin = env!("CARGO_BIN_EXE_mesh-distill");
 
     let dry_ok = std::process::Command::new(bin)
         .args([
             "--jobs-dir",
-            &jobs_dir.display().to_string(),
+            &nested_jobs_dir.display().to_string(),
             "distill",
             "--capture",
             &capture.display().to_string(),
@@ -300,12 +300,32 @@ fn cli_distill_dry_run_and_yield_gate_leave_work_dir_untouched() {
     let dry_json: Value = serde_json::from_slice(&dry_ok.stdout).expect("dry json");
     assert_eq!(dry_json["status"], "dry_run_ready");
     assert_eq!(dry_json["prepare_stats"]["kept_examples"], 2);
-    assert!(!dry_work.exists(), "dry-run must not mutate work_dir");
+    assert!(
+        !dry_work.exists(),
+        "dry-run must not create work_dir or nested jobs_dir"
+    );
+
+    // Incompatible --open-traffic + --tasks must be rejected.
+    let bad_combo = std::process::Command::new(bin)
+        .args([
+            "distill",
+            "--capture",
+            &capture.display().to_string(),
+            "--open-traffic",
+            "--tasks",
+            &tasks.display().to_string(),
+            "--work-dir",
+            &dry_work.display().to_string(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("distill bad combo");
+    assert!(!bad_combo.status.success());
 
     let low_yield = std::process::Command::new(bin)
         .args([
             "--jobs-dir",
-            &jobs_dir.display().to_string(),
+            &nested_jobs_dir.display().to_string(),
             "distill",
             "--capture",
             &capture.display().to_string(),
@@ -346,38 +366,51 @@ fn cli_distill_end_to_end_runs_worker_and_verifies_bundle_manifest() {
          (out / 'worker-metrics.json').write_text(json.dumps({'elapsed_secs':1.0,'tokens_per_sec':123.4}), encoding='utf-8')\n",
     )
     .unwrap();
-    let live = std::process::Command::new(bin)
-        .args([
-            "--jobs-dir",
-            &jobs_dir.display().to_string(),
-            "--worker-python",
-            &PYTHON_BIN.display().to_string(),
-            "--worker-script",
-            &fake_worker.display().to_string(),
-            "--no-preempt",
-            "distill",
-            "--capture",
-            &capture.display().to_string(),
-            "--tasks",
-            &tasks.display().to_string(),
-            "--work-dir",
-            &live_work.display().to_string(),
-            "--min-examples",
-            "2",
-            "--json",
-        ])
-        .output()
-        .expect("distill live");
-    assert!(
-        live.status.success(),
-        "live distill failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&live.stdout),
-        String::from_utf8_lossy(&live.stderr)
+    let run_once = || {
+        let out = std::process::Command::new(bin)
+            .args([
+                "--jobs-dir",
+                &jobs_dir.display().to_string(),
+                "--worker-python",
+                &PYTHON_BIN.display().to_string(),
+                "--worker-script",
+                &fake_worker.display().to_string(),
+                "--no-preempt",
+                "distill",
+                "--capture",
+                &capture.display().to_string(),
+                "--tasks",
+                &tasks.display().to_string(),
+                "--work-dir",
+                &live_work.display().to_string(),
+                "--min-examples",
+                "2",
+                "--json",
+            ])
+            .output()
+            .expect("distill live");
+        assert!(
+            out.status.success(),
+            "live distill failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).expect("live json")
+    };
+    let first = run_once();
+    let second = run_once();
+    assert_eq!(first["status"], "completed");
+    assert_eq!(first["job"]["phase"], "succeeded");
+    assert_eq!(first["bundle_verification"]["status"], "verified");
+    assert_eq!(first["bundle_verification"]["job_id"], first["job"]["id"]);
+    assert_ne!(
+        first["artifacts_dir"], second["artifacts_dir"],
+        "reusing work_dir must isolate per-run artifacts_dir"
     );
-    let live_json: Value = serde_json::from_slice(&live.stdout).expect("live json");
-    assert_eq!(live_json["status"], "completed");
-    assert_eq!(live_json["job"]["phase"], "succeeded");
-    assert_eq!(live_json["bundle_verification"]["status"], "verified");
+    assert_ne!(
+        first["prepared_dir"], second["prepared_dir"],
+        "reusing work_dir must isolate per-run prepared_dir"
+    );
 }
 
 #[cfg(unix)]
