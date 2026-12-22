@@ -291,7 +291,7 @@ fn strip_sql_comments_and_literals(sql: &str) -> String {
                 i = (i + 2).min(bytes.len());
                 out.push(' ');
             }
-            quote @ (b'\'' | b'"') => {
+            quote @ (b'\'' | b'"' | b'`') => {
                 out.push(char::from(quote));
                 i += 1;
                 while i < bytes.len() {
@@ -306,6 +306,18 @@ fn strip_sql_comments_and_literals(sql: &str) -> String {
                     i += 1;
                 }
                 out.push(char::from(quote));
+            }
+            b'[' => {
+                out.push('[');
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b']' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push(']');
             }
             _ => {
                 let ch = sql[i..].chars().next().unwrap_or(' ');
@@ -349,11 +361,13 @@ fn contains_forbidden_jq_ident(expr: &str) -> bool {
     let mut i = 0;
     let mut in_string = false;
     let mut interp_depths: Vec<u32> = Vec::new();
+    let mut delim_stack: Vec<u8> = Vec::new();
     while i < bytes.len() {
         if in_string {
             if bytes[i] == b'\\' {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
                     interp_depths.push(1);
+                    delim_stack.push(b'(');
                     in_string = false;
                 }
                 i = (i + 2).min(bytes.len());
@@ -377,11 +391,31 @@ fn contains_forbidden_jq_ident(expr: &str) -> bool {
                 *depth -= 1;
                 if *depth == 0 {
                     interp_depths.pop();
+                    if delim_stack.last() == Some(&b'(') {
+                        delim_stack.pop();
+                    }
                     in_string = true;
                     i += 1;
                     continue;
                 }
             }
+        }
+        if matches!(bytes[i], b'{' | b'[' | b'(') {
+            delim_stack.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        if matches!(bytes[i], b'}' | b']' | b')') {
+            let expected_open = match bytes[i] {
+                b'}' => b'{',
+                b']' => b'[',
+                _ => b'(',
+            };
+            if delim_stack.last() == Some(&expected_open) {
+                delim_stack.pop();
+            }
+            i += 1;
+            continue;
         }
         let prev_blocks = i > 0
             && matches!(
@@ -395,7 +429,12 @@ fn contains_forbidden_jq_ident(expr: &str) -> bool {
                     let next_word = end < bytes.len()
                         && matches!(bytes[end], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_');
                     if !next_word {
-                        return true;
+                        let is_obj_key = !tok.starts_with(b"$")
+                            && delim_stack.last() == Some(&b'{')
+                            && is_jq_object_key(bytes, i, end);
+                        if !is_obj_key {
+                            return true;
+                        }
                     }
                 }
             }
@@ -403,6 +442,22 @@ fn contains_forbidden_jq_ident(expr: &str) -> bool {
         i += 1;
     }
     false
+}
+
+fn is_jq_object_key(bytes: &[u8], start: usize, end: usize) -> bool {
+    let next_non_ws = bytes[end..]
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace());
+    if next_non_ws == Some(b':') {
+        return true;
+    }
+    let prev_non_ws = bytes[..start]
+        .iter()
+        .rev()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace());
+    matches!(prev_non_ws, Some(b'{' | b',')) && matches!(next_non_ws, Some(b',' | b'}'))
 }
 
 fn check_jq_safety(expr: &str) -> Result<(), (String, bool)> {
@@ -419,8 +474,13 @@ fn run_sql_case(setup_sql: &str, query: &str) -> Result<Value, String> {
     let mut conn = Connection::open_in_memory().map_err(|e| format!("sqlite open: {e}"))?;
     conn.execute_batch(setup_sql)
         .map_err(|e| format!("sqlite setup error: {e}"))?;
-    conn.execute_batch("PRAGMA query_only = ON;")
+    conn.execute_batch("PRAGMA hard_heap_limit = 67108864; PRAGMA query_only = ON;")
         .map_err(|e| format!("sqlite query_only error: {e}"))?;
+    conn.set_limit(
+        rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
+        i32::try_from(MAX_SUBPROCESS_BYTES).unwrap_or(i32::MAX),
+    )
+    .map_err(|e| format!("sqlite limit error: {e}"))?;
 
     let start = Instant::now();
     let mut vm_ops: i64 = 0;
@@ -442,6 +502,8 @@ fn run_sql_case(setup_sql: &str, query: &str) -> Result<Value, String> {
     let mut rows = stmt.query([]).map_err(|e| format!("sqlite error: {e}"))?;
     let mut out_rows = Vec::new();
     let mut row_steps: i64 = 0;
+    let mut total_bytes: usize = 0;
+    let max_bytes = usize::try_from(MAX_SUBPROCESS_BYTES).unwrap_or(usize::MAX);
 
     while let Some(row) = rows.next().map_err(|e| format!("sqlite error: {e}"))? {
         row_steps += 1;
@@ -453,6 +515,16 @@ fn run_sql_case(setup_sql: &str, query: &str) -> Result<Value, String> {
             let vref = row
                 .get_ref(col)
                 .map_err(|e| format!("sqlite column error: {e}"))?;
+            let cell_bytes = match vref {
+                ValueRef::Null => 4,
+                ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+                ValueRef::Text(bytes) => bytes.len(),
+                ValueRef::Blob(bytes) => bytes.len().saturating_mul(2),
+            };
+            total_bytes = total_bytes
+                .checked_add(cell_bytes)
+                .filter(|&n| n <= max_bytes)
+                .ok_or_else(|| "sqlite result exceeded byte limit".to_string())?;
             let json_val = match vref {
                 ValueRef::Null => Value::Null,
                 ValueRef::Integer(i) => Value::Number(i.into()),
@@ -482,45 +554,67 @@ fn run_piped_with_timeout(
     let out_thr = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(p) = out_pipe {
-            let _ = p.take(MAX_SUBPROCESS_BYTES).read_to_end(&mut buf);
+            let _ = p.take(MAX_SUBPROCESS_BYTES + 1).read_to_end(&mut buf);
         }
         buf
     });
     let err_thr = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(p) = err_pipe {
-            let _ = p.take(MAX_SUBPROCESS_BYTES).read_to_end(&mut buf);
+            let _ = p.take(MAX_SUBPROCESS_BYTES + 1).read_to_end(&mut buf);
         }
         buf
     });
 
     let start = Instant::now();
+    let mut exit_status = None;
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() >= timeout => {
+        if exit_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => exit_status = Some(status),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("try_wait failed: {e}"));
+                }
+            }
+        }
+        if let Some(status) = exit_status
+            && out_thr.is_finished()
+            && err_thr.is_finished()
+            && stdin_thr
+                .as_ref()
+                .is_none_or(std::thread::JoinHandle::is_finished)
+        {
+            break status;
+        }
+        if start.elapsed() >= timeout {
+            if exit_status.is_none() {
                 let _ = child.kill();
                 let _ = child.wait();
-                if let Some(t) = stdin_thr {
-                    let _ = t.join();
-                }
-                // Do not join stdout/stderr reader threads on timeout: a forked
-                // grandchild holding the pipe open would block `read_to_end`.
-                drop(out_thr);
-                drop(err_thr);
-                return Err("execution timed out".to_string());
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(e) => return Err(format!("try_wait failed: {e}")),
+            // Do not join reader threads on timeout: a forked grandchild
+            // holding the pipe open would block `read_to_end`.
+            drop(stdin_thr);
+            drop(out_thr);
+            drop(err_thr);
+            return Err("execution timed out".to_string());
         }
+        std::thread::sleep(Duration::from_millis(5));
     };
     if let Some(t) = stdin_thr {
         let _ = t.join();
     }
+    let stdout = out_thr.join().unwrap_or_default();
+    let stderr = err_thr.join().unwrap_or_default();
+    if stdout.len() as u64 > MAX_SUBPROCESS_BYTES || stderr.len() as u64 > MAX_SUBPROCESS_BYTES {
+        return Err("subprocess output exceeded byte limit".to_string());
+    }
     Ok(std::process::Output {
         status,
-        stdout: out_thr.join().unwrap_or_default(),
-        stderr: err_thr.join().unwrap_or_default(),
+        stdout,
+        stderr,
     })
 }
 
@@ -808,7 +902,13 @@ fn run_verified_solution(
     let preflight = match exec_kind {
         ExecKind::Sql => check_sql_safety(solution),
         ExecKind::Jq => check_jq_safety(solution),
-        ExecKind::Python => Ok(()),
+        ExecKind::Python => {
+            if public_cases.is_empty() {
+                run_python_cases(solution, &[]).map(|_| ())
+            } else {
+                Ok(())
+            }
+        }
     };
     if let Err((err, is_viol)) = preflight {
         reasons.push(err);
@@ -1047,5 +1147,123 @@ mod tests {
             err.0.contains("MemoryError"),
             "expected MemoryError, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn sql_safety_allows_bracketed_and_backtick_identifiers() {
+        assert!(check_sql_safety("SELECT [update], `delete;drop` FROM t").is_ok());
+        assert!(check_sql_safety("SELECT `a``update` FROM t").is_ok());
+        assert!(check_sql_safety("UPDATE t SET x = 1").is_err());
+    }
+
+    #[test]
+    fn jq_safety_allows_object_keys_but_rejects_host_calls() {
+        assert!(check_jq_safety("{env}").is_ok());
+        assert!(check_jq_safety("{ env , a: 1 }").is_ok());
+        assert!(check_jq_safety(r#"{"env": .env, env: 1}"#).is_ok());
+        assert!(check_jq_safety(r#""\({env})""#).is_ok());
+
+        assert!(check_jq_safety("{k: env}").is_err());
+        assert!(check_jq_safety("{a: (1, env, 2)}").is_err());
+        assert!(check_jq_safety(r#""\(env)""#).is_err());
+    }
+
+    #[test]
+    fn sqlite_rejects_oversized_result_bytes() {
+        let setup = "CREATE TABLE t (b BLOB); INSERT INTO t VALUES (zeroblob(600000)); INSERT INTO t VALUES (zeroblob(600000));";
+        let err = run_sql_case(setup, "SELECT b FROM t").expect_err("over-limit result must fail");
+        assert!(
+            err.contains("byte limit") || err.contains("string or blob too big"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn piped_timeout_rejects_overflow_and_grandchild_open_pipe() {
+        let child = Command::new("python3")
+            .args([
+                "-c",
+                "import sys; sys.stdout.buffer.write(b'a' * (1024 * 1024 + 8))",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn python3");
+        let err = run_piped_with_timeout(child, Vec::new(), Duration::from_secs(2))
+            .expect_err("over-limit output must fail");
+        assert!(err.contains("byte limit"), "unexpected error: {err}");
+
+        let started = Instant::now();
+        let child = Command::new("sh")
+            .args(["-c", "sleep 30 & exit 0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let err = run_piped_with_timeout(child, Vec::new(), Duration::from_millis(200))
+            .expect_err("inherited open pipe must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn python_hidden_only_task_validates_ast_before_scoring() {
+        let task = Task {
+            id: "py-hidden-only".to_string(),
+            split: distill_core::Split::Eval,
+            prompt: "return x + 1".to_string(),
+            system_prompt: None,
+            spec: distill_core::TaskSpec::Control {
+                answer_any: Vec::new(),
+                answer_forbidden: Vec::new(),
+            },
+            raw_json: Value::Null,
+        };
+        let hidden = vec![ExecCase {
+            input: Some(serde_json::json!(1)),
+            setup_sql: None,
+            expected: serde_json::json!(2),
+        }];
+
+        let bad_raw = serde_json::json!({
+            "kind": "python",
+            "solution": "def broken(:",
+            "why": "increment input"
+        })
+        .to_string();
+        let bad_res = grade_exec_task(
+            &task,
+            ExecKind::Python,
+            SchemaMode::Compact,
+            &[],
+            &hidden,
+            &bad_raw,
+        );
+        assert_eq!(bad_res.score, 40);
+        assert!(!bad_res.checks["safe_and_valid"]);
+        assert!(!bad_res.checks["public_pass"]);
+        assert!(bad_res.should_escalate);
+
+        let good_raw = serde_json::json!({
+            "kind": "python",
+            "solution": "def solve(data):\n    return data + 1\n",
+            "why": "increment input"
+        })
+        .to_string();
+        let good_res = grade_exec_task(
+            &task,
+            ExecKind::Python,
+            SchemaMode::Compact,
+            &[],
+            &hidden,
+            &good_raw,
+        );
+        assert_eq!(good_res.score, 100);
+        assert!(!good_res.should_escalate);
     }
 }

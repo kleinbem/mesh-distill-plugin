@@ -72,7 +72,7 @@ libc = "0.2"
 # v0.81.0 release commit (includes Mesh-LLM/mesh-llm#3298 and Mesh-LLM/mesh-llm#3316).
 mesh-llm-plugin = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "ad237997506ee31297749f656483ab0c14fd093f" }
 regex = "1"
-rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks", "limits"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
