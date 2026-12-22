@@ -199,7 +199,7 @@ class MlxLoraWorkerTests(unittest.TestCase):
                 "-c",
                 (
                     "print('Iter 5: Train loss 0.75, Tokens/sec 400.0, Peak mem 5.5 GB')\n"
-                    "print('Iter 10: Train loss 0.50, Tokens/sec 600.0, Peak mem 6.0 GB')"
+                    "print('Iter 10: Train loss 0.50, Tokens/sec 600.0, peak 6.0 GB')"
                 ),
             ],
             progress_stage="sft",
@@ -208,7 +208,7 @@ class MlxLoraWorkerTests(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertEqual(tel["tokens_per_sec_samples"], [400.0, 600.0])
-        self.assertEqual(tel["peak_mem_mib"], 6144)
+        self.assertEqual(tel["peak_mem_mib"], 5722)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -398,30 +398,69 @@ def run_training(config: dict[str, Any]) -> dict[str, Any]:
         callbacks=callbacks,
     )
     resume_ckpt = config.get("resume_from_checkpoint")
+    start_tokens = 0
+    start_epoch = 0.0
+    if resume_ckpt:
+        state_file = Path(str(resume_ckpt)) / "trainer_state.json"
+        if state_file.is_file():
+            try:
+                prev_state = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(prev_state, dict):
+                    prev_tok = prev_state.get("num_input_tokens_seen", 0)
+                    if (
+                        isinstance(prev_tok, (int, float))
+                        and not isinstance(prev_tok, bool)
+                        and prev_tok > 0
+                    ):
+                        start_tokens = int(prev_tok)
+                    prev_ep = prev_state.get("epoch", 0.0)
+                    if (
+                        isinstance(prev_ep, (int, float))
+                        and not isinstance(prev_ep, bool)
+                        and math.isfinite(prev_ep)
+                        and prev_ep > 0.0
+                    ):
+                        start_epoch = float(prev_ep)
+            except (OSError, json.JSONDecodeError):
+                pass
     train_output = trainer.train(resume_from_checkpoint=resume_ckpt)
     wall_secs = round(time.monotonic() - t0, 2)
     raw_seen = getattr(trainer.state, "num_input_tokens_seen", 0)
-    if isinstance(raw_seen, (int, float)) and not isinstance(raw_seen, bool) and raw_seen > 0:
-        trained_tokens = int(raw_seen)
+    if (
+        isinstance(raw_seen, (int, float))
+        and not isinstance(raw_seen, bool)
+        and int(raw_seen) > start_tokens
+    ):
+        trained_tokens = int(raw_seen) - start_tokens
     else:
         raw_metric_tokens = train_output.metrics.get("num_tokens")
         if (
             isinstance(raw_metric_tokens, (int, float))
             and not isinstance(raw_metric_tokens, bool)
-            and raw_metric_tokens > 0
+            and int(raw_metric_tokens) > start_tokens
         ):
-            trained_tokens = int(raw_metric_tokens)
+            trained_tokens = int(raw_metric_tokens) - start_tokens
         else:
-            epochs_done = train_output.metrics.get("epoch", preset["epochs"])
-            epochs_f = (
-                float(epochs_done)
-                if isinstance(epochs_done, (int, float))
-                and not isinstance(epochs_done, bool)
-                and math.isfinite(epochs_done)
-                and epochs_done > 0
-                else float(preset["epochs"])
-            )
-            trained_tokens = round(epoch_tokens * epochs_f)
+            state_epoch = getattr(trainer.state, "epoch", None)
+            if (
+                isinstance(state_epoch, (int, float))
+                and not isinstance(state_epoch, bool)
+                and math.isfinite(state_epoch)
+                and state_epoch > 0.0
+            ):
+                final_epoch = float(state_epoch)
+            else:
+                epochs_done = train_output.metrics.get("epoch", preset["epochs"])
+                final_epoch = (
+                    float(epochs_done)
+                    if isinstance(epochs_done, (int, float))
+                    and not isinstance(epochs_done, bool)
+                    and math.isfinite(epochs_done)
+                    and epochs_done > 0
+                    else float(preset["epochs"])
+                )
+            delta_epochs = max(0.0, final_epoch - start_epoch)
+            trained_tokens = round(epoch_tokens * delta_epochs)
     tokens_per_sec = compute_tokens_per_sec(trained_tokens, wall_secs)
 
     import shutil
