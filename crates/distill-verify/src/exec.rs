@@ -291,7 +291,7 @@ fn strip_sql_comments_and_literals(sql: &str) -> String {
                 i = (i + 2).min(bytes.len());
                 out.push(' ');
             }
-            quote @ (b'\'' | b'"' | b'`') => {
+            quote @ (b'\'' | b'"') => {
                 out.push(char::from(quote));
                 i += 1;
                 while i < bytes.len() {
@@ -307,17 +307,37 @@ fn strip_sql_comments_and_literals(sql: &str) -> String {
                 }
                 out.push(char::from(quote));
             }
-            b'[' => {
-                out.push('[');
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b']' {
-                        i += 1;
+            b'`' => {
+                out.push('`');
+                let mut j = i + 1;
+                let mut closed = false;
+                while j < bytes.len() {
+                    if bytes[j] == b'`' {
+                        if j + 1 < bytes.len() && bytes[j + 1] == b'`' {
+                            j += 2;
+                            continue;
+                        }
+                        j += 1;
+                        closed = true;
                         break;
                     }
+                    j += 1;
+                }
+                if closed {
+                    out.push('`');
+                    i = j;
+                } else {
                     i += 1;
                 }
-                out.push(']');
+            }
+            b'[' => {
+                out.push('[');
+                if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b']') {
+                    out.push(']');
+                    i = i + 1 + rel_end + 1;
+                } else {
+                    i += 1;
+                }
             }
             _ => {
                 let ch = sql[i..].chars().next().unwrap_or(' ');
@@ -348,6 +368,62 @@ fn check_sql_safety(sql: &str) -> Result<(), (String, bool)> {
     Ok(())
 }
 
+fn strip_jq_comments(expr: &str) -> String {
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut interp_depths: Vec<u32> = Vec::new();
+    while i < bytes.len() {
+        if in_string {
+            if bytes[i] == b'\\' {
+                out.push('\\');
+                i += 1;
+                if let Some(ch) = expr[i..].chars().next() {
+                    if ch == '(' {
+                        interp_depths.push(1);
+                        in_string = false;
+                    }
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_string = false;
+                out.push('"');
+                i += 1;
+                continue;
+            }
+        } else if bytes[i] == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        } else if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        } else if let Some(depth) = interp_depths.last_mut() {
+            if bytes[i] == b'(' {
+                *depth += 1;
+            } else if bytes[i] == b')' {
+                *depth -= 1;
+                if *depth == 0 {
+                    interp_depths.pop();
+                    in_string = true;
+                }
+            }
+        }
+        let ch = expr[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn contains_forbidden_jq_ident(expr: &str) -> bool {
     const FORBIDDEN: &[&[u8]] = &[
         b"env",
@@ -357,7 +433,8 @@ fn contains_forbidden_jq_ident(expr: &str) -> bool {
         b"import",
         b"include",
     ];
-    let bytes = expr.as_bytes();
+    let stripped = strip_jq_comments(expr);
+    let bytes = stripped.as_bytes();
     let mut i = 0;
     let mut in_string = false;
     let mut interp_depths: Vec<u32> = Vec::new();
@@ -470,6 +547,18 @@ fn check_jq_safety(expr: &str) -> Result<(), (String, bool)> {
     Ok(())
 }
 
+fn utf8_lossy_len(bytes: &[u8]) -> usize {
+    bytes
+        .utf8_chunks()
+        .map(|chunk| {
+            chunk
+                .valid()
+                .len()
+                .saturating_add(if chunk.invalid().is_empty() { 0 } else { 3 })
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
 fn run_sql_case(setup_sql: &str, query: &str) -> Result<Value, String> {
     let mut conn = Connection::open_in_memory().map_err(|e| format!("sqlite open: {e}"))?;
     conn.execute_batch(setup_sql)
@@ -518,7 +607,7 @@ fn run_sql_case(setup_sql: &str, query: &str) -> Result<Value, String> {
             let cell_bytes = match vref {
                 ValueRef::Null => 4,
                 ValueRef::Integer(_) | ValueRef::Real(_) => 8,
-                ValueRef::Text(bytes) => bytes.len(),
+                ValueRef::Text(bytes) => utf8_lossy_len(bytes),
                 ValueRef::Blob(bytes) => bytes.len().saturating_mul(2),
             };
             total_bytes = total_bytes
@@ -1153,6 +1242,8 @@ mod tests {
     fn sql_safety_allows_bracketed_and_backtick_identifiers() {
         assert!(check_sql_safety("SELECT [update], `delete;drop` FROM t").is_ok());
         assert!(check_sql_safety("SELECT `a``update` FROM t").is_ok());
+        assert!(check_sql_safety("SELECT 1 [ ; DROP TABLE t").is_err());
+        assert!(check_sql_safety("SELECT 1 ` ; DROP TABLE t").is_err());
         assert!(check_sql_safety("UPDATE t SET x = 1").is_err());
     }
 
@@ -1160,10 +1251,12 @@ mod tests {
     fn jq_safety_allows_object_keys_but_rejects_host_calls() {
         assert!(check_jq_safety("{env}").is_ok());
         assert!(check_jq_safety("{ env , a: 1 }").is_ok());
+        assert!(check_jq_safety("{ # comment\n env , a: 1 }").is_ok());
         assert!(check_jq_safety(r#"{"env": .env, env: 1}"#).is_ok());
         assert!(check_jq_safety(r#""\({env})""#).is_ok());
 
         assert!(check_jq_safety("{k: env}").is_err());
+        assert!(check_jq_safety("{a: # {\nenv, b: 1}").is_err());
         assert!(check_jq_safety("{a: (1, env, 2)}").is_err());
         assert!(check_jq_safety(r#""\(env)""#).is_err());
     }
@@ -1176,12 +1269,19 @@ mod tests {
             err.contains("byte limit") || err.contains("string or blob too big"),
             "unexpected error: {err}"
         );
+
+        let err = run_sql_case(
+            "",
+            "SELECT CAST(replace(hex(zeroblob(400000)), '00', x'80') AS TEXT)",
+        )
+        .expect_err("lossy UTF-8 expansion over 1 MiB must fail");
+        assert!(err.contains("byte limit"), "unexpected error: {err}");
     }
 
     #[cfg(unix)]
     #[test]
     fn piped_timeout_rejects_overflow_and_grandchild_open_pipe() {
-        let child = Command::new("python3")
+        let child = Command::new(&*PYTHON_BIN)
             .args([
                 "-c",
                 "import sys; sys.stdout.buffer.write(b'a' * (1024 * 1024 + 8))",
@@ -1189,7 +1289,7 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn python3");
+            .expect("spawn python");
         let err = run_piped_with_timeout(child, Vec::new(), Duration::from_secs(2))
             .expect_err("over-limit output must fail");
         assert!(err.contains("byte limit"), "unexpected error: {err}");
