@@ -521,7 +521,10 @@ async fn finished_worker_is_marked_succeeded_not_preempted_when_inference_arrive
     sup.apply_observation_batch(make_obs_batch(1, 99, true))
         .await;
 
-    let final_rec = store.load(&planned.id).unwrap();
+    let final_rec = timeout(Duration::from_secs(10), sup.wait_until_settled(&planned.id))
+        .await
+        .expect("wait_until_settled timed out")
+        .unwrap();
     assert_eq!(final_rec.phase, JobPhase::Succeeded);
     assert_eq!(final_rec.preempt_count, 0);
 
