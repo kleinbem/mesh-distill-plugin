@@ -750,3 +750,64 @@ fn verify_bundle_manifest_blocks_path_traversal_empty_manifests_and_symlinks() {
         ));
     }
 }
+
+#[test]
+fn verify_bundle_manifest_uses_recorded_adapter_rel_dir_and_rejects_tree_symlinks() {
+    let dir = tempdir().expect("tempdir");
+    let sft = dir.path().join("train_sft.jsonl");
+    let empty_dpo = dir.path().join("train_dpo.jsonl");
+    let out_dir = dir.path().join("bundle-empty-dpo");
+    let sft_adapter = out_dir.join("sft").join("adapter");
+    fs::create_dir_all(&sft_adapter).unwrap();
+    fs::write(&sft, "{\"messages\":[]}\n").unwrap();
+    fs::write(&empty_dpo, "").unwrap();
+    fs::write(sft_adapter.join("adapter_model.safetensors"), b"sft-ok").unwrap();
+    fs::write(sft_adapter.join("tokenizer_config.json"), b"{\"bos\":1}").unwrap();
+
+    // Empty DPO input configured (`sft-dpo-lora`), but SFT adapter was selected: must verify as Verified.
+    let mut spec = JobSpec::new("Qwen/Qwen3-4B".to_string(), sft, out_dir.clone());
+    spec.train_dpo_path = Some(empty_dpo);
+    let id = JobId::try_new("job-empty-dpo").unwrap();
+    let manifest = assemble_and_write_bundle_manifest(&BundleAssemblyInput {
+        job_id: &id,
+        spec: &spec,
+        adapter_dir: &sft_adapter,
+        quant_gguf_path: None,
+        quant_gguf_sha256: None,
+        gate_decision: Some("GO"),
+        promoted_slot_active: None,
+        supervisor_elapsed_secs: Some(3.0),
+        peak_temp_celsius: None,
+        peak_power_mw: None,
+    })
+    .unwrap();
+    assert_eq!(manifest.adapter_rel_dir.as_deref(), Some("sft/adapter"));
+    assert!(manifest.train_dpo_sha256.is_some());
+
+    let ok_rep = verify_bundle_manifest(&out_dir).unwrap();
+    assert_eq!(ok_rep.status, BundleVerifyStatus::Verified);
+
+    // Symlink injected inside adapter directory must be rejected as Tampered even if regular files match.
+    #[cfg(unix)]
+    {
+        let extra_target = dir.path().join("outside.txt");
+        fs::write(&extra_target, b"secret").unwrap();
+        let sym_in_adapter = sft_adapter.join("sneaky-link");
+        std::os::unix::fs::symlink(&extra_target, &sym_in_adapter).unwrap();
+        let sym_rep = verify_bundle_manifest(&out_dir).unwrap();
+        assert_eq!(sym_rep.status, BundleVerifyStatus::Tampered);
+        assert!(sym_rep.errors.iter().any(|e| e.contains("symlink")));
+        fs::remove_file(&sym_in_adapter).unwrap();
+    }
+
+    // Genuinely missing trained DPO adapter (`adapter_rel_dir = Some("dpo/adapter")`) -> Incomplete.
+    let mut dpo_manifest = manifest;
+    dpo_manifest.adapter_rel_dir = Some("dpo/adapter".to_string());
+    fs::write(
+        out_dir.join("bundle-manifest.json"),
+        serde_json::to_vec_pretty(&dpo_manifest).unwrap(),
+    )
+    .unwrap();
+    let missing_dpo = verify_bundle_manifest(&out_dir).unwrap();
+    assert_eq!(missing_dpo.status, BundleVerifyStatus::Incomplete);
+}

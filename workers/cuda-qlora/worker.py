@@ -126,10 +126,10 @@ def _write_worker_metrics(
     stage_tps: list[float] = []
     stage_tokens: list[tuple[int, float]] = []
     all_stages_have_token_counts = True
-    for cfg_path in (
-        out_dir / "sft" / "run_config.json",
-        out_dir / "dpo" / "dpo_config.json",
-    ):
+    stage_configs = [out_dir / "sft" / "run_config.json"]
+    if train_dpo_sha256:
+        stage_configs.append(out_dir / "dpo" / "dpo_config.json")
+    for cfg_path in stage_configs:
         if cfg_path.is_symlink() or not cfg_path.is_file():
             continue
         try:

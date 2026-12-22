@@ -294,6 +294,9 @@ pub struct BundleManifest {
     pub quant_gguf_sha256: Option<String>,
     /// Byte length of the exported GGUF artifact.
     pub quant_gguf_bytes: Option<u64>,
+    /// Relative bundle directory of the selected adapter hashed in `adapter_hashes` (e.g. `"sft/adapter"` or `"dpo/adapter"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_rel_dir: Option<String>,
     /// Relative filename -> SHA-256 map for `SafeTensors` adapter files.
     pub adapter_hashes: BTreeMap<String, String>,
     /// Relative filename -> SHA-256 map for fused `SafeTensors` checkpoint files.

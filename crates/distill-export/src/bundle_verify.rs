@@ -1,19 +1,20 @@
 //! Pure-Rust cryptographic verifier for `#1923` `bundle-manifest.json` artifacts.
 //!
-//! Validates manifest schema, SHA-256 hex well-formedness, symlink safety, adapter and fused
-//! `SafeTensors` directory trees, composite tokenizer fingerprint, and quantized GGUF byte size,
-//! whole-file SHA-256, and GGUF binary header integrity.
+//! Validates manifest schema, SHA-256 hex well-formedness, anchored non-symlink directory
+//! traversal (`openat(..., O_NOFOLLOW | O_DIRECTORY)` on Unix), adapter and fused `SafeTensors`
+//! trees (rejecting symlinks and special entries), composite tokenizer fingerprint, and quantized
+//! GGUF byte size, whole-file SHA-256, and binary header integrity on the same opened handle.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
-use distill_core::{BundleManifest, hash_directory, sha256_reader};
+use distill_core::{BundleManifest, sha256_bytes, sha256_reader};
 use serde::{Deserialize, Serialize};
 
-use crate::bundle::compute_tokenizer_sha256;
-use crate::gguf::{ExportError, open_regular_readonly_nofollow, verify_gguf_header_on_file};
+use crate::bundle::TOKENIZER_FILES;
+use crate::gguf::{ExportError, verify_gguf_header_on_file};
 
 const MAX_BUNDLE_MANIFEST_BYTES: u64 = 1024 * 1024;
 
@@ -94,33 +95,456 @@ fn is_safe_relative_manifest_path(rel: &str) -> bool {
     has_component
 }
 
-fn resolve_manifest_and_bundle_dir(path: &Path) -> Result<(PathBuf, PathBuf), ExportError> {
+#[cfg(unix)]
+mod anchored {
+    use std::collections::BTreeMap;
+    use std::ffi::{CStr, CString};
+    use std::fs::{File, Metadata};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    use distill_core::sha256_reader;
+
+    use super::{is_safe_single_filename, map_symlink_io_err};
+
+    struct DirStream(*mut libc::DIR);
+
+    impl Drop for DirStream {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `libc::fdopendir` and has not been closed.
+                unsafe {
+                    libc::closedir(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) struct CheckedDir {
+        fd: OwnedFd,
+        path: PathBuf,
+    }
+
+    fn path_to_cstring(path: &Path) -> io::Result<CString> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))
+    }
+
+    fn seg_to_cstring(seg: &str) -> io::Result<CString> {
+        if !is_safe_single_filename(seg) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unsafe path segment {seg:?}"),
+            ));
+        }
+        CString::new(seg.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "segment contains NUL byte"))
+    }
+
+    impl CheckedDir {
+        pub(super) fn open_root(path: &Path) -> io::Result<Self> {
+            let cpath = path_to_cstring(path)?;
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            // SAFETY: `cpath` is a valid NUL-terminated path string and `flags` requires no mode.
+            let raw = unsafe { libc::open(cpath.as_ptr(), flags) };
+            if raw < 0 {
+                return Err(map_symlink_io_err(io::Error::last_os_error(), path));
+            }
+            // SAFETY: `raw` is a valid newly opened file descriptor.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            Ok(Self {
+                fd,
+                path: path.to_path_buf(),
+            })
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub(super) fn open_subdir(&self, seg: &str) -> io::Result<Self> {
+            let cseg = seg_to_cstring(seg)?;
+            let child_path = self.path.join(seg);
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            // SAFETY: `self.fd` is a valid directory FD and `cseg` is NUL-terminated.
+            let raw = unsafe { libc::openat(self.fd.as_raw_fd(), cseg.as_ptr(), flags) };
+            if raw < 0 {
+                return Err(map_symlink_io_err(io::Error::last_os_error(), &child_path));
+            }
+            // SAFETY: `raw` is a valid newly opened file descriptor.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            Ok(Self {
+                fd,
+                path: child_path,
+            })
+        }
+
+        pub(super) fn open_subpath(&self, segs: &[&str]) -> io::Result<Self> {
+            let Some((first, rest)) = segs.split_first() else {
+                let dup_raw = {
+                    // SAFETY: `self.fd` is an open directory FD.
+                    unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) }
+                };
+                if dup_raw < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: `dup_raw` is a valid newly duplicated file descriptor.
+                let fd = unsafe { OwnedFd::from_raw_fd(dup_raw) };
+                return Ok(Self {
+                    fd,
+                    path: self.path.clone(),
+                });
+            };
+            let mut cur = self.open_subdir(first)?;
+            for seg in rest {
+                cur = cur.open_subdir(seg)?;
+            }
+            Ok(cur)
+        }
+
+        pub(super) fn open_file(&self, name: &str) -> io::Result<(File, Metadata)> {
+            let cname = seg_to_cstring(name)?;
+            let child_path = self.path.join(name);
+            let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+            // SAFETY: `self.fd` is a valid directory FD and `cname` is NUL-terminated.
+            let raw = unsafe { libc::openat(self.fd.as_raw_fd(), cname.as_ptr(), flags) };
+            if raw < 0 {
+                return Err(map_symlink_io_err(io::Error::last_os_error(), &child_path));
+            }
+            // SAFETY: `raw` is a valid newly opened file descriptor.
+            let file = unsafe { File::from_raw_fd(raw) };
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing non-regular file at {}", child_path.display()),
+                ));
+            }
+            Ok((file, meta))
+        }
+
+        pub(super) fn hash_tree_strict(&self) -> io::Result<BTreeMap<String, String>> {
+            let mut out = BTreeMap::new();
+            self.walk_strict("", &mut out)?;
+            Ok(out)
+        }
+
+        fn list_entry_names(&self) -> io::Result<Vec<String>> {
+            // SAFETY: `self.fd` is an open directory FD.
+            let dup_raw = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if dup_raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `dup_raw` is a valid directory FD; `fdopendir` takes ownership on success.
+            let dirp = unsafe { libc::fdopendir(dup_raw) };
+            if dirp.is_null() {
+                let err = io::Error::last_os_error();
+                // SAFETY: `fdopendir` failed, so `dup_raw` must be closed manually.
+                unsafe {
+                    libc::close(dup_raw);
+                }
+                return Err(err);
+            }
+            let stream = DirStream(dirp);
+            // SAFETY: `stream.0` is a valid open `DIR*` handle.
+            unsafe {
+                libc::rewinddir(stream.0);
+            }
+            let mut names = Vec::new();
+            loop {
+                let entry = {
+                    // SAFETY: `stream.0` is a valid open `DIR*` handle.
+                    unsafe { libc::readdir(stream.0) }
+                };
+                if entry.is_null() {
+                    break;
+                }
+                // SAFETY: `entry` is non-null and points to a valid `libc::dirent` for this iteration.
+                let name_ptr = unsafe { (&raw const (*entry).d_name).cast::<libc::c_char>() };
+                // SAFETY: `d_name` is a NUL-terminated C string valid until the next `readdir`/`closedir`.
+                let name_cstr = unsafe { CStr::from_ptr(name_ptr) };
+                let bytes = name_cstr.to_bytes();
+                if bytes == b"." || bytes == b".." {
+                    continue;
+                }
+                let name = std::str::from_utf8(bytes).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("non-UTF-8 entry inside {}", self.path.display()),
+                    )
+                })?;
+                if !is_safe_single_filename(name) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("ambiguous filename {name:?} inside {}", self.path.display()),
+                    ));
+                }
+                names.push(name.to_string());
+            }
+            names.sort();
+            Ok(names)
+        }
+
+        fn stat_entry_nofollow(&self, name: &str) -> io::Result<libc::mode_t> {
+            let cname = seg_to_cstring(name)?;
+            let mut st: libc::stat = {
+                // SAFETY: `libc::stat` is a plain C struct initialized by `fstatat` below.
+                unsafe { std::mem::zeroed() }
+            };
+            // SAFETY: `self.fd` is valid, `cname` is NUL-terminated, and `st` is writable.
+            let rc = unsafe {
+                libc::fstatat(
+                    self.fd.as_raw_fd(),
+                    cname.as_ptr(),
+                    &raw mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(st.st_mode & libc::S_IFMT)
+        }
+
+        fn walk_strict(&self, prefix: &str, out: &mut BTreeMap<String, String>) -> io::Result<()> {
+            for name in self.list_entry_names()? {
+                let rel = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                match self.stat_entry_nofollow(&name)? {
+                    libc::S_IFDIR => {
+                        let child = self.open_subdir(&name)?;
+                        child.walk_strict(&rel, out)?;
+                    }
+                    libc::S_IFREG => {
+                        let (mut file, _) = self.open_file(&name)?;
+                        let digest = sha256_reader(&mut file)?;
+                        if out.insert(rel.clone(), digest).is_some() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("duplicate normalized manifest path: {rel}"),
+                            ));
+                        }
+                    }
+                    libc::S_IFLNK => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("refusing symlink inside artifact tree: {rel}"),
+                        ));
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("refusing unsupported non-regular entry inside tree: {rel}"),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod anchored {
+    use std::collections::BTreeMap;
+    use std::fs::{self, File, Metadata};
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use distill_core::sha256_reader;
+
+    use super::is_safe_single_filename;
+    use crate::gguf::{ExportError, open_regular_readonly_nofollow};
+
+    pub(super) struct CheckedDir {
+        path: PathBuf,
+    }
+
+    impl CheckedDir {
+        pub(super) fn open_root(path: &Path) -> io::Result<Self> {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlink or non-directory at {}", path.display()),
+                ));
+            }
+            Ok(Self {
+                path: path.to_path_buf(),
+            })
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub(super) fn open_subdir(&self, seg: &str) -> io::Result<Self> {
+            if !is_safe_single_filename(seg) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsafe path segment {seg:?}"),
+                ));
+            }
+            Self::open_root(&self.path.join(seg))
+        }
+
+        pub(super) fn open_subpath(&self, segs: &[&str]) -> io::Result<Self> {
+            let mut cur = Self {
+                path: self.path.clone(),
+            };
+            for seg in segs {
+                cur = cur.open_subdir(seg)?;
+            }
+            Ok(cur)
+        }
+
+        pub(super) fn open_file(&self, name: &str) -> io::Result<(File, Metadata)> {
+            if !is_safe_single_filename(name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsafe filename {name:?}"),
+                ));
+            }
+            let child = self.path.join(name);
+            open_regular_readonly_nofollow(&child).map_err(|err| match err {
+                ExportError::Io { source, .. } => source,
+                other => io::Error::other(other.to_string()),
+            })
+        }
+
+        pub(super) fn hash_tree_strict(&self) -> io::Result<BTreeMap<String, String>> {
+            let mut out = BTreeMap::new();
+            self.walk_strict("", &mut out)?;
+            Ok(out)
+        }
+
+        fn walk_strict(&self, prefix: &str, out: &mut BTreeMap<String, String>) -> io::Result<()> {
+            let mut entries: Vec<_> = fs::read_dir(&self.path)?.collect::<Result<Vec<_>, _>>()?;
+            entries.sort_by_key(fs::DirEntry::file_name);
+            for entry in entries {
+                let raw_name = entry.file_name();
+                let name = raw_name.to_str().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("non-UTF-8 entry inside {}", self.path.display()),
+                    )
+                })?;
+                if !is_safe_single_filename(name) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("ambiguous filename {name:?} inside {}", self.path.display()),
+                    ));
+                }
+                let rel = if prefix.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let ft = entry.file_type()?;
+                if ft.is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlink inside artifact tree: {rel}"),
+                    ));
+                }
+                if ft.is_dir() {
+                    let child = self.open_subdir(name)?;
+                    child.walk_strict(&rel, out)?;
+                } else if ft.is_file() {
+                    let (mut file, _) = self.open_file(name)?;
+                    let digest = sha256_reader(&mut file)?;
+                    if out.insert(rel.clone(), digest).is_some() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("duplicate normalized manifest path: {rel}"),
+                        ));
+                    }
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing unsupported non-regular entry inside tree: {rel}"),
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+use anchored::CheckedDir;
+
+#[cfg(unix)]
+fn map_symlink_io_err(err: std::io::Error, path: &Path) -> std::io::Error {
+    if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing symlink or non-directory at {}", path.display()),
+        )
+    } else {
+        err
+    }
+}
+
+fn open_bundle_root_and_manifest(
+    path: &Path,
+) -> Result<(CheckedDir, PathBuf, BundleManifest), ExportError> {
     let meta = fs::symlink_metadata(path).map_err(|source| ExportError::Io {
         path: path.display().to_string(),
         source,
     })?;
     let ft = meta.file_type();
-    if ft.is_dir() {
-        Ok((path.join("bundle-manifest.json"), path.to_path_buf()))
+    let (bundle_dir, manifest_name, manifest_path) = if ft.is_dir() {
+        let root = CheckedDir::open_root(path).map_err(|source| ExportError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        (
+            root,
+            "bundle-manifest.json".to_string(),
+            path.join("bundle-manifest.json"),
+        )
     } else if ft.is_file() {
-        let bundle_dir = path
+        let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        Ok((path.to_path_buf(), bundle_dir))
+            .unwrap_or_else(|| Path::new("."));
+        let leaf = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| ExportError::Io {
+                path: path.display().to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid manifest filename",
+                ),
+            })?
+            .to_string();
+        let root = CheckedDir::open_root(parent).map_err(|source| ExportError::Io {
+            path: parent.display().to_string(),
+            source,
+        })?;
+        (root, leaf, path.to_path_buf())
     } else {
-        Err(ExportError::Io {
+        return Err(ExportError::Io {
             path: path.display().to_string(),
             source: std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "refusing symlink or non-regular bundle path",
             ),
-        })
-    }
-}
+        });
+    };
 
-fn read_manifest_bounded(manifest_path: &Path) -> Result<BundleManifest, ExportError> {
-    let (file, _) = open_regular_readonly_nofollow(manifest_path)?;
+    let (file, _) = bundle_dir
+        .open_file(&manifest_name)
+        .map_err(|source| ExportError::Io {
+            path: manifest_path.display().to_string(),
+            source,
+        })?;
     let mut raw = String::new();
     let mut limited = file.take(MAX_BUNDLE_MANIFEST_BYTES.saturating_add(1));
     limited
@@ -138,26 +562,25 @@ fn read_manifest_bounded(manifest_path: &Path) -> Result<BundleManifest, ExportE
             ),
         });
     }
-    Ok(serde_json::from_str(&raw)?)
+    let manifest: BundleManifest = serde_json::from_str(&raw)?;
+    Ok((bundle_dir, manifest_path, manifest))
 }
 
-fn resolve_adapter_dir(bundle_dir: &Path, manifest: &BundleManifest) -> PathBuf {
-    let dpo_dir = bundle_dir.join("dpo").join("adapter");
-    let sft_dir = bundle_dir.join("sft").join("adapter");
+fn resolve_adapter_segments<'a>(
+    bundle_root: &CheckedDir,
+    manifest: &'a BundleManifest,
+) -> Option<Vec<&'a str>> {
+    if let Some(rel) = manifest.adapter_rel_dir.as_deref() {
+        return is_safe_relative_manifest_path(rel).then(|| rel.split('/').collect());
+    }
+    // Legacy manifests without `adapter_rel_dir`: probe `dpo/adapter` safely via anchored handle.
     match manifest.recipe.as_deref() {
-        Some("sft-dpo-lora") => {
-            if manifest.train_dpo_sha256.is_some() || fs::symlink_metadata(&dpo_dir).is_ok() {
-                dpo_dir
-            } else {
-                sft_dir
-            }
-        }
-        Some("sft-lora") => sft_dir,
+        Some("sft-lora") => Some(vec!["sft", "adapter"]),
         _ => {
-            if fs::symlink_metadata(&dpo_dir).is_ok() {
-                dpo_dir
+            if bundle_root.open_subpath(&["dpo", "adapter"]).is_ok() {
+                Some(vec!["dpo", "adapter"])
             } else {
-                sft_dir
+                Some(vec!["sft", "adapter"])
             }
         }
     }
@@ -227,6 +650,11 @@ fn validate_manifest_schema(manifest: &BundleManifest, acc: &mut VerifyAcc) {
     if manifest.base_model.trim().is_empty() {
         issues.push("base_model must be non-empty".to_string());
     }
+    if let Some(rel) = manifest.adapter_rel_dir.as_deref()
+        && !is_safe_relative_manifest_path(rel)
+    {
+        issues.push(format!("unsafe adapter_rel_dir {rel:?}"));
+    }
     for (field, opt) in [
         ("tokenizer_sha256", manifest.tokenizer_sha256.as_deref()),
         ("train_sft_sha256", manifest.train_sft_sha256.as_deref()),
@@ -269,59 +697,33 @@ fn validate_manifest_schema(manifest: &BundleManifest, acc: &mut VerifyAcc) {
     }
 }
 
-fn has_symlink_parent(root: &Path, subdirs: &[&str]) -> Option<PathBuf> {
-    let mut cur = root.to_path_buf();
-    for seg in subdirs {
-        cur.push(seg);
-        if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Some(cur);
-        }
-    }
-    None
-}
-
 fn verify_directory_hashes(
     check_name: &str,
-    bundle_dir: &Path,
-    parent_segs: &[&str],
-    dir: &Path,
+    bundle_root: &CheckedDir,
+    segs: &[&str],
     expected: &BTreeMap<String, String>,
     acc: &mut VerifyAcc,
 ) {
-    if let Some(sym) = has_symlink_parent(bundle_dir, parent_segs) {
-        acc.fail_tampered(
-            check_name,
-            format!("refusing symlinked parent directory at {}", sym.display()),
-        );
-        return;
-    }
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => {
-            acc.fail_tampered(
-                check_name,
-                format!("refusing symlink or non-directory at {}", dir.display()),
-            );
-            return;
-        }
+    let dir = match bundle_root.open_subpath(segs) {
+        Ok(d) => d,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            acc.fail_incomplete(check_name, format!("directory missing: {}", dir.display()));
+            acc.fail_incomplete(check_name, format!("directory missing: {}", segs.join("/")));
             return;
         }
         Err(err) => {
             acc.fail_tampered(
                 check_name,
-                format!("failed inspecting {}: {err}", dir.display()),
+                format!("failed opening {}: {err}", segs.join("/")),
             );
             return;
         }
-    }
-    let actual = match hash_directory(dir) {
+    };
+    let actual = match dir.hash_tree_strict() {
         Ok(map) => map,
         Err(err) => {
             acc.fail_tampered(
                 check_name,
-                format!("failed hashing {}: {err}", dir.display()),
+                format!("failed hashing {}: {err}", dir.path().display()),
             );
             return;
         }
@@ -347,7 +749,7 @@ fn verify_directory_hashes(
             format!(
                 "verified {} file(s) under {}",
                 expected.len(),
-                dir.display()
+                dir.path().display()
             ),
             true,
         );
@@ -371,43 +773,88 @@ fn verify_directory_hashes(
     }
 }
 
+enum TokenizerProbe {
+    Digest(String),
+    Missing,
+    Tampered(String),
+}
+
+fn probe_tokenizer_in_checked_dir(bundle_root: &CheckedDir, segs: &[&str]) -> TokenizerProbe {
+    let dir = match bundle_root.open_subpath(segs) {
+        Ok(d) => d,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return TokenizerProbe::Missing,
+        Err(err) => {
+            return TokenizerProbe::Tampered(format!(
+                "refusing invalid tokenizer directory {}: {err}",
+                segs.join("/")
+            ));
+        }
+    };
+    let mut parts = Vec::new();
+    for name in TOKENIZER_FILES {
+        match dir.open_file(name) {
+            Ok((mut file, _)) => match sha256_reader(&mut file) {
+                Ok(digest) => parts.push(format!("{name}:{digest}\n")),
+                Err(err) => {
+                    return TokenizerProbe::Tampered(format!(
+                        "failed hashing tokenizer file {name}: {err}"
+                    ));
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return TokenizerProbe::Tampered(format!(
+                    "refusing invalid tokenizer file {name} in {}: {err}",
+                    segs.join("/")
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        TokenizerProbe::Missing
+    } else {
+        let combined = parts.concat();
+        TokenizerProbe::Digest(sha256_bytes(combined.as_bytes()))
+    }
+}
+
 fn verify_tokenizer(
-    bundle_dir: &Path,
-    fused_dir: &Path,
-    adapter_dir: &Path,
+    bundle_root: &CheckedDir,
+    adapter_segs: Option<&[&str]>,
     expected_sha: &str,
     acc: &mut VerifyAcc,
 ) {
-    if let Some(sym) = has_symlink_parent(bundle_dir, &["export", "fused-safetensors"]) {
-        acc.fail_tampered(
-            "tokenizer",
-            format!(
-                "refusing symlinked tokenizer directory at {}",
-                sym.display()
-            ),
-        );
-        return;
-    }
-    match compute_tokenizer_sha256(fused_dir).or_else(|| compute_tokenizer_sha256(adapter_dir)) {
-        Some(actual) if actual == expected_sha => {
+    let result = match probe_tokenizer_in_checked_dir(bundle_root, &["export", "fused-safetensors"])
+    {
+        TokenizerProbe::Missing => match adapter_segs {
+            Some(segs) => probe_tokenizer_in_checked_dir(bundle_root, segs),
+            None => TokenizerProbe::Tampered("unsafe adapter_rel_dir for tokenizer lookup".into()),
+        },
+        other => other,
+    };
+    match result {
+        TokenizerProbe::Digest(actual) if actual == expected_sha => {
             acc.pass("tokenizer", "tokenizer_sha256 matches", true);
         }
-        Some(actual) => {
+        TokenizerProbe::Digest(actual) => {
             acc.fail_tampered(
                 "tokenizer",
                 format!("tokenizer_sha256 mismatch: expected {expected_sha}, got {actual}"),
             );
         }
-        None => {
+        TokenizerProbe::Missing => {
             acc.fail_incomplete(
                 "tokenizer",
                 "no canonical tokenizer files found under export/fused-safetensors or adapter dir",
             );
         }
+        TokenizerProbe::Tampered(msg) => {
+            acc.fail_tampered("tokenizer", msg);
+        }
     }
 }
 
-fn verify_quant_gguf(bundle_dir: &Path, manifest: &BundleManifest, acc: &mut VerifyAcc) {
+fn verify_quant_gguf(bundle_root: &CheckedDir, manifest: &BundleManifest, acc: &mut VerifyAcc) {
     let fname = manifest.quant_gguf_filename.as_str();
     if !is_safe_single_filename(fname) {
         acc.fail_tampered(
@@ -423,23 +870,29 @@ fn verify_quant_gguf(bundle_dir: &Path, manifest: &BundleManifest, acc: &mut Ver
         );
         return;
     };
-    if let Some(sym) = has_symlink_parent(bundle_dir, &["export", "gguf"]) {
-        acc.fail_tampered(
-            "quant_gguf",
-            format!(
-                "refusing symlinked GGUF parent directory at {}",
-                sym.display()
-            ),
-        );
-        return;
-    }
-    let gguf_path = bundle_dir.join("export").join("gguf").join(fname);
-    let (mut file, meta) = match open_regular_readonly_nofollow(&gguf_path) {
-        Ok(pair) => pair,
-        Err(ExportError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+    let gguf_dir = match bundle_root.open_subpath(&["export", "gguf"]) {
+        Ok(d) => d,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             acc.fail_incomplete(
                 "quant_gguf",
-                format!("quantized GGUF missing: {}", gguf_path.display()),
+                format!("quantized GGUF missing: export/gguf/{fname}"),
+            );
+            return;
+        }
+        Err(err) => {
+            acc.fail_tampered("quant_gguf", format!("failed opening export/gguf: {err}"));
+            return;
+        }
+    };
+    let (mut file, meta) = match gguf_dir.open_file(fname) {
+        Ok(pair) => pair,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            acc.fail_incomplete(
+                "quant_gguf",
+                format!(
+                    "quantized GGUF missing: {}",
+                    gguf_dir.path().join(fname).display()
+                ),
             );
             return;
         }
@@ -478,7 +931,7 @@ fn verify_quant_gguf(bundle_dir: &Path, manifest: &BundleManifest, acc: &mut Ver
         acc.fail_tampered("quant_gguf", format!("failed rewinding GGUF handle: {err}"));
         return;
     }
-    let gguf_path_str = gguf_path.display().to_string();
+    let gguf_path_str = gguf_dir.path().join(fname).display().to_string();
     match verify_gguf_header_on_file(file, meta.len(), &gguf_path_str) {
         Ok(summary) => {
             acc.pass(
@@ -504,53 +957,47 @@ fn verify_quant_gguf(bundle_dir: &Path, manifest: &BundleManifest, acc: &mut Ver
 /// Cryptographically verify a `#1923` `bundle-manifest.json` against its artifacts on disk.
 ///
 /// Accepts either a bundle output directory (containing `bundle-manifest.json`) or an explicit
-/// `bundle-manifest.json` file path. Refuses symlinks, path traversal, oversized manifests,
-/// modified or unexpected files, and corrupt GGUF binaries.
+/// `bundle-manifest.json` file path. Anchors all artifact reads to checked directory handles
+/// (`openat(..., O_NOFOLLOW | O_DIRECTORY)` on Unix) and refuses symlinks, path traversal,
+/// oversized manifests, modified or unexpected files, and corrupt GGUF binaries.
 ///
 /// # Errors
 ///
 /// Returns [`ExportError`] if `path` cannot be opened safely (e.g. symlink, missing manifest,
 /// oversized file) or if `bundle-manifest.json` is not valid JSON.
 pub fn verify_bundle_manifest(path: &Path) -> Result<BundleVerificationReport, ExportError> {
-    let (manifest_path, bundle_dir) = resolve_manifest_and_bundle_dir(path)?;
-    let manifest = read_manifest_bounded(&manifest_path)?;
+    let (bundle_root, manifest_path, manifest) = open_bundle_root_and_manifest(path)?;
 
     let mut acc = VerifyAcc::new();
     validate_manifest_schema(&manifest, &mut acc);
 
-    let adapter_dir = resolve_adapter_dir(&bundle_dir, &manifest);
-    let adapter_parent = if adapter_dir.starts_with(bundle_dir.join("dpo")) {
-        &["dpo"][..]
-    } else {
-        &["sft"][..]
-    };
-    let fused_dir = bundle_dir.join("export").join("fused-safetensors");
+    let adapter_segs = resolve_adapter_segments(&bundle_root, &manifest);
 
     if !manifest.adapter_hashes.is_empty() {
-        verify_directory_hashes(
-            "adapter_files",
-            &bundle_dir,
-            adapter_parent,
-            &adapter_dir,
-            &manifest.adapter_hashes,
-            &mut acc,
-        );
+        match adapter_segs.as_deref() {
+            Some(segs) => verify_directory_hashes(
+                "adapter_files",
+                &bundle_root,
+                segs,
+                &manifest.adapter_hashes,
+                &mut acc,
+            ),
+            None => acc.fail_tampered("adapter_files", "unsafe adapter_rel_dir in manifest"),
+        }
     }
     if !manifest.fused_safetensors_hashes.is_empty() {
         verify_directory_hashes(
             "fused_safetensors",
-            &bundle_dir,
-            &["export"],
-            &fused_dir,
+            &bundle_root,
+            &["export", "fused-safetensors"],
             &manifest.fused_safetensors_hashes,
             &mut acc,
         );
     }
     if let Some(expected_tok) = manifest.tokenizer_sha256.as_deref() {
         verify_tokenizer(
-            &bundle_dir,
-            &fused_dir,
-            &adapter_dir,
+            &bundle_root,
+            adapter_segs.as_deref(),
             expected_tok,
             &mut acc,
         );
@@ -559,7 +1006,7 @@ pub fn verify_bundle_manifest(path: &Path) -> Result<BundleVerificationReport, E
         || manifest.quant_gguf_sha256.is_some()
         || manifest.quant_gguf_bytes.is_some()
     {
-        verify_quant_gguf(&bundle_dir, &manifest, &mut acc);
+        verify_quant_gguf(&bundle_root, &manifest, &mut acc);
     }
 
     if !acc.tampered && !acc.incomplete && acc.verified_artifacts == 0 {
@@ -580,7 +1027,7 @@ pub fn verify_bundle_manifest(path: &Path) -> Result<BundleVerificationReport, E
     Ok(BundleVerificationReport {
         status,
         manifest_path,
-        bundle_dir,
+        bundle_dir: bundle_root.path().to_path_buf(),
         schema_version: manifest.schema_version,
         job_id: manifest.job_id,
         base_model: manifest.base_model,

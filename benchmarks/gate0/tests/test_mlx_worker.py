@@ -243,7 +243,7 @@ class MlxLoraWorkerTests(unittest.TestCase):
             self.assertEqual(cuda_metrics["tokens_per_sec"], 284.75)
             self.assertEqual(cuda_metrics["peak_mem_mib"], 3210)
 
-            # Weighted throughput aggregation across SFT + DPO stages when both record trained_tokens + wall_seconds.
+            # Unequal stage durations (10s @ 300 tok/s + 20s @ 100 tok/s -> weighted 166.67, not mean 200.0).
             cuda_both = root / "cuda-both"
             (cuda_both / "sft").mkdir(parents=True)
             (cuda_both / "dpo").mkdir(parents=True)
@@ -265,15 +265,15 @@ class MlxLoraWorkerTests(unittest.TestCase):
                     {
                         "peak_vram_mib": 4100.0,
                         "trained_tokens": 2000,
-                        "wall_seconds": 10.0,
-                        "tokens_per_sec": 200.0,
+                        "wall_seconds": 20.0,
+                        "tokens_per_sec": 100.0,
                     }
                 ),
                 encoding="utf-8",
             )
             cuda_mod._write_worker_metrics(
                 cuda_both,
-                20.0,
+                30.0,
                 max_seq_len=2048,
                 train_sft_sha256="sft",
                 train_dpo_sha256="dpo",
@@ -282,20 +282,46 @@ class MlxLoraWorkerTests(unittest.TestCase):
                 (cuda_both / "worker-metrics.json").read_text(encoding="utf-8")
             )
             self.assertEqual(both_metrics["peak_mem_mib"], 4100)
-            self.assertEqual(both_metrics["tokens_per_sec"], 250.0)
+            self.assertEqual(both_metrics["tokens_per_sec"], 166.67)
+
+            # SFT-only run reusing output dir with stale dpo_config.json must ignore stale DPO telemetry.
+            cuda_mod._write_worker_metrics(
+                cuda_both,
+                10.0,
+                max_seq_len=2048,
+                train_sft_sha256="sft",
+                train_dpo_sha256=None,
+            )
+            sft_only_metrics = json.loads(
+                (cuda_both / "worker-metrics.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(sft_only_metrics["peak_mem_mib"], 3000)
+            self.assertEqual(sft_only_metrics["tokens_per_sec"], 300.0)
 
         from mesh_moa_distill.train_dpo import count_dpo_epoch_tokens
 
         class _FakeTok:
+            eos_token_id = 99
+
             def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
                 del add_special_tokens
                 return list(range(len(text.split())))
 
-        rows = [
+        plain_rows = [
             {"prompt": "a b c", "chosen": "d e", "rejected": "f g h i"},
         ]
-        # chosen branch = 5, rejected branch = 7 (capped at max_seq_len=6 -> 6) => 11
-        self.assertEqual(count_dpo_epoch_tokens(_FakeTok(), rows, max_seq_len=6), 11)
+        # Plain-string rows mirror TRL EOS append: chosen = min(3+2+1, 6)=6, rejected = min(3+4+1, 6)=6 => 12.
+        self.assertEqual(count_dpo_epoch_tokens(_FakeTok(), plain_rows, max_seq_len=6), 12)
+
+        trl_rows = [
+            {
+                "prompt_input_ids": [1, 2, 3],
+                "chosen_input_ids": [4, 5, 99],
+                "rejected_input_ids": [6, 7, 8, 99],
+            }
+        ]
+        # Pre-tokenized TRL rows: chosen = min(6, 10)=6, rejected = min(7, 10)=7 => 13.
+        self.assertEqual(count_dpo_epoch_tokens(_FakeTok(), trl_rows, max_seq_len=10), 13)
 
 
 from typing import Any  # noqa: E402

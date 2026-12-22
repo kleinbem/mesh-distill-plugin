@@ -18,7 +18,7 @@ use crate::gguf::{ExportError, open_regular_readonly_nofollow};
 const MAX_BUNDLE_AUX_JSON_BYTES: u64 = 1024 * 1024;
 
 /// Canonical tokenizer filenames hashed in deterministic sorted order for `tokenizer_sha256`.
-const TOKENIZER_FILES: &[&str] = &[
+pub(crate) const TOKENIZER_FILES: &[&str] = &[
     "merges.txt",
     "special_tokens_map.json",
     "tokenizer.json",
@@ -316,6 +316,24 @@ fn resolve_effective_max_seq_len(
         .unwrap_or(spec.max_seq_len)
 }
 
+fn normalized_rel_dir(base: &Path, child: &Path) -> Option<String> {
+    let rel = child.strip_prefix(base).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.contains('/') || s.contains('\\') || s.contains('\0') {
+                    return None;
+                }
+                parts.push(s);
+            }
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 /// Assemble and atomically write `<output_dir>/bundle-manifest.json` (`#1923`).
 ///
 /// # Errors
@@ -386,6 +404,9 @@ pub fn assemble_and_write_bundle_manifest(
         .or_else(|| existing.as_ref().and_then(|m| m.seed))
         .or(Some(42));
 
+    let adapter_rel_dir = normalized_rel_dir(out_dir, input.adapter_dir)
+        .or_else(|| existing.as_ref().and_then(|m| m.adapter_rel_dir.clone()));
+
     let manifest = BundleManifest {
         schema_version: 2,
         job_id: Some(input.job_id.to_string()),
@@ -407,6 +428,7 @@ pub fn assemble_and_write_bundle_manifest(
         quant_gguf_filename,
         quant_gguf_sha256,
         quant_gguf_bytes,
+        adapter_rel_dir,
         adapter_hashes,
         fused_safetensors_hashes,
         gate_decision: input
