@@ -147,6 +147,8 @@ cargo test --workspace --locked
 cargo xtask preflight
 ```
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local checks, conventions, and pull request guidelines.
+
 ## License
 
 [Apache-2.0](LICENSE)
