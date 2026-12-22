@@ -176,6 +176,7 @@ fn manifest_declares_model_trainer_observation_status_and_operations() {
         "promote",
         "rollback",
         "slot_status",
+        "verify_bundle",
     ] {
         assert!(
             manifest.operations.iter().any(|o| o.name == op),
@@ -190,6 +191,56 @@ fn manifest_declares_model_trainer_observation_status_and_operations() {
             .iter()
             .any(|c| c == "model-trainer.v1")
     );
+}
+
+#[test]
+fn cli_bundle_verify_passes_valid_and_fails_tampered_bundle() {
+    let dir = tempdir().expect("tempdir");
+    let sft = dir.path().join("train_sft.jsonl");
+    let out_dir = dir.path().join("bundle-out");
+    let adapter_dir = out_dir.join("sft").join("adapter");
+    fs::create_dir_all(&adapter_dir).unwrap();
+    fs::write(&sft, "{\"messages\":[]}\n").unwrap();
+    fs::write(adapter_dir.join("adapter_model.safetensors"), b"weights-ok").unwrap();
+    fs::write(adapter_dir.join("tokenizer_config.json"), b"{\"bos\":1}").unwrap();
+
+    let spec = JobSpec::new("Qwen/Qwen3-4B".to_string(), sft, out_dir.clone());
+    let id = distill_core::JobId::try_new("job-cli-verify").unwrap();
+    distill_export::assemble_and_write_bundle_manifest(&distill_export::BundleAssemblyInput {
+        job_id: &id,
+        spec: &spec,
+        adapter_dir: &adapter_dir,
+        quant_gguf_path: None,
+        quant_gguf_sha256: None,
+        gate_decision: Some("GO"),
+        promoted_slot_active: None,
+        supervisor_elapsed_secs: Some(5.0),
+        peak_temp_celsius: None,
+        peak_power_mw: None,
+    })
+    .unwrap();
+
+    let ok_out = std::process::Command::new(env!("CARGO_BIN_EXE_mesh-distill"))
+        .args(["bundle", "verify", &out_dir.display().to_string(), "--json"])
+        .output()
+        .expect("run mesh-distill bundle verify");
+    assert!(
+        ok_out.status.success(),
+        "valid bundle failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&ok_out.stdout).expect("valid json");
+    assert_eq!(parsed["status"], "verified");
+
+    // Corrupt adapter bytes and confirm non-zero exit + tampered report.
+    fs::write(adapter_dir.join("adapter_model.safetensors"), b"tampered!!").unwrap();
+    let bad_out = std::process::Command::new(env!("CARGO_BIN_EXE_mesh-distill"))
+        .args(["bundle", "verify", &out_dir.display().to_string(), "--json"])
+        .output()
+        .expect("run mesh-distill bundle verify tampered");
+    assert!(!bad_out.status.success());
+    let bad_parsed: Value = serde_json::from_slice(&bad_out.stdout).expect("tampered json");
+    assert_eq!(bad_parsed["status"], "tampered");
 }
 
 #[cfg(unix)]
@@ -603,7 +654,7 @@ async fn handshake_and_subscribe(stream: &mut LocalStream, settings_jobs_dir: &P
             .iter()
             .any(|c| c == "model-trainer.v1")
     );
-    assert_eq!(manifest.operations.len(), 19);
+    assert_eq!(manifest.operations.len(), 20);
 
     let sub_req = loop {
         let env = timeout(Duration::from_secs(10), read_envelope(stream)).await??;

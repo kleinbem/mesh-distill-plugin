@@ -458,17 +458,16 @@ impl<R: Read + Seek> GgufTableReader<R> {
 pub fn verify_gguf_header(path: impl AsRef<Path>) -> Result<GgufHeaderSummary, ExportError> {
     let path = path.as_ref();
     let path_str = path.display().to_string();
-    let file = File::open(path).map_err(|source| ExportError::Io {
-        path: path_str.clone(),
-        source,
-    })?;
-    let file_len = file
-        .metadata()
-        .map_err(|source| ExportError::Io {
-            path: path_str.clone(),
-            source,
-        })?
-        .len();
+    let (file, meta) = open_regular_readonly_nofollow(path)?;
+    verify_gguf_header_on_file(file, meta.len(), &path_str)
+}
+
+pub(crate) fn verify_gguf_header_on_file(
+    file: File,
+    file_len: u64,
+    path_str: &str,
+) -> Result<GgufHeaderSummary, ExportError> {
+    let path_str = path_str.to_string();
     let mut cur = GgufTableReader {
         reader: BufReader::new(file),
         pos: 0,

@@ -394,7 +394,52 @@ async fn ipc_exposes_capture_slot_job_logs_and_rich_plugin_status() -> Result<()
     .await?;
     assert_eq!(logs["worker_log_tail"], json!(["beta", "gamma"]));
 
+    assert_ipc_verify_bundle(&mut stream, dir.path(), &job_out, jid, &mut statuses).await?;
+
     drop(stream);
     let _ = timeout(Duration::from_secs(5), child.wait()).await;
+    Ok(())
+}
+
+async fn assert_ipc_verify_bundle(
+    stream: &mut LocalStream,
+    root: &std::path::Path,
+    job_out: &std::path::Path,
+    jid: &str,
+    statuses: &mut Vec<Value>,
+) -> Result<()> {
+    let adapter_dir = job_out.join("sft").join("adapter");
+    fs::create_dir_all(&adapter_dir)?;
+    fs::write(
+        adapter_dir.join("adapter_model.safetensors"),
+        b"ipc-adapter",
+    )?;
+    fs::write(adapter_dir.join("tokenizer_config.json"), b"{\"bos\":1}")?;
+    let sft_file = root.join("sft.jsonl");
+    fs::write(&sft_file, "{\"messages\":[]}\n")?;
+    let spec =
+        distill_core::JobSpec::new("Qwen/Qwen3-4B".to_string(), sft_file, job_out.to_path_buf());
+    let parsed_id = distill_core::JobId::try_new(jid.to_string())?;
+    distill_export::assemble_and_write_bundle_manifest(&distill_export::BundleAssemblyInput {
+        job_id: &parsed_id,
+        spec: &spec,
+        adapter_dir: &adapter_dir,
+        quant_gguf_path: None,
+        quant_gguf_sha256: None,
+        gate_decision: Some("GO"),
+        promoted_slot_active: None,
+        supervisor_elapsed_secs: Some(4.0),
+        peak_temp_celsius: None,
+        peak_power_mw: None,
+    })?;
+    let verified = call_op(
+        stream,
+        8,
+        "verify_bundle",
+        json!({ "path": job_out.display().to_string() }),
+        statuses,
+    )
+    .await?;
+    assert_eq!(verified["status"], "verified");
     Ok(())
 }

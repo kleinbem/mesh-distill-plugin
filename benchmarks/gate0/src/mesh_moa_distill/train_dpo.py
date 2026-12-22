@@ -9,7 +9,23 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .train_lora import _apply_chat_template, _pretrained_dtype_kwarg, sha256_file
+from .train_lora import (
+    _apply_chat_template,
+    _pretrained_dtype_kwarg,
+    compute_tokens_per_sec,
+    sha256_file,
+)
+
+
+def count_dpo_epoch_tokens(tokenizer: Any, rows: Any, max_seq_len: int) -> int:
+    """Count total chosen + rejected tokens processed in one DPO epoch (each capped at max_seq_len)."""
+    total = 0
+    for row in rows:
+        p_len = len(tokenizer.encode(row["prompt"], add_special_tokens=False))
+        c_len = len(tokenizer.encode(row["chosen"], add_special_tokens=False))
+        r_len = len(tokenizer.encode(row["rejected"], add_special_tokens=False))
+        total += min(p_len + c_len, max_seq_len) + min(p_len + r_len, max_seq_len)
+    return total
 
 
 def format_dpo_row(tokenizer: Any, row: dict[str, Any]) -> dict[str, str]:
@@ -167,6 +183,32 @@ def run_dpo_training(
     train_out = trainer.train()
     wall_s = round(time.monotonic() - t0, 2)
 
+    state_epoch = getattr(getattr(trainer, "state", None), "epoch", None)
+    if (
+        isinstance(state_epoch, (int, float))
+        and not isinstance(state_epoch, bool)
+        and math.isfinite(state_epoch)
+        and state_epoch > 0
+    ):
+        final_epoch = float(state_epoch)
+    else:
+        metrics_epoch = (
+            train_out.metrics.get("epoch", epochs)
+            if isinstance(getattr(train_out, "metrics", None), dict)
+            else epochs
+        )
+        final_epoch = (
+            float(metrics_epoch)
+            if isinstance(metrics_epoch, (int, float))
+            and not isinstance(metrics_epoch, bool)
+            and math.isfinite(metrics_epoch)
+            and metrics_epoch > 0
+            else float(epochs)
+        )
+    epoch_tokens = count_dpo_epoch_tokens(tokenizer, train_ds, max_seq_len)
+    trained_tokens = round(epoch_tokens * final_epoch)
+    tokens_per_sec = compute_tokens_per_sec(trained_tokens, wall_s)
+
     import shutil
 
     adapter_dir = output_dir / "adapter"
@@ -194,6 +236,7 @@ def run_dpo_training(
         "learning_rate": learning_rate,
         "epochs": epochs,
         "wall_seconds": wall_s,
+        "trained_tokens": trained_tokens,
         "global_step": train_out.global_step,
         "training_loss": round(float(train_out.training_loss), 4),
         "peak_vram_mib": round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
@@ -201,6 +244,8 @@ def run_dpo_training(
         else 0.0,
         "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
     }
+    if tokens_per_sec is not None:
+        telemetry["tokens_per_sec"] = tokens_per_sec
     (output_dir / "dpo_config.json").write_text(
         json.dumps(telemetry, indent=2) + "\n", encoding="utf-8"
     )

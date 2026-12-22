@@ -49,7 +49,7 @@ mesh-distill setup-worker      # installs CUDA (torch/peft/trl/bitsandbytes) or 
 mesh-distill init-config       # prints [[plugin]] with allow_inference_observation = true & XDG jobs_dir
 ```
 
-Example `~/.mesh-llm/config.toml` stanza (all `19` plugin operations — `status`, `check`, `prepare`, `ingest_dataset`, `capture_inspect`, `capture_prune`, `plan_job`, `job_status`, `list_jobs`, `run_job`, `cancel_job`, `job_logs`, `promote_job`, `compare`, `grade`, `export_plan`, `promote`, `rollback`, `slot_status` — are then callable via `mesh-llm plugins call mesh-distill <op>`, and live state including `job_counts`, `promoted_slot`, `board_temp_celsius`, and resource guardrails is published to `GET /api/status` via `plugin_status.v1`):
+Example `~/.mesh-llm/config.toml` stanza (all `20` plugin operations — `status`, `check`, `prepare`, `ingest_dataset`, `capture_inspect`, `capture_prune`, `plan_job`, `job_status`, `list_jobs`, `run_job`, `cancel_job`, `job_logs`, `promote_job`, `compare`, `grade`, `export_plan`, `promote`, `rollback`, `slot_status`, `verify_bundle` — are then callable via `mesh-llm plugins call mesh-distill <op>`, and live state including `job_counts`, `promoted_slot`, `board_temp_celsius`, and resource guardrails is published to `GET /api/status` via `plugin_status.v1`):
 
 ```toml
 [[plugin]]
@@ -123,6 +123,7 @@ mesh-distill job promote <job-id> \
   --base-report results/base.json \
   --tuned-report results/tuned.json
 mesh-distill slot status
+mesh-distill bundle verify artifacts/v41
 mesh-distill job logs <job-id> --lines 100
 ```
 

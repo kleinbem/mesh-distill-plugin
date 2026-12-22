@@ -353,6 +353,13 @@ pub enum Command {
         action: SlotCmd,
     },
 
+    /// Cryptographically inspect and verify `#1923` `bundle-manifest.json` artifacts (`verify`).
+    Bundle {
+        /// Bundle verification action.
+        #[command(subcommand)]
+        action: BundleCmd,
+    },
+
     /// Stage sanitized, leak-checked Hugging Face Dataset or Model directories locally.
     StageHf {
         /// Staging target (`dataset` or `model`).
@@ -615,5 +622,18 @@ pub enum SlotCmd {
         /// Skip whole-file SHA-256 verification of the active GGUF file.
         #[arg(long)]
         no_verify_sha256: bool,
+    },
+}
+
+/// Subcommands under `mesh-distill bundle`.
+#[derive(Debug, Subcommand)]
+pub enum BundleCmd {
+    /// Verify `bundle-manifest.json` SHA-256 hashes, tokenizer fingerprint, and GGUF integrity.
+    Verify {
+        /// Bundle output directory or explicit `bundle-manifest.json` file path.
+        path: PathBuf,
+        /// Emit structured JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
     },
 }

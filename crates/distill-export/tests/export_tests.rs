@@ -3,10 +3,12 @@
 use std::fs;
 use std::path::Path;
 
+use distill_core::{BundleManifest, JobId, JobSpec};
 use distill_export::{
-    DatasetStageSpec, ExportBackend, ExportError, ModelStageSpec, build_export_plan,
-    inspect_promoted_slot, promote_if_go, promote_verified_if_go, rollback_promotion,
-    stage_dataset_repo, stage_model_repo, verify_gguf_header,
+    BundleAssemblyInput, BundleVerifyStatus, DatasetStageSpec, ExportBackend, ExportError,
+    ModelStageSpec, assemble_and_write_bundle_manifest, build_export_plan, inspect_promoted_slot,
+    promote_if_go, promote_verified_if_go, rollback_promotion, stage_dataset_repo,
+    stage_model_repo, verify_bundle_manifest, verify_gguf_header,
 };
 use distill_verify::{Decision, GateCheckResults, GateStatus, GoNoGoVerdict};
 use serde_json::json;
@@ -596,4 +598,155 @@ fn inspect_promoted_slot_reports_empty_verified_tampered_and_rollback_states() {
     fs::write(&g2, &bytes).unwrap();
     let tampered = inspect_promoted_slot(&slot_dir, true).unwrap();
     assert_eq!(tampered.active_sha256_verified, Some(false));
+}
+
+fn setup_valid_bundle(
+    dir: &Path,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    BundleManifest,
+) {
+    let sft = dir.join("train_sft.jsonl");
+    let out_dir = dir.join("bundle");
+    let adapter_dir = out_dir.join("sft").join("adapter");
+    let fused_dir = out_dir.join("export").join("fused-safetensors");
+    let gguf_dir = out_dir.join("export").join("gguf");
+    fs::create_dir_all(&adapter_dir).expect("mkdir adapter");
+    fs::create_dir_all(&fused_dir).expect("mkdir fused");
+    fs::create_dir_all(&gguf_dir).expect("mkdir gguf");
+    fs::write(&sft, "{\"messages\":[]}\n").expect("write sft");
+    fs::write(adapter_dir.join("adapter_model.safetensors"), b"adapter-v1").expect("write adapter");
+    fs::write(fused_dir.join("tokenizer_config.json"), b"{\"bos\":1}").expect("write tok");
+    fs::write(fused_dir.join("model.safetensors"), b"fused-v1").expect("write fused");
+    let gguf_path = gguf_dir.join("Qwen3-4B-Q4_K_M.gguf");
+    write_minimal_gguf_v3(&gguf_path, b"bundle-v1");
+
+    let spec = JobSpec::new("Qwen/Qwen3-4B".to_string(), sft, out_dir.clone());
+    let id = JobId::try_new("job-verify-bundle").expect("job id");
+    let assembled = assemble_and_write_bundle_manifest(&BundleAssemblyInput {
+        job_id: &id,
+        spec: &spec,
+        adapter_dir: &adapter_dir,
+        quant_gguf_path: Some(&gguf_path),
+        quant_gguf_sha256: None,
+        gate_decision: Some("GO"),
+        promoted_slot_active: Some(true),
+        supervisor_elapsed_secs: Some(15.0),
+        peak_temp_celsius: Some(60),
+        peak_power_mw: Some(11_000),
+    })
+    .expect("assemble bundle");
+    (out_dir, adapter_dir, gguf_path, assembled)
+}
+
+#[test]
+fn verify_bundle_manifest_detects_valid_tampered_and_missing_artifacts() {
+    let dir = tempdir().expect("tempdir");
+    let (out_dir, adapter_dir, gguf_path, _assembled) = setup_valid_bundle(dir.path());
+    let manifest_path = out_dir.join("bundle-manifest.json");
+
+    let by_dir = verify_bundle_manifest(&out_dir).unwrap();
+    assert_eq!(by_dir.status, BundleVerifyStatus::Verified);
+    assert_eq!(by_dir.errors, Vec::<String>::new());
+    assert!(by_dir.checks.len() >= 5);
+
+    let by_file = verify_bundle_manifest(&manifest_path).unwrap();
+    assert_eq!(by_file.status, BundleVerifyStatus::Verified);
+
+    // Modified adapter byte -> Tampered.
+    fs::write(adapter_dir.join("adapter_model.safetensors"), b"adapter-XX").unwrap();
+    let mod_adapter = verify_bundle_manifest(&out_dir).unwrap();
+    assert_eq!(mod_adapter.status, BundleVerifyStatus::Tampered);
+    assert!(
+        mod_adapter
+            .errors
+            .iter()
+            .any(|e| e.contains("adapter_files") && e.contains("modified"))
+    );
+    fs::write(adapter_dir.join("adapter_model.safetensors"), b"adapter-v1").unwrap();
+
+    // Extra unexpected file in adapter dir -> Tampered.
+    fs::write(adapter_dir.join("injected.bin"), b"rogue").unwrap();
+    let extra_file = verify_bundle_manifest(&out_dir).unwrap();
+    assert_eq!(extra_file.status, BundleVerifyStatus::Tampered);
+    assert!(extra_file.errors.iter().any(|e| e.contains("unexpected")));
+    fs::remove_file(adapter_dir.join("injected.bin")).unwrap();
+
+    // Modified GGUF byte (same size, bad SHA-256) -> Tampered.
+    let orig_gguf = fs::read(&gguf_path).unwrap();
+    let mut flipped = orig_gguf.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0x01;
+    fs::write(&gguf_path, &flipped).unwrap();
+    let bad_gguf_sha = verify_bundle_manifest(&out_dir).unwrap();
+    assert_eq!(bad_gguf_sha.status, BundleVerifyStatus::Tampered);
+    assert!(
+        bad_gguf_sha
+            .errors
+            .iter()
+            .any(|e| e.contains("GGUF SHA-256 mismatch"))
+    );
+    fs::write(&gguf_path, &orig_gguf).unwrap();
+
+    // Missing GGUF -> Incomplete.
+    fs::remove_file(&gguf_path).unwrap();
+    let missing_gguf = verify_bundle_manifest(&out_dir).unwrap();
+    assert_eq!(missing_gguf.status, BundleVerifyStatus::Incomplete);
+}
+
+#[test]
+fn verify_bundle_manifest_blocks_path_traversal_empty_manifests_and_symlinks() {
+    let dir = tempdir().expect("tempdir");
+    let (out_dir, _adapter_dir, _gguf_path, assembled) = setup_valid_bundle(dir.path());
+    let manifest_path = out_dir.join("bundle-manifest.json");
+    let orig_manifest_raw = fs::read_to_string(&manifest_path).unwrap();
+
+    // Path traversal in quant_gguf_filename -> Tampered.
+    let mut traversal = assembled.clone();
+    traversal.quant_gguf_filename = "../../etc/passwd".to_string();
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&traversal).unwrap(),
+    )
+    .unwrap();
+    let trav_rep = verify_bundle_manifest(&out_dir).unwrap();
+    assert_eq!(trav_rep.status, BundleVerifyStatus::Tampered);
+    assert!(
+        trav_rep
+            .errors
+            .iter()
+            .any(|e| e.contains("unsafe or empty quant_gguf_filename"))
+    );
+
+    // Empty manifest with zero verifiable artifacts -> Incomplete.
+    let empty_manifest = BundleManifest {
+        adapter_hashes: std::collections::BTreeMap::new(),
+        fused_safetensors_hashes: std::collections::BTreeMap::new(),
+        tokenizer_sha256: None,
+        quant_gguf_filename: String::new(),
+        quant_gguf_sha256: None,
+        quant_gguf_bytes: None,
+        ..assembled
+    };
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&empty_manifest).unwrap(),
+    )
+    .unwrap();
+    let empty_rep = verify_bundle_manifest(&out_dir).unwrap();
+    assert_eq!(empty_rep.status, BundleVerifyStatus::Incomplete);
+    fs::write(&manifest_path, &orig_manifest_raw).unwrap();
+
+    // Symlinked bundle-manifest.json refused.
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("manifest-link.json");
+        std::os::unix::fs::symlink(&manifest_path, &link).unwrap();
+        assert!(matches!(
+            verify_bundle_manifest(&link),
+            Err(ExportError::Io { .. })
+        ));
+    }
 }

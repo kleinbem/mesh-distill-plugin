@@ -13,8 +13,9 @@ use distill_core::{
     normalize_consented_dataset, prepare_dataset, prepare_open_traffic_dataset, prune_capture_file,
 };
 use distill_export::{
-    DatasetStageSpec, ExportBackend, ModelStageSpec, build_export_plan, inspect_promoted_slot,
-    promote_verified_if_go, rollback_promotion, stage_dataset_repo, stage_model_repo,
+    BundleVerifyStatus, DatasetStageSpec, ExportBackend, ModelStageSpec, build_export_plan,
+    inspect_promoted_slot, promote_verified_if_go, rollback_promotion, stage_dataset_repo,
+    stage_model_repo, verify_bundle_manifest,
 };
 use distill_verify::{
     EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go,
@@ -24,7 +25,7 @@ use distill_verify::{
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
-use mesh_distill::cli::{CaptureCmd, Cli, Command, JobCmd, SlotCmd, StageHfCmd};
+use mesh_distill::cli::{BundleCmd, CaptureCmd, Cli, Command, JobCmd, SlotCmd, StageHfCmd};
 use mesh_distill::eval_client::{GradeEndpointOptions, evaluate_endpoint, write_eval_report};
 use mesh_distill::hw_probe::run_preflight;
 use mesh_distill::mesh_adapter::{build_manifest, resolved_plugin_name_from_env, run_mesh_plugin};
@@ -683,6 +684,34 @@ fn dispatch_artifact_or_job_command(
                     !no_verify_sha256,
                 )?;
                 println!("{}", serde_json::to_string_pretty(&status)?);
+                Ok(())
+            }
+        },
+        Command::Bundle { action } => match action {
+            BundleCmd::Verify { path, json } => {
+                let report = verify_bundle_manifest(&path)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "bundle verify {:?}: model={} recipe={:?} checks={}",
+                        report.status,
+                        report.base_model,
+                        report.recipe,
+                        report.checks.len()
+                    );
+                    for chk in &report.checks {
+                        let mark = if chk.passed { "OK" } else { "FAIL" };
+                        println!("  [{mark}] {}: {}", chk.name, chk.detail);
+                    }
+                }
+                if report.status != BundleVerifyStatus::Verified {
+                    bail!(
+                        "bundle verification failed ({:?}): {}",
+                        report.status,
+                        report.errors.join("; ")
+                    );
+                }
                 Ok(())
             }
         },

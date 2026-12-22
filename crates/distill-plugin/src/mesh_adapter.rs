@@ -15,7 +15,7 @@ use distill_core::{
 };
 use distill_export::{
     ExportBackend, build_export_plan, inspect_promoted_slot, promote_verified_if_go,
-    rollback_promotion,
+    rollback_promotion, verify_bundle_manifest,
 };
 use distill_verify::{
     EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go,
@@ -311,6 +311,12 @@ struct RollbackOpArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct VerifyBundleOpArgs {
+    /// Bundle output directory or explicit `bundle-manifest.json` file path.
+    path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct GradeOpArgs {
     base_url: String,
     model: String,
@@ -486,6 +492,10 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
         .item(operation::<SlotStatusOpArgs>(
             "slot_status",
             "Inspect active promoted GGUF metadata, SHA-256 verification, and rollback availability.",
+        ))
+        .item(operation::<VerifyBundleOpArgs>(
+            "verify_bundle",
+            "Cryptographically verify a #1923 bundle-manifest.json against adapter, fused SafeTensors, tokenizer, and GGUF artifacts.",
         ))
         .build()
 }
@@ -1456,6 +1466,28 @@ fn register_capture_and_slot_ops(router: &mut OperationRouter) {
                 .map_err(|e| PluginError::internal(format!("capture_prune join failed: {e}")))?
                 .map_err(|e| PluginError::invalid_params(e.to_string()))?;
                 serde_json::to_value(summary).map_err(|e| PluginError::internal(e.to_string()))
+            })
+        },
+    );
+
+    router.add_json::<VerifyBundleOpArgs, Value, _>(
+        json_schema_operation::<VerifyBundleOpArgs>(
+            "verify_bundle",
+            "Cryptographically verify a #1923 bundle-manifest.json against adapter, fused SafeTensors, tokenizer, and GGUF artifacts.",
+        ),
+        move |args, _ctx| {
+            Box::pin(async move {
+                let raw_path = args.path.trim().to_string();
+                if raw_path.is_empty() {
+                    return Err(PluginError::invalid_params("path must be non-empty"));
+                }
+                let report = tokio::task::spawn_blocking(move || {
+                    verify_bundle_manifest(&PathBuf::from(raw_path))
+                })
+                .await
+                .map_err(|e| PluginError::internal(format!("verify_bundle join failed: {e}")))?
+                .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                serde_json::to_value(report).map_err(|e| PluginError::internal(e.to_string()))
             })
         },
     );

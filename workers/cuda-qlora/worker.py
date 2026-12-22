@@ -123,7 +123,9 @@ def _write_worker_metrics(
     if train_dpo_sha256:
         metrics["train_dpo_sha256"] = train_dpo_sha256
     peak_vram: float = 0.0
-    tokens_per_sec: float | None = None
+    stage_tps: list[float] = []
+    stage_tokens: list[tuple[int, float]] = []
+    all_stages_have_token_counts = True
     for cfg_path in (
         out_dir / "sft" / "run_config.json",
         out_dir / "dpo" / "dpo_config.json",
@@ -139,7 +141,9 @@ def _write_worker_metrics(
                 if isinstance(parsed.get("telemetry"), dict)
                 else parsed
             )
-            vram = tel.get("peak_vram_mib") if isinstance(tel, dict) else None
+            if not isinstance(tel, dict):
+                continue
+            vram = tel.get("peak_vram_mib")
             if (
                 isinstance(vram, (int, float))
                 and not isinstance(vram, bool)
@@ -147,21 +151,40 @@ def _write_worker_metrics(
                 and vram > peak_vram
             ):
                 peak_vram = float(vram)
-            tps = tel.get("tokens_per_sec") if isinstance(tel, dict) else None
+            tps = tel.get("tokens_per_sec")
             if (
-                tokens_per_sec is None
-                and isinstance(tps, (int, float))
+                isinstance(tps, (int, float))
                 and not isinstance(tps, bool)
                 and math.isfinite(tps)
                 and tps > 0.0
             ):
-                tokens_per_sec = round(float(tps), 2)
+                stage_tps.append(float(tps))
+                toks = tel.get("trained_tokens")
+                wall = tel.get("wall_seconds")
+                if (
+                    isinstance(toks, int)
+                    and not isinstance(toks, bool)
+                    and toks > 0
+                    and isinstance(wall, (int, float))
+                    and not isinstance(wall, bool)
+                    and math.isfinite(wall)
+                    and wall > 0.0
+                ):
+                    stage_tokens.append((toks, float(wall)))
+                else:
+                    all_stages_have_token_counts = False
         except (OSError, json.JSONDecodeError):
             pass
     if peak_vram > 0.0:
         metrics["peak_mem_mib"] = round(peak_vram)
-    if tokens_per_sec is not None:
-        metrics["tokens_per_sec"] = tokens_per_sec
+    if stage_tps:
+        if all_stages_have_token_counts and len(stage_tokens) == len(stage_tps):
+            total_toks = sum(toks for toks, _ in stage_tokens)
+            total_wall = sum(wall for _, wall in stage_tokens)
+            if total_wall > 0.0:
+                metrics["tokens_per_sec"] = round(total_toks / total_wall, 2)
+        else:
+            metrics["tokens_per_sec"] = round(sum(stage_tps) / len(stage_tps), 2)
     try:
         _write_json_atomic_fsync(out_dir / "worker-metrics.json", metrics)
     except OSError as exc:
