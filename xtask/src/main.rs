@@ -232,6 +232,7 @@ fn cmd_fmt(root: &Path) -> Result<(), String> {
                 "workers",
                 "benchmarks/gate0/src",
                 "benchmarks/gate0/tests",
+                "benchmarks/gate0/scripts",
             ],
         )?;
     }
@@ -286,6 +287,7 @@ fn cmd_preflight(root: &Path) -> Result<(), String> {
                 "workers",
                 "benchmarks/gate0/src",
                 "benchmarks/gate0/tests",
+                "benchmarks/gate0/scripts",
             ],
         )?;
         run_in(
@@ -297,6 +299,7 @@ fn cmd_preflight(root: &Path) -> Result<(), String> {
                 "workers",
                 "benchmarks/gate0/src",
                 "benchmarks/gate0/tests",
+                "benchmarks/gate0/scripts",
             ],
         )?;
     }

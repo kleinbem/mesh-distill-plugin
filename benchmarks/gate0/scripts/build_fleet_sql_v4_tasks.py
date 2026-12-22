@@ -34,6 +34,7 @@ def _verify_suite_rust(out_path: Path) -> None:
     if bin_path:
         subprocess.run([bin_path, "verify-suite", "--tasks", str(out_path)], check=True)  # noqa: S603
 
+
 FLEET_DDL = """CREATE TABLE clusters(id INT PRIMARY KEY, name TEXT, region TEXT, tier TEXT, archived_at INT);
 CREATE TABLE nodes(id INT PRIMARY KEY, cluster_id INT, hostname TEXT, gpu_model TEXT, vram_gb INT, status TEXT, decommissioned_at INT);
 CREATE TABLE services(id INT PRIMARY KEY, name TEXT, team TEXT, criticality INT, sla_ms INT);
