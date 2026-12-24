@@ -140,12 +140,16 @@ fn write_mock_skippy_quantize(dir: &Path) -> PathBuf {
     fs::write(
         &py_impl,
         concat!(
-            "import pathlib, struct, sys\n",
+            "import hashlib, pathlib, struct, sys\n",
             "out_path = pathlib.Path(sys.argv[-2] if sys.argv[1] == 'quantize' else sys.argv[-1])\n",
             "out_path.parent.mkdir(parents=True, exist_ok=True)\n",
+            "seq_path = pathlib.Path(__file__).with_name('mock_quantize_seq.txt')\n",
+            "seq = int(seq_path.read_text(encoding='utf-8')) + 1 if seq_path.exists() else 1\n",
+            "seq_path.write_text(str(seq), encoding='utf-8')\n",
             "hdr = b'GGUF' + struct.pack('<IQQ', 3, 1, 0)\n",
             "tensor = struct.pack('<Q', 1) + b'w' + struct.pack('<IQIQ', 1, 1, 0, 0)\n",
-            "out_path.write_bytes(hdr + tensor + (b'\\x00' * 64))\n",
+            "tag = hashlib.sha256(f'{seq}:{out_path.name}'.encode('utf-8')).digest()\n",
+            "out_path.write_bytes(hdr + tensor + tag + (b'\\x00' * 32))\n",
         ),
     )
     .expect("write mock_quantize.py");
@@ -545,7 +549,7 @@ async fn idle_cooldown_resets_on_mid_cooldown_inference_and_auto_resumes_when_qu
         .await
         .expect("apply auto_resume_idle_secs");
     assert_eq!(sup.status().await.auto_resume_idle_secs, 45);
-    sup.set_auto_resume_cooldown(Some(Duration::from_millis(220)))
+    sup.set_auto_resume_cooldown(Some(Duration::from_millis(400)))
         .await;
     assert_eq!(sup.status().await.auto_resume_idle_secs, 1);
 
@@ -577,22 +581,30 @@ async fn idle_cooldown_resets_on_mid_cooldown_inference_and_auto_resumes_when_qu
 
     sup.apply_observation_batch(obs_batch(3, vec![obs_event(3, 101, false)]))
         .await;
-    sleep(Duration::from_millis(70)).await;
+    sleep(Duration::from_millis(100)).await;
 
     sup.apply_observation_batch(obs_batch(4, vec![obs_event(4, 102, true)]))
         .await;
-    sleep(Duration::from_millis(250)).await;
+    sleep(Duration::from_millis(450)).await;
     assert_eq!(store.load(&job.id)?.phase, JobPhase::Preempted);
     assert!(!out_dir.join("resumed_ok.txt").exists());
 
     sup.apply_observation_batch(obs_batch(5, vec![obs_event(5, 102, false)]))
         .await;
-    sleep(Duration::from_millis(70)).await;
+    sleep(Duration::from_millis(200)).await;
     sup.apply_observation_batch(obs_batch(
         6,
         vec![obs_event(6, 103, true), obs_event(7, 103, false)],
     ))
     .await;
+    // The batch-5 timer had ~200 ms left; the Started+Ended batch must renew the full 400 ms cooldown.
+    sleep(Duration::from_millis(280)).await;
+    assert_eq!(
+        store.load(&job.id)?.phase,
+        JobPhase::Preempted,
+        "Started+Ended batch must renew the cooldown rather than resuming at the earlier deadline"
+    );
+    assert!(!out_dir.join("resumed_ok.txt").exists());
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -726,6 +738,7 @@ async fn post_train_quantizes_grades_live_endpoint_and_promotes_or_rejects() -> 
         .join("export")
         .join("gguf")
         .join(format!("{reject_stem}.gguf"));
+    assert_ne!(reject_gguf_path, promoted_gguf);
     let (fail_url, fail_srv) =
         spawn_mock_eval_server(false, reject_stem, Some(reject_gguf_path)).await;
     let reject_spec = build_live_eval_spec(

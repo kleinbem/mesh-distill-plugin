@@ -23,6 +23,15 @@ use super::{
     WorkerJobEnvelope,
 };
 
+/// Upper bound for writing the JSON job envelope to a newly spawned worker's stdin pipe.
+/// Prevents a non-reading worker from wedging admission indefinitely.
+const WORKER_STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum AdmitInterrupt {
+    Cancelled,
+    ShuttingDown,
+}
+
 impl TrainerSupervisor {
     /// Evaluate disk headroom against an explicit available-MiB reading.
     ///
@@ -129,22 +138,66 @@ impl TrainerSupervisor {
             };
             let mut line = serde_json::to_vec(&env)?;
             line.push(b'\n');
-            if let Err(source) = stdin.write_all(&line).await {
-                reap_process_group(pid, child).await;
-                return Err(SupervisorError::WorkerSpawn {
-                    command: command_summary,
-                    source,
-                });
-            }
-            if let Err(source) = stdin.flush().await {
-                reap_process_group(pid, child).await;
-                return Err(SupervisorError::WorkerSpawn {
-                    command: command_summary,
-                    source,
-                });
+            let write_outcome = tokio::select! {
+                biased;
+                interrupt = self.wait_for_admit_interrupt() => Err(Err(interrupt)),
+                res = async {
+                    stdin.write_all(&line).await?;
+                    stdin.flush().await
+                } => match res {
+                    Ok(()) => Ok(()),
+                    Err(source) => Err(Ok(source)),
+                },
+                () = tokio::time::sleep(WORKER_STDIN_WRITE_TIMEOUT) => Err(Ok(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "timed out writing job envelope to worker stdin after {WORKER_STDIN_WRITE_TIMEOUT:?}"
+                    ),
+                ))),
+            };
+            drop(stdin);
+            match write_outcome {
+                Ok(()) => {}
+                Err(Ok(source)) => {
+                    reap_process_group(pid, child).await;
+                    return Err(SupervisorError::WorkerSpawn {
+                        command: command_summary,
+                        source,
+                    });
+                }
+                Err(Err(AdmitInterrupt::Cancelled)) => {
+                    reap_process_group(pid, child).await;
+                    return Err(SupervisorError::Job(JobError::InvalidTransition {
+                        id: record.id.clone(),
+                        from: JobPhase::Cancelled,
+                        to: JobPhase::RunningSft,
+                    }));
+                }
+                Err(Err(AdmitInterrupt::ShuttingDown)) => {
+                    reap_process_group(pid, child).await;
+                    return Err(SupervisorError::Busy {
+                        detail: "supervisor shutting down".to_string(),
+                    });
+                }
             }
         }
         Ok((pid, child, worker_log))
+    }
+
+    async fn wait_for_admit_interrupt(&self) -> AdmitInterrupt {
+        loop {
+            let notified = self.admit_interrupt_notify.notified();
+            {
+                let guard = self.inner.lock().await;
+                if guard.shutting_down {
+                    return AdmitInterrupt::ShuttingDown;
+                }
+                if guard.cancel_admitting {
+                    return AdmitInterrupt::Cancelled;
+                }
+            }
+            notified.await;
+        }
     }
 
     async fn cleanup_failed_launch(
@@ -539,6 +592,11 @@ impl TrainerSupervisor {
         if let Some(reaping_id) = guard.finalizing.iter().next() {
             return Err(SupervisorError::Busy {
                 detail: format!("{reaping_id} (reaping)"),
+            });
+        }
+        if guard.cancelling.contains_key(id) {
+            return Err(SupervisorError::Busy {
+                detail: format!("{id} (cancelling)"),
             });
         }
         guard.admitting = Some(id.clone());

@@ -246,6 +246,7 @@ struct SupervisorInner {
     saw_started_during_admit: bool,
     running: Option<RunningWorker>,
     admitting: Option<JobId>,
+    cancelling: BTreeMap<JobId, usize>,
     finalizing: BTreeSet<JobId>,
     post_train_cancels: BTreeMap<JobId, PostTrainControl>,
     pending_completions: BTreeMap<JobId, PendingTransition>,
@@ -276,6 +277,7 @@ pub struct TrainerSupervisor {
     inner: Arc<Mutex<SupervisorInner>>,
     active_progress: Arc<RwLock<Option<ActiveProgressState>>>,
     finalizing_notify: Arc<tokio::sync::Notify>,
+    admit_interrupt_notify: Arc<tokio::sync::Notify>,
     snapshot_notify: Arc<tokio::sync::Notify>,
     status_notify: Arc<tokio::sync::Notify>,
 }
@@ -351,6 +353,7 @@ impl TrainerSupervisor {
                 saw_started_during_admit: false,
                 running: None,
                 admitting: None,
+                cancelling: BTreeMap::new(),
                 finalizing: BTreeSet::new(),
                 post_train_cancels: BTreeMap::new(),
                 pending_completions: BTreeMap::new(),
@@ -368,6 +371,7 @@ impl TrainerSupervisor {
             })),
             active_progress: Arc::new(RwLock::new(None)),
             finalizing_notify: Arc::new(tokio::sync::Notify::new()),
+            admit_interrupt_notify: Arc::new(tokio::sync::Notify::new()),
             snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             status_notify: Arc::new(tokio::sync::Notify::new()),
         }
@@ -1682,6 +1686,20 @@ impl TrainerSupervisor {
         job_id
     }
 
+    async fn release_cancelling(&self, id: &JobId) {
+        {
+            let mut guard = self.inner.lock().await;
+            if let Some(count) = guard.cancelling.get_mut(id) {
+                if *count <= 1 {
+                    guard.cancelling.remove(id);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        self.finalizing_notify.notify_waiters();
+    }
+
     /// Cancel a planned or actively running job (`tasks/cancel` / `mesh-distill job cancel`).
     ///
     /// # Errors
@@ -1708,7 +1726,7 @@ impl TrainerSupervisor {
             }
         }
         self.wait_for_finalizing(id).await;
-        let (active_match, was_admitting) = {
+        let (active_match, was_admitting) = loop {
             let mut guard = self.inner.lock().await;
             if let Some(exited) = Self::take_finished_locked(&mut guard) {
                 if exited.job_id == *id
@@ -1730,58 +1748,58 @@ impl TrainerSupervisor {
                 }
                 self.finalize_exited_worker(exited).await;
                 self.wait_for_finalizing(id).await;
-                (None, false)
+                continue;
+            }
+            *guard.cancelling.entry(id.clone()).or_insert(0) += 1;
+            let admitting_self = guard.admitting.as_ref() == Some(id);
+            if admitting_self {
+                guard.cancel_admitting = true;
+            }
+            let active = if guard.running.as_ref().is_some_and(|w| &w.job_id == id) {
+                guard.finalizing.insert(id.clone());
+                guard.running.take()
             } else {
-                let admitting_self = guard.admitting.as_ref() == Some(id);
-                if admitting_self {
-                    guard.cancel_admitting = true;
-                }
-                let active = if guard.running.as_ref().is_some_and(|w| &w.job_id == id) {
-                    guard.finalizing.insert(id.clone());
-                    guard.running.take()
-                } else {
-                    None
-                };
-                (active, admitting_self)
+                None
+            };
+            drop(guard);
+            if admitting_self {
+                self.admit_interrupt_notify.notify_waiters();
             }
+            break (active, admitting_self);
         };
-        if was_admitting {
-            self.wait_for_admitting_clear(id).await;
-        }
         let had_active = active_match.is_some();
-        if let Some(worker) = active_match {
-            drop(worker.watchdog);
-            reap_process_group(worker.pid, worker.child).await;
-        }
-        let store_res = self.open_store();
-        let store = match store_res {
-            Ok(st) => st,
-            Err(err) => {
-                if had_active {
-                    self.clear_finalizing(id).await;
-                }
-                return Err(SupervisorError::Job(err));
+        let res = async {
+            if was_admitting {
+                self.wait_for_admitting_clear(id).await;
             }
-        };
-        let id_cloned = id.clone();
-        let transition_res = tokio::task::spawn_blocking(move || {
-            store.transition(
-                &id_cloned,
-                JobPhase::Cancelled,
-                Some("cancelled by operator".to_string()),
-            )
-        })
+            if let Some(worker) = active_match {
+                drop(worker.watchdog);
+                reap_process_group(worker.pid, worker.child).await;
+            }
+            let store = self.open_store()?;
+            let id_cloned = id.clone();
+            let rec = tokio::task::spawn_blocking(move || {
+                store.transition(
+                    &id_cloned,
+                    JobPhase::Cancelled,
+                    Some("cancelled by operator".to_string()),
+                )
+            })
+            .await
+            .map_err(|err| {
+                SupervisorError::Job(JobError::Io {
+                    path: id.to_string(),
+                    source: std::io::Error::other(err.to_string()),
+                })
+            })??;
+            Ok(rec)
+        }
         .await;
         if had_active {
             self.clear_finalizing(id).await;
         }
-        let rec = transition_res.map_err(|err| {
-            SupervisorError::Job(JobError::Io {
-                path: id.to_string(),
-                source: std::io::Error::other(err.to_string()),
-            })
-        })??;
-        Ok(rec)
+        self.release_cancelling(id).await;
+        res
     }
 
     /// Reap any active worker and wait for all in-flight admissions and finalizations to settle.
@@ -1794,6 +1812,7 @@ impl TrainerSupervisor {
                 ctrl.cancel_flag.store(true, Ordering::SeqCst);
             }
         }
+        self.admit_interrupt_notify.notify_waiters();
         let _ = self.preempt_active("plugin shutting down").await;
         loop {
             let notified = self.finalizing_notify.notified();

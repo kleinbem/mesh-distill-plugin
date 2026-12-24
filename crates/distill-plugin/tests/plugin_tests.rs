@@ -432,7 +432,25 @@ async fn assert_pid_terminated(pid: &str) {
         let alive = std::process::Command::new(&*PYTHON_BIN)
             .args([
                 "-c",
-                "import os, sys\ntry:\n    os.kill(int(sys.argv[1]), 0)\n    sys.exit(0)\nexcept ProcessLookupError:\n    sys.exit(1)",
+                concat!(
+                    "import os, pathlib, subprocess, sys\n",
+                    "pid = int(sys.argv[1])\n",
+                    "try:\n",
+                    "    os.kill(pid, 0)\n",
+                    "except ProcessLookupError:\n",
+                    "    sys.exit(1)\n",
+                    "stat_path = pathlib.Path(f'/proc/{pid}/stat')\n",
+                    "if stat_path.exists():\n",
+                    "    try:\n",
+                    "        raw = stat_path.read_text(encoding='utf-8', errors='ignore')\n",
+                    "        state = raw.rsplit(')', 1)[1].split()[0]\n",
+                    "        sys.exit(1 if state == 'Z' else 0)\n",
+                    "    except (OSError, IndexError):\n",
+                    "        sys.exit(1)\n",
+                    "proc = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True)\n",
+                    "stat = proc.stdout.strip()\n",
+                    "sys.exit(1 if (proc.returncode != 0 or not stat or stat.startswith('Z')) else 0)\n",
+                ),
                 pid,
             ])
             .status()
@@ -1742,5 +1760,102 @@ async fn supervisor_observation_freshness_same_batch_preempt_and_script_resoluti
         terminate_recorded_worker_group(self_pid, Some("stale-reused-pid-marker"))?,
         TerminationOutcome::AlreadyExited
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_interrupts_blocked_worker_stdin_write_and_releases_admission() -> Result<()> {
+    let dir = tempdir()?;
+    let store = JobStore::open(dir.path().join("jobs"))?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+
+    let non_reading_worker = dir.path().join("non_reading_worker.py");
+    fs::write(
+        &non_reading_worker,
+        format!(
+            "import socket, time\n\
+             sock = socket.create_connection(('127.0.0.1', {port}))\n\
+             sock.sendall(b'B')\n\
+             time.sleep(30)\n"
+        ),
+    )?;
+
+    let sup = TrainerSupervisor::new(
+        store.clone(),
+        PYTHON_BIN.clone(),
+        non_reading_worker,
+        PreemptPolicy::AllowConcurrent,
+    );
+    // 512 KiB exceeds typical OS pipe buffers so `stdin.write_all` blocks while the worker ignores stdin.
+    let huge_model = "m".repeat(512 * 1024);
+    let planned = store.plan(JobSpec::new(
+        huge_model,
+        dir.path().join("sft.jsonl"),
+        dir.path().join("out"),
+    ))?;
+
+    let sup_start = sup.clone();
+    let job_id = planned.id.clone();
+    let start_task = tokio::spawn(async move { sup_start.start_job(&job_id).await });
+
+    let (mut conn, _) = timeout(Duration::from_secs(5), listener.accept()).await??;
+    let mut byte = [0_u8; 1];
+    timeout(Duration::from_secs(5), conn.read_exact(&mut byte)).await??;
+    assert_eq!(&byte, b"B");
+
+    let cancelled = timeout(Duration::from_secs(3), sup.cancel(&planned.id)).await??;
+    assert_eq!(cancelled.phase, JobPhase::Cancelled);
+
+    let start_res = timeout(Duration::from_secs(3), start_task).await??;
+    assert!(
+        start_res.is_err(),
+        "cancelled launch must fail rather than publish a live worker"
+    );
+    assert!(sup.status().await.idle_gpu);
+    assert_eq!(store.load(&planned.id)?.phase, JobPhase::Cancelled);
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_cancel_and_start_on_planned_job_never_leaves_live_worker() -> Result<()> {
+    let dir = tempdir()?;
+    let store = JobStore::open(dir.path().join("jobs"))?;
+    let sleep_worker = dir.path().join("idle_sleep_worker.py");
+    fs::write(
+        &sleep_worker,
+        "import sys, time\nsys.stdin.readline()\ntime.sleep(30)\n",
+    )?;
+    let sup = TrainerSupervisor::new(
+        store.clone(),
+        PYTHON_BIN.clone(),
+        sleep_worker,
+        PreemptPolicy::AllowConcurrent,
+    );
+
+    for i in 0..8 {
+        let planned = store.plan(JobSpec::new(
+            "Qwen/Qwen3-4B".into(),
+            dir.path().join("sft.jsonl"),
+            dir.path().join(format!("out-{i}")),
+        ))?;
+        let (cancel_res, start_res) =
+            tokio::join!(sup.cancel(&planned.id), sup.start_job(&planned.id));
+        if let Ok(rec) = cancel_res {
+            assert_eq!(rec.phase, JobPhase::Cancelled);
+            assert!(
+                start_res.is_err(),
+                "start_job must not succeed alongside a successful cancel on iteration {i}"
+            );
+            assert!(
+                sup.status().await.active_job_id.is_none(),
+                "no live worker may remain after successful cancel on iteration {i}"
+            );
+            assert_eq!(store.load(&planned.id)?.phase, JobPhase::Cancelled);
+        } else {
+            // If start won first, clean up before next iteration.
+            let _ = sup.cancel(&planned.id).await;
+        }
+    }
     Ok(())
 }
