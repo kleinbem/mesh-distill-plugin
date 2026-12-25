@@ -39,6 +39,27 @@ fn write_minimal_gguf_v3(path: &Path) {
     fs::write(path, bytes).expect("write minimal GGUF");
 }
 
+fn sample_go_verdict() -> GoNoGoVerdict {
+    GoNoGoVerdict {
+        decision: Decision::Go,
+        eval_reasoning_delta: 15.0,
+        eval_style_delta: 0.0,
+        eval_strict_pass_pp_delta: 12.0,
+        eval_grounding_violation_pp_delta: 0.0,
+        eval_escalation_pp_delta: -10.0,
+        control_strict_pass_pp_delta: 0.0,
+        gates: GateCheckResults {
+            reasoning_gain: GateStatus::Pass,
+            strict_pass_gain: GateStatus::Pass,
+            no_control_regression: GateStatus::Pass,
+            no_grounding_regression: GateStatus::Pass,
+            no_slice_regression: GateStatus::Pass,
+        },
+        slices: std::collections::BTreeMap::new(),
+        slice_gate: None,
+    }
+}
+
 fn spawn_plugin_binary(endpoint: &str, jobs_dir: &Path, state_home: &Path) -> Result<Child> {
     let bin = env!("CARGO_BIN_EXE_mesh-distill");
     let mut cmd = Command::new(bin);
@@ -187,21 +208,7 @@ fn cli_capture_inspect_prune_slot_status_and_job_logs_work() -> Result<()> {
     let slot_dir = dir.path().join("slot");
     let gguf = dir.path().join("tuned.gguf");
     write_minimal_gguf_v3(&gguf);
-    let go = GoNoGoVerdict {
-        decision: Decision::Go,
-        eval_reasoning_delta: 15.0,
-        eval_style_delta: 0.0,
-        eval_strict_pass_pp_delta: 12.0,
-        eval_grounding_violation_pp_delta: 0.0,
-        eval_escalation_pp_delta: -10.0,
-        control_strict_pass_pp_delta: 0.0,
-        gates: GateCheckResults {
-            reasoning_gain: GateStatus::Pass,
-            strict_pass_gain: GateStatus::Pass,
-            no_control_regression: GateStatus::Pass,
-            no_grounding_regression: GateStatus::Pass,
-        },
-    };
+    let go = sample_go_verdict();
     promote_if_go(&gguf, &go, &slot_dir)?;
     let slot_out = std::process::Command::new(bin)
         .args(["slot", "status", "--slot-dir"])

@@ -1123,6 +1123,7 @@ pub fn grade_exec_task(
     GradedTaskResult {
         task_id: task.id.clone(),
         split: task.split.as_str().to_string(),
+        slice: task.resolved_slice(),
         score,
         style_score,
         reasoning_score,
@@ -1316,6 +1317,7 @@ mod tests {
         let task = Task {
             id: "py-hidden-only".to_string(),
             split: distill_core::Split::Eval,
+            slice: None,
             prompt: "return x + 1".to_string(),
             system_prompt: None,
             spec: distill_core::TaskSpec::Control {

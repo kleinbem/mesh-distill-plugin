@@ -21,8 +21,8 @@ use distill_export::{
     promote_verified_if_go,
 };
 use distill_verify::{
-    EvalReport, GateThresholds, GoNoGoVerdict, evaluate_go_no_go, validate_matched_cohort,
-    validate_report_summary,
+    EvalReport, GateThresholds, GoNoGoVerdict, SliceGateStatus, evaluate_reports_go_no_go,
+    validate_matched_cohort, validate_report_summary,
 };
 use serde::Deserialize;
 
@@ -1070,11 +1070,7 @@ fn run_promote_stage(
         Err(outcome) => return outcome,
     };
 
-    let verdict = evaluate_go_no_go(
-        &base_rep.summary,
-        &tuned_rep.summary,
-        GateThresholds::default(),
-    );
+    let verdict = evaluate_reports_go_no_go(&base_rep, &tuned_rep, GateThresholds::default());
     let ok_detail = format!(
         "passed Go/No-Go gate (reasoning {:+.1}, strict_pass {:+.1} pp) and promoted into {}",
         verdict.eval_reasoning_delta,
@@ -1097,12 +1093,25 @@ fn run_promote_stage(
         });
     let outcome = match commit_res {
         Ok(Ok(_record)) => PostTrainOutcome::AlreadyPersisted,
-        Ok(Err(ExportError::GateRejected)) => PostTrainOutcome::RejectedByGate {
-            detail: format!(
-                "rejected by Go/No-Go gate (reasoning {:+.1}, strict_pass {:+.1} pp)",
-                verdict.eval_reasoning_delta, verdict.eval_strict_pass_pp_delta
-            ),
-        },
+        Ok(Err(ExportError::GateRejected)) => {
+            let failed_slices: Vec<&str> = verdict
+                .slices
+                .iter()
+                .filter(|(_, s)| s.status == SliceGateStatus::Fail)
+                .map(|(k, _)| k.as_str())
+                .collect();
+            let slice_note = if failed_slices.is_empty() {
+                String::new()
+            } else {
+                format!(", regressed slices: {}", failed_slices.join(", "))
+            };
+            PostTrainOutcome::RejectedByGate {
+                detail: format!(
+                    "rejected by Go/No-Go gate (reasoning {:+.1}, strict_pass {:+.1} pp{slice_note})",
+                    verdict.eval_reasoning_delta, verdict.eval_strict_pass_pp_delta
+                ),
+            }
+        }
         Ok(Err(err)) => PostTrainOutcome::Failed {
             detail: format!("promotion verification failed: {err}"),
         },
@@ -1264,7 +1273,7 @@ pub fn promote_job_artifact(
     validate_matched_cohort(&base, &tuned).map_err(|r| format!("cohort mismatch: {r}"))?;
     let expected_sha =
         resolve_and_verify_promote_digest(job_id, spec, &tuned, allow_unverified_digest)?;
-    let verdict = evaluate_go_no_go(&base.summary, &tuned.summary, GateThresholds::default());
+    let verdict = evaluate_reports_go_no_go(&base, &tuned, GateThresholds::default());
     let slot = promote_verified_if_go(&quant_gguf, &verdict, expected_sha.as_deref(), &slot_dir)
         .map_err(|e| e.to_string())?;
     let detail = format!(

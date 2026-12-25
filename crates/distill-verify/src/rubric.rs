@@ -23,6 +23,9 @@ pub struct GradedTaskResult {
     pub task_id: String,
     /// Split name (`"eval"`, `"control"`, `"train"`, or `"train_replay"`).
     pub split: String,
+    /// Optional task slice/domain tag (e.g., `"sql"`, `"jq"`, `"cargo"`, `"tool_call"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice: Option<String>,
     /// Total deterministic score (`0..=100`).
     pub score: u32,
     /// Style/schema score (`0..=40`).
@@ -226,6 +229,7 @@ fn grade_cli_ops(task: &Task, rubric: &CliRubric<'_>, raw_output: &str) -> Grade
     GradedTaskResult {
         task_id: task.id.clone(),
         split: task.split.as_str().to_string(),
+        slice: task.resolved_slice(),
         score,
         style_score,
         reasoning_score,
@@ -283,6 +287,7 @@ fn grade_control(
     GradedTaskResult {
         task_id: task.id.clone(),
         split: task.split.as_str().to_string(),
+        slice: task.resolved_slice(),
         score: if passed { 100 } else { 0 },
         style_score: if non_empty && not_json_overfit { 40 } else { 0 },
         reasoning_score: if req_ok && forbid_ok { 60 } else { 0 },
@@ -355,6 +360,7 @@ mod tests {
         let task = Task {
             id: "ctrl-04".to_string(),
             split: Split::Control,
+            slice: None,
             prompt: "What HTTP status code means Service Unavailable?".to_string(),
             system_prompt: None,
             spec: TaskSpec::Control {

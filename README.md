@@ -118,7 +118,7 @@ mesh-distill grade \
   --tasks benchmarks/gate0/prompts/fleet_sql_tasks.jsonl \
   --out results/tuned.json
 
-mesh-distill compare results/base.json results/tuned.json
+mesh-distill compare results/base.json results/tuned.json  # optional --min-slice-count N
 mesh-distill job promote <job-id> \
   --base-report results/base.json \
   --tuned-report results/tuned.json

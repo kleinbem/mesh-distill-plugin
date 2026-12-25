@@ -1,5 +1,6 @@
 //! Integration tests for `distill-export`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -58,7 +59,10 @@ fn dummy_verdict(decision: Decision) -> GoNoGoVerdict {
             strict_pass_gain: st,
             no_control_regression: GateStatus::Pass,
             no_grounding_regression: GateStatus::Pass,
+            no_slice_regression: GateStatus::Pass,
         },
+        slices: BTreeMap::new(),
+        slice_gate: None,
     }
 }
 

@@ -18,9 +18,9 @@ use distill_export::{
     stage_model_repo, verify_bundle_manifest,
 };
 use distill_verify::{
-    EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go,
-    format_comparison_markdown, grade_open_traffic_candidate, grade_task, grade_verdict,
-    infer_open_traffic_spec, validate_matched_cohort, validate_report_summary,
+    EvalReport, GateThresholds, compute_win_loss_tie, evaluate_reports_go_no_go,
+    format_comparison_markdown_with_thresholds, grade_open_traffic_candidate, grade_task,
+    grade_verdict, infer_open_traffic_spec, validate_matched_cohort, validate_report_summary,
 };
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
@@ -178,7 +178,13 @@ fn cmd_check(plugin_args: &mesh_distill::cli::PluginArgs, json_out: bool) -> Res
     Ok(())
 }
 
-fn cmd_compare(base: &Path, tuned: &Path, teacher: Option<&Path>, json_out: bool) -> Result<()> {
+fn cmd_compare(
+    base: &Path,
+    tuned: &Path,
+    teacher: Option<&Path>,
+    min_slice_count: Option<std::num::NonZeroUsize>,
+    json_out: bool,
+) -> Result<()> {
     let base_rep = load_report(base)?;
     let tuned_rep = load_report(tuned)?;
     let teacher_rep = teacher.map(load_report).transpose()?;
@@ -186,15 +192,20 @@ fn cmd_compare(base: &Path, tuned: &Path, teacher: Option<&Path>, json_out: bool
         .map_err(|reason| anyhow::anyhow!("refusing comparison: {reason}"))?;
     validate_report_summary(&tuned_rep)
         .map_err(|reason| anyhow::anyhow!("refusing comparison: {reason}"))?;
+    if let Some(tr) = &teacher_rep {
+        validate_report_summary(tr)
+            .map_err(|reason| anyhow::anyhow!("refusing comparison (teacher): {reason}"))?;
+    }
     validate_matched_cohort(&base_rep, &tuned_rep)
         .map_err(|reason| anyhow::anyhow!("refusing comparison: {reason}"))?;
 
+    let mut thresholds = GateThresholds::default();
+    if let Some(n) = min_slice_count {
+        thresholds.min_slice_count = n.get();
+    }
+
     if json_out {
-        let verdict = evaluate_go_no_go(
-            &base_rep.summary,
-            &tuned_rep.summary,
-            GateThresholds::default(),
-        );
+        let verdict = evaluate_reports_go_no_go(&base_rep, &tuned_rep, thresholds);
         let wlt = compute_win_loss_tie(&base_rep, &tuned_rep, "eval");
         let mut out_json = json!({
             "verdict": verdict,
@@ -222,7 +233,9 @@ fn cmd_compare(base: &Path, tuned: &Path, teacher: Option<&Path>, json_out: bool
         });
         print!(
             "{}",
-            format_comparison_markdown(b_name, &base_rep, t_name, &tuned_rep, m_ref)
+            format_comparison_markdown_with_thresholds(
+                b_name, &base_rep, t_name, &tuned_rep, m_ref, thresholds
+            )
         );
     }
     Ok(())
@@ -330,11 +343,7 @@ fn cmd_promote(
             );
         }
     }
-    let verdict = evaluate_go_no_go(
-        &base_rep.summary,
-        &tuned_rep.summary,
-        GateThresholds::default(),
-    );
+    let verdict = evaluate_reports_go_no_go(&base_rep, &tuned_rep, GateThresholds::default());
     let slot = promote_verified_if_go(
         candidate_gguf,
         &verdict,
@@ -617,8 +626,9 @@ fn dispatch_command(cli: Cli) -> Result<()> {
             base,
             tuned,
             teacher,
+            min_slice_count,
             json: json_out,
-        }) => cmd_compare(&base, &tuned, teacher.as_deref(), json_out),
+        }) => cmd_compare(&base, &tuned, teacher.as_deref(), min_slice_count, json_out),
         Some(other) => dispatch_artifact_or_job_command(plugin_args, other),
         None => run_async_plugin(plugin_args),
     }

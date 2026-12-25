@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use distill_core::{Split, Task, TaskSpec, load_tasks, normalize_prompt};
 use distill_verify::{
-    Decision, EvalReport, GateThresholds, evaluate_go_no_go, format_comparison_markdown,
+    Decision, EvalReport, GateThresholds, evaluate_reports_go_no_go, format_comparison_markdown,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -943,9 +943,14 @@ pub fn stage_model_repo(spec: &ModelStageSpec) -> Result<PathBuf, ExportError> {
         .as_deref()
         .map(load_eval_report)
         .transpose()?;
+    distill_verify::validate_report_summary(&base).map_err(ExportError::CohortMismatch)?;
+    distill_verify::validate_report_summary(&tuned).map_err(ExportError::CohortMismatch)?;
+    if let Some(tr) = &teacher_loaded {
+        distill_verify::validate_report_summary(tr).map_err(ExportError::CohortMismatch)?;
+    }
     distill_verify::validate_matched_cohort(&base, &tuned).map_err(ExportError::CohortMismatch)?;
 
-    let verdict = evaluate_go_no_go(&base.summary, &tuned.summary, GateThresholds::default());
+    let verdict = evaluate_reports_go_no_go(&base, &tuned, GateThresholds::default());
     let base_name = spec
         .base_report
         .file_name()

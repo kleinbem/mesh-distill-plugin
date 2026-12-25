@@ -1465,6 +1465,7 @@ fn sample_eval_report_json(pass_count: usize, sha: Option<&str>) -> Value {
         results.push(distill_verify::GradedTaskResult {
             task_id: format!("e-{i}"),
             split: "eval".to_string(),
+            slice: None,
             score: if pass { 100 } else { 40 },
             style_score: 40,
             reasoning_score: if pass { 60 } else { 0 },
@@ -1480,6 +1481,7 @@ fn sample_eval_report_json(pass_count: usize, sha: Option<&str>) -> Value {
         results.push(distill_verify::GradedTaskResult {
             task_id: format!("c-{i}"),
             split: "control".to_string(),
+            slice: None,
             score: 100,
             style_score: 40,
             reasoning_score: 60,
@@ -1649,6 +1651,63 @@ fn cli_job_lifecycle_and_stage_hf() {
                 dir.path().join("hf-m").to_str().unwrap(),
             ],
             &[]
+        )
+        .status
+        .success()
+    );
+}
+
+#[test]
+fn cli_compare_min_slice_count_and_teacher_validation() {
+    let dir = tempdir().unwrap();
+    let base_rep = dir.path().join("base.json");
+    let tuned_rep = dir.path().join("tuned.json");
+    fs::write(&base_rep, sample_eval_report_json(1, None).to_string()).unwrap();
+    fs::write(&tuned_rep, sample_eval_report_json(5, None).to_string()).unwrap();
+
+    assert!(
+        !run_cli(
+            &[
+                "compare",
+                base_rep.to_str().unwrap(),
+                tuned_rep.to_str().unwrap(),
+                "--min-slice-count",
+                "0",
+            ],
+            &[],
+        )
+        .status
+        .success()
+    );
+    let cmp_ok = run_cli(
+        &[
+            "compare",
+            base_rep.to_str().unwrap(),
+            tuned_rep.to_str().unwrap(),
+            "--min-slice-count",
+            "4",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(cmp_ok.status.success());
+    let cmp_json: Value = serde_json::from_slice(&cmp_ok.stdout).unwrap();
+    assert_eq!(cmp_json["verdict"]["slice_gate"]["min_slice_count"], 4);
+
+    let bad_teacher = dir.path().join("bad-teacher.json");
+    let mut bad_t_json = sample_eval_report_json(5, None);
+    bad_t_json["summary"]["eval"]["strict_pass_pct"] = json!(555.0);
+    fs::write(&bad_teacher, bad_t_json.to_string()).unwrap();
+    assert!(
+        !run_cli(
+            &[
+                "compare",
+                base_rep.to_str().unwrap(),
+                tuned_rep.to_str().unwrap(),
+                "--teacher",
+                bad_teacher.to_str().unwrap(),
+            ],
+            &[],
         )
         .status
         .success()

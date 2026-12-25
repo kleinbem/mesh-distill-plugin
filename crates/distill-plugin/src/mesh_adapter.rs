@@ -18,7 +18,7 @@ use distill_export::{
     rollback_promotion, verify_bundle_manifest,
 };
 use distill_verify::{
-    EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go,
+    EvalReport, GateThresholds, compute_win_loss_tie, evaluate_reports_go_no_go,
     grade_open_traffic_candidate, grade_verdict, infer_open_traffic_spec, validate_matched_cohort,
     validate_report_summary,
 };
@@ -281,6 +281,8 @@ struct JobIdOpArgs {
 struct CompareOpArgs {
     base_report_path: String,
     tuned_report_path: String,
+    #[serde(default)]
+    min_slice_count: Option<std::num::NonZeroUsize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1040,8 +1042,11 @@ fn register_compare_op(router: &mut OperationRouter) {
                 validate_matched_cohort(&base, &tuned).map_err(|reason| {
                     PluginError::invalid_params(format!("cohort mismatch: {reason}"))
                 })?;
-                let verdict =
-                    evaluate_go_no_go(&base.summary, &tuned.summary, GateThresholds::default());
+                let mut thresholds = GateThresholds::default();
+                if let Some(n) = args.min_slice_count {
+                    thresholds.min_slice_count = n.get();
+                }
+                let verdict = evaluate_reports_go_no_go(&base, &tuned, thresholds);
                 let wlt = compute_win_loss_tie(&base, &tuned, "eval");
                 Ok(json!({
                     "verdict": verdict,
@@ -1448,11 +1453,8 @@ fn register_promote_and_rollback_ops(router: &mut OperationRouter) {
                             return Err("refusing promotion: tuned report lacks model_sha256".to_string());
                         }
                     }
-                    let verdict = evaluate_go_no_go(
-                        &base.summary,
-                        &tuned.summary,
-                        GateThresholds::default(),
-                    );
+                    let verdict =
+                        evaluate_reports_go_no_go(&base, &tuned, GateThresholds::default());
                     let slot_dir = args
                         .slot_dir
                         .filter(|s| !s.trim().is_empty())

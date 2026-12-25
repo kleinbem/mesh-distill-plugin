@@ -296,6 +296,9 @@ pub enum Command {
         /// Optional `MoA` teacher evaluation report JSON.
         #[arg(long)]
         teacher: Option<PathBuf>,
+        /// Minimum tasks required in an `eval` slice before enforcing per-slice regression checks.
+        #[arg(long)]
+        min_slice_count: Option<std::num::NonZeroUsize>,
         /// Emit structured JSON instead of a Markdown table.
         #[arg(long)]
         json: bool,
@@ -320,7 +323,7 @@ pub enum Command {
         skippy_quantize: PathBuf,
     },
 
-    /// Atomically promote a candidate GGUF if and only if Base vs. Tuned passes all 4 Go/No-Go gates.
+    /// Atomically promote a candidate GGUF if and only if Base vs. Tuned passes all Go/No-Go gates.
     Promote {
         /// Candidate quantized GGUF file path.
         #[arg(long)]

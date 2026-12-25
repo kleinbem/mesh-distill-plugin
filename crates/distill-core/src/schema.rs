@@ -395,6 +395,10 @@ pub struct Task {
     pub id: String,
     /// Dataset split (`train`, `train_replay`, `eval`, or `control`).
     pub split: Split,
+    /// Optional explicit slice/domain tag (e.g., `"sql"`, `"cargo"`, `"tool_call"`).
+    /// When omitted, [`Task::resolved_slice`] derives a default tag from [`TaskSpec`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice: Option<String>,
     /// User prompt presented to the teacher and student models.
     pub prompt: String,
     /// Optional per-task system prompt override.
@@ -403,6 +407,59 @@ pub struct Task {
     pub spec: TaskSpec,
     /// Lossless original JSON object used when staging public benchmark splits.
     pub raw_json: Value,
+}
+
+/// Maximum allowed character length of a normalized task slice tag.
+pub const MAX_SLICE_TAG_LEN: usize = 64;
+
+/// Normalize and validate an optional slice tag (`[A-Za-z0-9._:/-]`, `1..=64` ASCII chars).
+///
+/// # Errors
+///
+/// Returns an explanatory message if a non-empty tag contains disallowed characters or exceeds
+/// [`MAX_SLICE_TAG_LEN`].
+pub fn validate_slice_tag(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.len() > MAX_SLICE_TAG_LEN {
+        return Err(format!(
+            "slice tag `{trimmed}` exceeds maximum length of {MAX_SLICE_TAG_LEN} characters"
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+    {
+        return Err(format!(
+            "slice tag `{trimmed}` contains invalid characters (allowed: ASCII letters, digits, `.`, `_`, `:`, `/`, `-`)"
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+impl Task {
+    /// Return the effective slice tag for per-slice evaluation and gating.
+    ///
+    /// Uses an explicit non-empty [`Task::slice`] when provided, otherwise falls back to
+    /// `exec_kind` for [`TaskSpec::Exec`], `expected_tool` for [`TaskSpec::CliOps`], and
+    /// `None` for [`TaskSpec::Control`].
+    #[must_use]
+    pub fn resolved_slice(&self) -> Option<String> {
+        if let Some(explicit) = self
+            .slice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(explicit.to_string());
+        }
+        match &self.spec {
+            TaskSpec::Exec { exec_kind, .. } => Some(exec_kind.as_str().to_string()),
+            TaskSpec::CliOps { expected_tool, .. } => Some(expected_tool.as_str().to_string()),
+            TaskSpec::Control { .. } => None,
+        }
+    }
 }
 
 /// One `OpenAI`-compatible chat message (`role`, `content`).
@@ -418,6 +475,8 @@ pub struct ChatMessage {
 struct RawTaskWire {
     id: String,
     split: Split,
+    #[serde(default)]
+    slice: Option<String>,
     prompt: String,
     #[serde(default)]
     system_prompt: Option<String>,
@@ -596,11 +655,19 @@ pub fn load_tasks_with_sha256(
                 line: line_no,
                 source,
             })?;
+        let explicit_slice = validate_slice_tag(wire.slice.as_deref()).map_err(|detail| {
+            SchemaError::InvalidTask {
+                path: display_path(),
+                line: line_no,
+                detail,
+            }
+        })?;
         let path_str = display_path();
         let (id, split, prompt, system_prompt, spec) = build_task_spec(wire, &path_str, line_no)?;
         tasks.push(Task {
             id,
             split,
+            slice: explicit_slice,
             prompt,
             system_prompt,
             spec,
