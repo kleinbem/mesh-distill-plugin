@@ -424,7 +424,7 @@ fn cmd_export_plan(
         &ExportBackend::SkippyQuantize {
             bin: skippy_quantize,
         },
-    );
+    )?;
     println!("{}", serde_json::to_string_pretty(&plan)?);
     Ok(())
 }

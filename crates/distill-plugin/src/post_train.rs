@@ -223,7 +223,7 @@ fn build_job_export_plan(
     job_id: &JobId,
     spec: &JobSpec,
     quant_spec: &PostTrainQuantizeSpec,
-) -> ExportPlan {
+) -> Result<ExportPlan, ExportError> {
     let adapter_dir = resolve_trained_adapter_dir(job_id, spec);
     let work_dir = spec.output_dir.join("export");
     let backend = build_quantize_backend(quant_spec);
@@ -265,7 +265,9 @@ pub(crate) fn try_reconcile_abandoned_post_train(
     let Ok(slot) = serde_json::from_str::<PromotedSlot>(&raw_slot) else {
         return Ok(None);
     };
-    let plan = build_job_export_plan(&rec.id, &rec.spec, quant_spec);
+    let Ok(plan) = build_job_export_plan(&rec.id, &rec.spec, quant_spec) else {
+        return Ok(None);
+    };
     let Ok(expected_canon) = fs::canonicalize(&plan.quant_gguf) else {
         return Ok(None);
     };
@@ -450,7 +452,11 @@ fn run_quantize_stage(
     cancel_flag: &AtomicBool,
     preempt_flag: &AtomicBool,
 ) -> Result<(ExportPlan, ArtifactManifest), PostTrainOutcome> {
-    let plan = build_job_export_plan(job_id, spec, quant_spec);
+    let plan = build_job_export_plan(job_id, spec, quant_spec).map_err(|err| {
+        PostTrainOutcome::Failed {
+            detail: format!("GGUF export plan invalid: {err}"),
+        }
+    })?;
     match execute_quantize_plan_cancellable(&plan, DEFAULT_EXPORT_STEP_TIMEOUT, cancel_flag) {
         Ok(manifest) => Ok((plan, manifest)),
         Err(ExportError::Cancelled { .. }) if preempt_flag.load(Ordering::Relaxed) => {

@@ -277,7 +277,8 @@ fn stage_model_repo_scrubs_urls_and_excludes_pickle_files() {
         "Q4_K_M",
         None,
         &ExportBackend::default(),
-    );
+    )
+    .unwrap();
     assert!(plan.convert_cmd.iter().any(|a| a == "convert"));
     assert!(plan.quantize_cmd.iter().any(|a| a == "skippy-abi"));
 
@@ -544,7 +545,8 @@ fn execute_quantize_plan_writes_atomic_manifest_and_rejects_symlinks() {
             convert_script: PathBuf::from("convert.py"),
             quantize_bin: fake_tool,
         },
-    );
+    )
+    .unwrap();
     assert!(
         plan.quant_gguf
             .ends_with("CustomSlug-MoA-Distill-Q4_K_M.gguf")

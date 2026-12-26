@@ -1361,7 +1361,8 @@ fn register_export_and_grade_ops(router: &mut OperationRouter) {
                     &ExportBackend::SkippyQuantize {
                         bin: PathBuf::from("skippy-quantize"),
                     },
-                );
+                )
+                .map_err(|e| PluginError::invalid_params(e.to_string()))?;
                 serde_json::to_value(plan).map_err(|e| PluginError::internal(e.to_string()))
             })
         },

@@ -620,8 +620,24 @@ pub struct ArtifactManifest {
     pub quant_gguf_sha256: Option<String>,
 }
 
+fn path_to_utf8_arg(path: &Path) -> Result<String, ExportError> {
+    path.to_str()
+        .map(str::to_string)
+        .ok_or_else(|| ExportError::Io {
+            path: path.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "export path must be valid UTF-8 to build command arguments without lossy conversion",
+            ),
+        })
+}
+
 /// Construct a deterministic [`ExportPlan`] without executing external commands.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`ExportError::Io`] if any path required for command arguments or serialized plan
+/// fields is not valid UTF-8.
 pub fn build_export_plan(
     base_model: &str,
     model_revision: Option<String>,
@@ -630,7 +646,8 @@ pub fn build_export_plan(
     quant_type: &str,
     model_slug: Option<&str>,
     backend: &ExportBackend,
-) -> ExportPlan {
+) -> Result<ExportPlan, ExportError> {
+    let _ = path_to_utf8_arg(adapter_dir)?;
     let slug = model_slug.unwrap_or_else(|| base_model.rsplit('/').next().unwrap_or("model"));
     let fused_dir = work_dir.join("fused-safetensors");
     let gguf_dir = work_dir.join("gguf");
@@ -641,25 +658,29 @@ pub fn build_export_plan(
     };
     let quant_gguf = gguf_dir.join(format!("{slug}-MoA-Distill-{quant_type}.gguf"));
 
+    let fused_arg = path_to_utf8_arg(&fused_dir)?;
+    let bf16_arg = path_to_utf8_arg(&bf16_gguf)?;
+    let quant_arg = path_to_utf8_arg(&quant_gguf)?;
+
     let (convert_cmd, quantize_cmd) = match backend {
         ExportBackend::SkippyQuantize { bin } => {
-            let b = bin.display().to_string();
+            let b = path_to_utf8_arg(bin)?;
             (
                 vec![
                     b.clone(),
                     "convert".to_string(),
                     "--output-type".to_string(),
                     "bf16".to_string(),
-                    fused_dir.display().to_string(),
-                    bf16_gguf.display().to_string(),
+                    fused_arg,
+                    bf16_arg.clone(),
                 ],
                 vec![
                     b,
                     "quantize".to_string(),
                     "--backend".to_string(),
                     "skippy-abi".to_string(),
-                    bf16_gguf.display().to_string(),
-                    quant_gguf.display().to_string(),
+                    bf16_arg,
+                    quant_arg.clone(),
                     quant_type.to_string(),
                 ],
             )
@@ -670,18 +691,18 @@ pub fn build_export_plan(
             quantize_bin,
         } => (
             vec![
-                python_bin.display().to_string(),
-                convert_script.display().to_string(),
-                fused_dir.display().to_string(),
+                path_to_utf8_arg(python_bin)?,
+                path_to_utf8_arg(convert_script)?,
+                fused_arg,
                 "--outfile".to_string(),
-                bf16_gguf.display().to_string(),
+                bf16_arg.clone(),
                 "--outtype".to_string(),
                 "bf16".to_string(),
             ],
             vec![
-                quantize_bin.display().to_string(),
-                bf16_gguf.display().to_string(),
-                quant_gguf.display().to_string(),
+                path_to_utf8_arg(quantize_bin)?,
+                bf16_arg,
+                quant_arg.clone(),
                 quant_type.to_string(),
             ],
         ),
@@ -692,7 +713,7 @@ pub fn build_export_plan(
         "serve".to_string(),
         "--local-model-only".to_string(),
         "--model".to_string(),
-        quant_gguf.display().to_string(),
+        quant_arg,
         "--ctx-size".to_string(),
         "4096".to_string(),
         "--parallel".to_string(),
@@ -701,7 +722,7 @@ pub fn build_export_plan(
         "9338".to_string(),
     ];
 
-    ExportPlan {
+    Ok(ExportPlan {
         base_model: base_model.to_string(),
         model_revision,
         adapter_dir: adapter_dir.to_path_buf(),
@@ -712,7 +733,7 @@ pub fn build_export_plan(
         convert_cmd,
         quantize_cmd,
         serve_verify_cmd,
-    }
+    })
 }
 
 fn terminate_export_child(mut child: std::process::Child) {
@@ -1740,7 +1761,8 @@ mod tests {
             "BF16",
             None,
             &ExportBackend::default(),
-        );
+        )
+        .unwrap();
         assert_ne!(plan_bf16.bf16_gguf, plan_bf16.quant_gguf);
 
         let plan_q4 = build_export_plan(
@@ -1751,7 +1773,8 @@ mod tests {
             "Q4_K_M",
             None,
             &ExportBackend::default(),
-        );
+        )
+        .unwrap();
         assert!(
             plan_q4
                 .bf16_gguf
@@ -1813,7 +1836,8 @@ mod tests {
             "Q4_K_M",
             None,
             &ExportBackend::default(),
-        );
+        )
+        .unwrap();
         fs::create_dir_all(plan.bf16_gguf.parent().unwrap()).unwrap();
         fs::write(&plan.bf16_gguf, b"existing-bf16").unwrap();
         // Blocking directory at quant destination must fail before mutating bf16_gguf.
@@ -1822,5 +1846,56 @@ mod tests {
         let err = execute_quantize_plan(&plan);
         assert!(err.is_err());
         assert_eq!(fs::read(&plan.bf16_gguf).unwrap(), b"existing-bf16");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_export_plan_rejects_non_utf8_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = dir.path().join("adapter");
+        let work = dir.path().join("work");
+        let bad_path = PathBuf::from(OsStr::from_bytes(b"/tmp/bad-\xff-path"));
+
+        let err_skippy = build_export_plan(
+            "Qwen/Qwen3-4B",
+            None,
+            &adapter,
+            &work,
+            "Q4_K_M",
+            None,
+            &ExportBackend::SkippyQuantize {
+                bin: bad_path.clone(),
+            },
+        );
+        assert!(matches!(err_skippy, Err(ExportError::Io { .. })));
+
+        let err_work = build_export_plan(
+            "Qwen/Qwen3-4B",
+            None,
+            &adapter,
+            &bad_path,
+            "Q4_K_M",
+            None,
+            &ExportBackend::default(),
+        );
+        assert!(matches!(err_work, Err(ExportError::Io { .. })));
+
+        let err_llama = build_export_plan(
+            "Qwen/Qwen3-4B",
+            None,
+            &adapter,
+            &work,
+            "Q4_K_M",
+            None,
+            &ExportBackend::LlamaCpp {
+                python_bin: PathBuf::from("python3"),
+                convert_script: bad_path,
+                quantize_bin: PathBuf::from("llama-quantize"),
+            },
+        );
+        assert!(matches!(err_llama, Err(ExportError::Io { .. })));
     }
 }
