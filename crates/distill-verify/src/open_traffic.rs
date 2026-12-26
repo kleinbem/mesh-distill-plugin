@@ -119,7 +119,119 @@ impl EvalBudget {
 /// or when `$ref` recursion / node evaluation exceeds safety bounds.
 pub fn validate_json_schema(instance: &Value, schema: &Value) -> Result<(), String> {
     let mut budget = EvalBudget { visits: 0 };
+    let mut active_refs = BTreeSet::new();
+    validate_schema_syntax(schema, schema, 0, &mut active_refs, &mut budget)
+        .map_err(SchemaFail::into_message)?;
     validate_schema_node(instance, schema, schema, 0, &mut budget).map_err(SchemaFail::into_message)
+}
+
+fn validate_schema_type_syntax(type_val: &Value) -> Result<(), SchemaFail> {
+    if let Some(single) = type_val.as_str() {
+        if !is_known_primitive_type(single) {
+            return Err(SchemaFail::EvalError(format!(
+                "unknown JSON Schema type `{single}`"
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(union_types) = type_val.as_array() {
+        if union_types.is_empty() || union_types.iter().any(|v| !v.is_string()) {
+            return Err(SchemaFail::EvalError(
+                "invalid `type` union in JSON Schema".to_string(),
+            ));
+        }
+        for kind in union_types.iter().filter_map(Value::as_str) {
+            if !is_known_primitive_type(kind) {
+                return Err(SchemaFail::EvalError(format!(
+                    "unknown JSON Schema type `{kind}`"
+                )));
+            }
+        }
+        return Ok(());
+    }
+    Err(SchemaFail::EvalError(
+        "invalid `type` keyword in JSON Schema".to_string(),
+    ))
+}
+
+fn validate_schema_syntax<'a>(
+    schema: &'a Value,
+    root: &'a Value,
+    depth: usize,
+    active_refs: &mut BTreeSet<&'a str>,
+    budget: &mut EvalBudget,
+) -> Result<(), SchemaFail> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(SchemaFail::EvalError(
+            "JSON Schema recursion depth exceeded 32".to_string(),
+        ));
+    }
+    budget.consume()?;
+    let schema_obj = match schema {
+        Value::Bool(_) => return Ok(()),
+        Value::Object(obj) => obj,
+        _ => {
+            return Err(SchemaFail::EvalError(
+                "JSON Schema node must be a boolean or object".to_string(),
+            ));
+        }
+    };
+    for key in schema_obj.keys() {
+        if UNSUPPORTED_ASSERTION_KEYWORDS.contains(&key.as_str()) {
+            return Err(SchemaFail::EvalError(format!(
+                "unsupported JSON Schema keyword `{key}`"
+            )));
+        }
+    }
+    if let Some(type_val) = schema_obj.get("type") {
+        validate_schema_type_syntax(type_val)?;
+    }
+    if let Some(ref_str) = schema_obj.get("$ref").and_then(Value::as_str) {
+        let target = resolve_local_ref(ref_str, root)?;
+        if active_refs.insert(ref_str) {
+            let res = validate_schema_syntax(target, root, depth + 1, active_refs, budget);
+            active_refs.remove(ref_str);
+            res?;
+        }
+    }
+    validate_schema_children_syntax(schema_obj, root, depth, active_refs, budget)
+}
+
+fn validate_schema_children_syntax<'a>(
+    schema_obj: &'a Map<String, Value>,
+    root: &'a Value,
+    depth: usize,
+    active_refs: &mut BTreeSet<&'a str>,
+    budget: &mut EvalBudget,
+) -> Result<(), SchemaFail> {
+    if let Some(props) = schema_obj.get("properties").and_then(Value::as_object) {
+        for sub in props.values() {
+            validate_schema_syntax(sub, root, depth + 1, active_refs, budget)?;
+        }
+    }
+    for key in ["additionalProperties", "additionalItems", "not"] {
+        if let Some(sub) = schema_obj.get(key) {
+            validate_schema_syntax(sub, root, depth + 1, active_refs, budget)?;
+        }
+    }
+    if let Some(items) = schema_obj.get("items") {
+        match items {
+            Value::Array(arr) => {
+                for sub in arr {
+                    validate_schema_syntax(sub, root, depth + 1, active_refs, budget)?;
+                }
+            }
+            other => validate_schema_syntax(other, root, depth + 1, active_refs, budget)?,
+        }
+    }
+    for comb in ["prefixItems", "allOf", "anyOf", "oneOf"] {
+        if let Some(arr) = schema_obj.get(comb).and_then(Value::as_array) {
+            for sub in arr {
+                validate_schema_syntax(sub, root, depth + 1, active_refs, budget)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_schema_node(
@@ -720,6 +832,11 @@ pub fn extract_tool_calls_from_text(raw: &str) -> Result<Vec<(String, Value)>, S
     extract_tool_calls_with_mode(raw, true)
 }
 
+fn looks_like_tool_call_entry(val: &Value) -> bool {
+    val.as_object()
+        .is_some_and(|o| o.contains_key("function") || o.contains_key("name"))
+}
+
 fn extract_tool_calls_with_mode(
     raw: &str,
     allow_shorthand_object: bool,
@@ -730,7 +847,7 @@ fn extract_tool_calls_with_mode(
             if let Some(arr) = obj.get("tool_calls").and_then(Value::as_array) {
                 let parsed: Result<Vec<(String, Value)>, String> =
                     arr.iter().map(parse_single_tool_call_value).collect();
-                if allow_shorthand_object {
+                if allow_shorthand_object || arr.iter().any(looks_like_tool_call_entry) {
                     return parsed;
                 }
                 // Under an explicit JSON response, a non-tool `tool_calls` array is payload.

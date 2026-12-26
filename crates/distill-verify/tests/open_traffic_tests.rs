@@ -531,4 +531,79 @@ fn open_traffic_handles_json_string_delimiters_and_non_tool_tool_calls_array() {
         grade_open_traffic_candidate(&req_spec, r#"{"tool_calls":["summary"]}"#).score,
         20
     );
+
+    // Malformed tool-call-shaped entries under Auto + explicit JSON response still score 20.
+    let auto_json_obj_turn = json!({
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "query_nodes",
+                "parameters": {"type": "object"}
+            }
+        }],
+        "tool_choice": "auto",
+        "response_format": {"type": "json_object"}
+    });
+    let json_obj_spec =
+        infer_open_traffic_spec(auto_json_obj_turn.as_object().expect("json_object map"));
+    assert_eq!(
+        grade_open_traffic_candidate(
+            &json_obj_spec,
+            r#"{"tool_calls":[{"function":{"name":"query_nodes","arguments":"{bad"}}]}"#
+        )
+        .score,
+        20
+    );
+    assert_eq!(
+        grade_open_traffic_candidate(
+            &json_obj_spec,
+            r#"{"tool_calls":[{"name":"query_nodes","arguments":{}},"bad"]}"#
+        )
+        .score,
+        20
+    );
+}
+
+#[test]
+fn json_schema_syntax_prevalidation_rejects_unreached_unsupported_keywords_and_bad_types() {
+    assert!(
+        validate_json_schema(&json!(3), &json!({"anyOf": [true, {"multipleOf": 2}]}))
+            .expect_err("short-circuited unsupported keyword must fail")
+            .contains("multipleOf")
+    );
+    assert!(
+        validate_json_schema(
+            &json!(3),
+            &json!({"not": {"allOf": [{"type": "string"}, {"multipleOf": 2}]}})
+        )
+        .expect_err("unsupported keyword after mismatch inside not/allOf must fail")
+        .contains("multipleOf")
+    );
+    assert!(
+        validate_json_schema(
+            &json!({}),
+            &json!({"type": "object", "properties": {"b": {"multipleOf": 2}}})
+        )
+        .expect_err("absent property with unsupported keyword must fail")
+        .contains("multipleOf")
+    );
+    assert!(
+        validate_json_schema(
+            &json!({}),
+            &json!({
+                "$defs": {"x": {"allOf": [false]}},
+                "not": {"$ref": "#/$defs/x/allOf/0", "type": "int"}
+            })
+        )
+        .expect_err("unknown type alongside failing ref inside not must fail")
+        .contains("unknown JSON Schema type")
+    );
+    // Annotation/const payloads containing keyword names must not be treated as schemas.
+    assert!(
+        validate_json_schema(
+            &json!({"multipleOf": 2}),
+            &json!({"const": {"multipleOf": 2}, "description": "multipleOf"})
+        )
+        .is_ok()
+    );
 }
