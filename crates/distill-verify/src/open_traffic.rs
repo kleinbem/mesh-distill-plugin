@@ -4,7 +4,7 @@
 //! turns without a pre-authored `tasks.jsonl` suite.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use distill_core::{
     GradeVerdict, ParseJsonOutcome, normalize_outer_thinking, parse_strict_json_object,
@@ -14,6 +14,25 @@ use serde_json::{Map, Value};
 
 const MAX_SCHEMA_DEPTH: usize = 32;
 const MAX_SCHEMA_VISITS: usize = 4_096;
+
+const UNSUPPORTED_ASSERTION_KEYWORDS: &[&str] = &[
+    "multipleOf",
+    "patternProperties",
+    "propertyNames",
+    "dependencies",
+    "dependentRequired",
+    "dependentSchemas",
+    "contains",
+    "minContains",
+    "maxContains",
+    "if",
+    "then",
+    "else",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "$dynamicRef",
+    "$recursiveRef",
+];
 
 /// Tool invocation constraint declared on a captured chat completion request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -69,6 +88,18 @@ struct EvalBudget {
     visits: usize,
 }
 
+impl EvalBudget {
+    fn consume(&mut self) -> Result<(), SchemaFail> {
+        self.visits += 1;
+        if self.visits > MAX_SCHEMA_VISITS {
+            return Err(SchemaFail::EvalError(format!(
+                "JSON Schema evaluation budget exceeded {MAX_SCHEMA_VISITS} nodes"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Validate a JSON value against a deterministic subset of JSON Schema (Draft 7 / 2020-12).
 ///
 /// Supports boolean schemas, `type` (string or union array), `enum`, `const`, `properties`,
@@ -76,6 +107,11 @@ struct EvalBudget {
 /// Draft 7 tuple array with `additionalItems`), `prefixItems`, `minItems`, `maxItems`,
 /// `uniqueItems`, `minLength`, `maxLength`, `pattern`, exact integer and float bounds, `allOf`,
 /// `anyOf`, `oneOf`, `not`, and local `#/$defs/...` or `#/definitions/...` `$ref`s.
+///
+/// Unsupported JSON Schema assertion keywords (such as `multipleOf`, `contains`, `if`/`then`/`else`,
+/// `patternProperties`, `propertyNames`, `dependentRequired`, `dependentSchemas`, `dependencies`,
+/// `unevaluatedProperties`, `unevaluatedItems`, `$dynamicRef`, and `$recursiveRef`) are rejected
+/// as evaluation errors; annotation and metadata keywords are ignored.
 ///
 /// # Errors
 ///
@@ -98,12 +134,7 @@ fn validate_schema_node(
             "JSON Schema recursion depth exceeded 32".to_string(),
         ));
     }
-    budget.visits += 1;
-    if budget.visits > MAX_SCHEMA_VISITS {
-        return Err(SchemaFail::EvalError(format!(
-            "JSON Schema evaluation budget exceeded {MAX_SCHEMA_VISITS} nodes"
-        )));
-    }
+    budget.consume()?;
     match schema {
         Value::Bool(true) => return Ok(()),
         Value::Bool(false) => {
@@ -124,6 +155,14 @@ fn validate_schema_node(
         ));
     };
 
+    for key in schema_obj.keys() {
+        if UNSUPPORTED_ASSERTION_KEYWORDS.contains(&key.as_str()) {
+            return Err(SchemaFail::EvalError(format!(
+                "unsupported JSON Schema keyword `{key}`"
+            )));
+        }
+    }
+
     if let Some(ref_str) = schema_obj.get("$ref").and_then(Value::as_str) {
         let target = resolve_local_ref(ref_str, root)?;
         validate_schema_node(instance, target, root, depth + 1, budget)?;
@@ -132,14 +171,16 @@ fn validate_schema_node(
         validate_type_keyword(instance, type_val)?;
     }
     if let Some(const_val) = schema_obj.get("const")
-        && instance != const_val
+        && !json_schema_equal(instance, const_val)
     {
         return Err(SchemaFail::Mismatch(format!(
             "value did not match `const` {const_val}"
         )));
     }
     if let Some(enum_arr) = schema_obj.get("enum").and_then(Value::as_array)
-        && !enum_arr.iter().any(|candidate| candidate == instance)
+        && !enum_arr
+            .iter()
+            .any(|candidate| json_schema_equal(candidate, instance))
     {
         return Err(SchemaFail::Mismatch(
             "value did not match any `enum` variant".to_string(),
@@ -160,26 +201,29 @@ fn resolve_local_ref<'a>(ref_str: &str, root: &'a Value) -> Result<&'a Value, Sc
     if ref_str == "#" {
         return Ok(root);
     }
-    let Some(pointer) = ref_str.strip_prefix("#/") else {
+    let Some(pointer) = ref_str.strip_prefix('#').filter(|p| p.starts_with('/')) else {
         return Err(SchemaFail::EvalError(format!(
             "unsupported external JSON Schema $ref: {ref_str}"
         )));
     };
-    let mut current = root;
-    for raw_seg in pointer.split('/') {
-        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
-        let Some(next) = current.as_object().and_then(|o| o.get(&seg)) else {
-            return Err(SchemaFail::EvalError(format!(
-                "unresolved JSON Schema $ref: {ref_str}"
-            )));
-        };
-        current = next;
-    }
-    Ok(current)
+    root.pointer(pointer)
+        .ok_or_else(|| SchemaFail::EvalError(format!("unresolved JSON Schema $ref: {ref_str}")))
+}
+
+fn is_known_primitive_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "null" | "boolean" | "string" | "array" | "object" | "integer" | "number"
+    )
 }
 
 fn validate_type_keyword(instance: &Value, type_val: &Value) -> Result<(), SchemaFail> {
     if let Some(single) = type_val.as_str() {
+        if !is_known_primitive_type(single) {
+            return Err(SchemaFail::EvalError(format!(
+                "unknown JSON Schema type `{single}`"
+            )));
+        }
         if matches_primitive_type(instance, single) {
             return Ok(());
         }
@@ -192,6 +236,13 @@ fn validate_type_keyword(instance: &Value, type_val: &Value) -> Result<(), Schem
             return Err(SchemaFail::EvalError(
                 "invalid `type` union in JSON Schema".to_string(),
             ));
+        }
+        for kind in union_types.iter().filter_map(Value::as_str) {
+            if !is_known_primitive_type(kind) {
+                return Err(SchemaFail::EvalError(format!(
+                    "unknown JSON Schema type `{kind}`"
+                )));
+            }
         }
         let matched = union_types
             .iter()
@@ -232,7 +283,18 @@ fn as_exact_i128(val: &Value) -> Option<i128> {
     if let Some(i) = val.as_i64() {
         return Some(i128::from(i));
     }
-    val.as_u64().map(i128::from)
+    if let Some(u) = val.as_u64() {
+        return Some(i128::from(u));
+    }
+    let f = val.as_f64()?;
+    if f.is_finite() && f.fract() == 0.0 && (-1.0e38..1.0e38).contains(&f) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "finite integral f64 strictly within (-1e38..1e38) fits in i128"
+        )]
+        return Some(f as i128);
+    }
+    None
 }
 
 fn compare_json_numbers(lhs: &Value, rhs: &Value) -> Option<Ordering> {
@@ -242,6 +304,72 @@ fn compare_json_numbers(lhs: &Value, rhs: &Value) -> Option<Ordering> {
     let lf = lhs.as_f64().filter(|f| f.is_finite())?;
     let rf = rhs.as_f64().filter(|f| f.is_finite())?;
     lf.partial_cmp(&rf)
+}
+
+fn json_schema_equal(lhs: &Value, rhs: &Value) -> bool {
+    match (lhs, rhs) {
+        (Value::Number(_), Value::Number(_)) => {
+            compare_json_numbers(lhs, rhs) == Some(Ordering::Equal)
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| json_schema_equal(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|w| json_schema_equal(v, w)))
+        }
+        _ => lhs == rhs,
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum CanonicalValue<'a> {
+    Null,
+    Bool(bool),
+    Int(i128),
+    Float(u64),
+    Str(&'a str),
+    Array(Vec<Self>),
+    Object(Vec<(&'a str, Self)>),
+}
+
+impl<'a> CanonicalValue<'a> {
+    fn from_value(val: &'a Value, budget: &mut EvalBudget) -> Result<Self, SchemaFail> {
+        budget.consume()?;
+        Ok(match val {
+            Value::Null => Self::Null,
+            Value::Bool(b) => Self::Bool(*b),
+            Value::Number(_) => {
+                if let Some(i) = as_exact_i128(val) {
+                    Self::Int(i)
+                } else {
+                    let f = val.as_f64().unwrap_or(0.0);
+                    Self::Float(if f == 0.0 {
+                        0.0_f64.to_bits()
+                    } else {
+                        f.to_bits()
+                    })
+                }
+            }
+            Value::String(s) => Self::Str(s.as_str()),
+            Value::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len().min(MAX_SCHEMA_VISITS));
+                for item in arr {
+                    out.push(Self::from_value(item, budget)?);
+                }
+                Self::Array(out)
+            }
+            Value::Object(map) => {
+                let mut entries = Vec::with_capacity(map.len().min(MAX_SCHEMA_VISITS));
+                for (k, v) in map {
+                    entries.push((k.as_str(), Self::from_value(v, budget)?));
+                }
+                entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                Self::Object(entries)
+            }
+        })
+    }
 }
 
 fn validate_scalar_keywords(
@@ -412,8 +540,10 @@ fn validate_array_keywords(
         )));
     }
     if schema_obj.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
-        for (i, item) in arr.iter().enumerate() {
-            if arr[i + 1..].contains(item) {
+        let mut seen = HashSet::with_capacity(arr.len().min(MAX_SCHEMA_VISITS));
+        for item in arr {
+            let key = CanonicalValue::from_value(item, budget)?;
+            if !seen.insert(key) {
                 return Err(SchemaFail::Mismatch(
                     "array violated `uniqueItems`".to_string(),
                 ));
@@ -594,6 +724,25 @@ fn extract_tool_calls_with_mode(
     raw: &str,
     allow_shorthand_object: bool,
 ) -> Result<Vec<(String, Value)>, String> {
+    let trimmed = raw.trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(obj) = val.as_object() {
+            if let Some(arr) = obj.get("tool_calls").and_then(Value::as_array) {
+                let parsed: Result<Vec<(String, Value)>, String> =
+                    arr.iter().map(parse_single_tool_call_value).collect();
+                if allow_shorthand_object {
+                    return parsed;
+                }
+                // Under an explicit JSON response, a non-tool `tool_calls` array is payload.
+                return Ok(parsed.unwrap_or_default());
+            }
+            if allow_shorthand_object && obj.contains_key("name") && obj.contains_key("arguments") {
+                return Ok(vec![parse_single_tool_call_value(&val)?]);
+            }
+        }
+        return Ok(Vec::new());
+    }
+
     if let Some(first_open) = raw.find("<tool_call>") {
         if raw[..first_open].contains("</tool_call>") {
             return Err("unmatched </tool_call> before <tool_call>".to_string());
@@ -624,17 +773,6 @@ fn extract_tool_calls_with_mode(
 
     if raw.contains("</tool_call>") {
         return Err("unmatched </tool_call> tag".to_string());
-    }
-    let trimmed = raw.trim();
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-        && let Some(obj) = val.as_object()
-    {
-        if let Some(arr) = obj.get("tool_calls").and_then(Value::as_array) {
-            return arr.iter().map(parse_single_tool_call_value).collect();
-        }
-        if allow_shorthand_object && obj.contains_key("name") && obj.contains_key("arguments") {
-            return Ok(vec![parse_single_tool_call_value(&val)?]);
-        }
     }
     Ok(Vec::new())
 }

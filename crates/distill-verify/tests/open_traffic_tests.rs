@@ -374,3 +374,161 @@ fn prepare_open_traffic_dataset_rescues_verified_drafts_mines_dpo_and_blocks_hol
         "{\"verdict\":\"GO\",\"note\":\"<think>literal</think>\"}"
     );
 }
+
+#[test]
+fn json_schema_numeric_equality_exact_bounds_refs_types_keywords_and_budget() {
+    // Numeric equality across int/float for const, enum, and uniqueItems (1395)
+    assert!(validate_json_schema(&json!(1.0), &json!({"const": 1})).is_ok());
+    assert!(validate_json_schema(&json!(1.0), &json!({"enum": [1]})).is_ok());
+    assert!(validate_json_schema(&json!([1, 1.0]), &json!({"uniqueItems": true})).is_err());
+    assert!(
+        validate_json_schema(
+            &json!([{"a": 1}, {"a": 1.0}]),
+            &json!({"uniqueItems": true})
+        )
+        .is_err()
+    );
+    assert!(
+        validate_json_schema(
+            &json!(9_007_199_254_740_993_i64),
+            &json!({"const": 9_007_199_254_740_992.0_f64})
+        )
+        .is_err()
+    );
+
+    // Exact integral float bounds above 2^53 (1399)
+    let float_bound = json!({"type": "integer", "maximum": 9_007_199_254_740_992.0_f64});
+    assert!(validate_json_schema(&json!(9_007_199_254_740_992_i64), &float_bound).is_ok());
+    assert!(validate_json_schema(&json!(9_007_199_254_740_993_i64), &float_bound).is_err());
+
+    // Unsupported assertion keywords fail closed, including under `not` (1396)
+    for schema in [
+        json!({"type": "object", "properties": {"n": {"type": "integer", "multipleOf": 2}}}),
+        json!({"not": {"type": "integer", "multipleOf": 2}}),
+        json!({"type": "array", "contains": {"type": "string"}}),
+        json!({"if": {"type": "integer"}, "then": {"minimum": 0}}),
+    ] {
+        let err = validate_json_schema(&json!({"n": 3}), &schema)
+            .expect_err("unsupported assertion keyword must fail closed");
+        assert!(
+            err.contains("unsupported JSON Schema keyword"),
+            "unexpected error: {err}"
+        );
+    }
+    let annotated = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Port",
+        "description": "TCP port",
+        "type": "integer",
+        "minimum": 1
+    });
+    assert!(validate_json_schema(&json!(80), &annotated).is_ok());
+
+    // Local $ref array traversal (1397)
+    let array_ref = json!({
+        "$defs": { "x": { "allOf": [{ "type": "integer" }] } },
+        "$ref": "#/$defs/x/allOf/0"
+    });
+    assert!(validate_json_schema(&json!(1), &array_ref).is_ok());
+    assert!(validate_json_schema(&json!("nope"), &array_ref).is_err());
+
+    // Unknown type names fail as EvalError, not Mismatch (1398)
+    for bad_type in [
+        json!({"not": {"type": "int"}}),
+        json!({"type": ["int", "integer"]}),
+    ] {
+        let err = validate_json_schema(&json!(1), &bad_type)
+            .expect_err("unknown type name must fail closed");
+        assert!(
+            err.contains("unknown JSON Schema type"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // uniqueItems is bounded by EvalBudget (1401)
+    let big_arr: Vec<Value> = (0..5_000).map(|i| json!(format!("item-{i}"))).collect();
+    let err = validate_json_schema(&Value::Array(big_arr), &json!({"uniqueItems": true}))
+        .expect_err("oversized uniqueItems array must hit budget");
+    assert!(
+        err.contains("evaluation budget exceeded"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn open_traffic_handles_json_string_delimiters_and_non_tool_tool_calls_array() {
+    // Delimiters inside JSON string values are not tool-call markup (1402)
+    let text_schema_turn = json!({
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "schema": {
+                    "type": "object",
+                    "required": ["text"],
+                    "properties": { "text": { "type": "string" } }
+                }
+            }
+        }
+    });
+    let text_spec = infer_open_traffic_spec(text_schema_turn.as_object().expect("text map"));
+    assert_eq!(
+        grade_open_traffic_candidate(&text_spec, r#"{"text":"</tool_call>"}"#).score,
+        100
+    );
+    assert_eq!(
+        grade_open_traffic_candidate(&text_spec, r#"{"text":"<tool_call>"}"#).score,
+        100
+    );
+    assert_eq!(
+        grade_open_traffic_candidate(&text_spec, "unmatched </tool_call>").score,
+        20
+    );
+
+    // Lenient tool_calls envelope under Auto + explicit JSON response (1403)
+    let auto_schema_turn = json!({
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "query_nodes",
+                "parameters": {
+                    "type": "object",
+                    "required": ["limit"],
+                    "properties": { "limit": { "type": "integer" } }
+                }
+            }
+        }],
+        "tool_choice": "auto",
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "schema": {
+                    "type": "object",
+                    "required": ["tool_calls"],
+                    "properties": {
+                        "tool_calls": { "type": "array", "items": { "type": "string" } }
+                    }
+                }
+            }
+        }
+    });
+    let auto_spec = infer_open_traffic_spec(auto_schema_turn.as_object().expect("auto map"));
+    assert_eq!(
+        grade_open_traffic_candidate(&auto_spec, r#"{"tool_calls":["summary"]}"#).score,
+        100
+    );
+    assert_eq!(
+        grade_open_traffic_candidate(
+            &auto_spec,
+            r#"{"tool_calls":[{"name":"query_nodes","arguments":{"limit":5}}]}"#
+        )
+        .score,
+        100
+    );
+
+    let mut req_spec = auto_spec;
+    req_spec.tool_choice = ToolChoicePolicy::Required;
+    assert_eq!(
+        grade_open_traffic_candidate(&req_spec, r#"{"tool_calls":["summary"]}"#).score,
+        20
+    );
+}
