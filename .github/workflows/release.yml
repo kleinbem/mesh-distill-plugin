@@ -13,6 +13,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build ${{ matrix.name }}
@@ -70,6 +74,10 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.version) || github.ref }}
           persist-credentials: false
+
+      - name: Require checked-out tag commit to match event SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: Verify tag matches Cargo.toml and plugin.toml versions
         shell: bash
@@ -271,6 +279,15 @@ jobs:
           TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
         run: |
           set -euo pipefail
+          # Confirm the tag still resolves to the exact built & attested commit before writing assets.
+          tag_obj=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}" --jq '.object')
+          tag_type=$(printf '%s' "$tag_obj" | jq -r '.type')
+          tag_sha=$(printf '%s' "$tag_obj" | jq -r '.sha')
+          if [ "$tag_type" = "tag" ]; then
+            tag_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_sha}" --jq '.object.sha')
+          fi
+          test "$tag_sha" = "$GITHUB_SHA"
+
           if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" \
               --repo "$GITHUB_REPOSITORY" \
@@ -278,6 +295,11 @@ jobs:
               artifacts/*.tar.gz \
               artifacts/*.zip \
               artifacts/SHA256SUMS
+            # Retire legacy per-archive .sha256 sidecars from older releases so SHA256SUMS is authoritative.
+            while IFS= read -r stale; do
+              [ -n "$stale" ] || continue
+              gh release delete-asset "$TAG_NAME" "$stale" --repo "$GITHUB_REPOSITORY" --yes
+            done < <(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name | select(endswith(".sha256"))')
           else
             gh release create "$TAG_NAME" \
               --repo "$GITHUB_REPOSITORY" \
