@@ -20,5 +20,4 @@ Idle-GPU Mixture-of-Agents (MoA) distillation, deterministic execution verificat
 - **Version sync:** `Cargo.toml` and `plugin.toml` versions must match (`cargo xtask check-versions`).
 - **Max 2,000 LoC per source file:** Enforced on `crates/`, `xtask/`, `workers/`, and `benchmarks/gate0/{src,tests}/` via `cargo xtask check-loc`.
 - **Supply-chain policy:** Enforced unconditionally in CI via `deny.toml` (`cargo deny --locked check`); `cargo xtask preflight` also runs it when `cargo-deny` is on `PATH` (included in `nix develop`) and prints a warning if skipped.
-- **Workarounds need links:** Every workaround comment must include an open `upstream: Owner/repo#123` or `tracking: Owner/repo#123` link. Never write closing keywords before external repo links.
-- **Local builds:** Set `CARGO_TARGET_DIR=~/.cache/cargo-targets/mesh-distill-plugin` and run heavy builds at idle priority (`chrt --idle 0 ionice -c3 cargo ... -j 4`).
+- **External issue/PR links:** Reference other repositories as `Owner/repo#N` (never put GitHub closing keywords directly before external links so squash-merges do not auto-close upstream issues).

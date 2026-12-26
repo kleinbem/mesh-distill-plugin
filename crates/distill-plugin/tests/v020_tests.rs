@@ -968,6 +968,7 @@ async fn cancel_active_worker_schedules_auto_resume_and_abandoned_gate_reconcile
             active_gguf: gguf_path.clone(),
             active_sha256: sha,
             previous_gguf: None,
+            previous_sha256: None,
         })?,
     )?;
 
