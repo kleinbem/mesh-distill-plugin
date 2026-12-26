@@ -355,7 +355,7 @@ impl<R: Read + Seek> GgufTableReader<R> {
         Ok(alignment)
     }
 
-    fn read_tensor_range(&mut self, alignment: u64) -> Result<(u64, u64, String), ExportError> {
+    fn read_tensor_range(&mut self, alignment: u64) -> Result<(u64, u64), ExportError> {
         let name = self.read_small_string(65_536)?;
         if name.is_empty() {
             return Err(ExportError::InvalidGguf {
@@ -426,7 +426,7 @@ impl<R: Read + Seek> GgufTableReader<R> {
                     path: self.path.clone(),
                     reason: format!("GGUF tensor `{name}` offset overflow"),
                 })?;
-        Ok((rel_offset, end_offset, name))
+        Ok((rel_offset, end_offset))
     }
 
     fn verify_tables_and_payload(
@@ -438,24 +438,25 @@ impl<R: Read + Seek> GgufTableReader<R> {
         let alignment = self.read_alignment_from_metadata(metadata_kv_count, file_len)?;
 
         let mut min_payload_bytes: u64 = 0;
-        let mut tensor_ranges: Vec<(u64, u64, String)> = Vec::new();
-        for _ in 0..tensor_count {
-            let (rel_offset, end_offset, name) = self.read_tensor_range(alignment)?;
+        // Store fixed-width (start, end, index) tuples without retaining tensor name strings.
+        let mut tensor_ranges: Vec<(u64, u64, u64)> = Vec::new();
+        for idx in 0..tensor_count {
+            let (rel_offset, end_offset) = self.read_tensor_range(alignment)?;
             if end_offset > rel_offset {
-                tensor_ranges.push((rel_offset, end_offset, name));
+                tensor_ranges.push((rel_offset, end_offset, idx));
             }
             min_payload_bytes = min_payload_bytes.max(end_offset);
         }
 
-        tensor_ranges.sort_unstable_by_key(|(start, end, _)| (*start, *end));
+        tensor_ranges.sort_unstable_by_key(|&(start, end, _)| (start, end));
         for pair in tensor_ranges.windows(2) {
-            let (_, prev_end, ref prev_name) = pair[0];
-            let (cur_start, _, ref cur_name) = pair[1];
+            let (_, prev_end, prev_idx) = pair[0];
+            let (cur_start, _, cur_idx) = pair[1];
             if prev_end > cur_start {
                 return Err(ExportError::InvalidGguf {
                     path: self.path.clone(),
                     reason: format!(
-                        "GGUF tensor `{cur_name}` at offset {cur_start} overlaps `{prev_name}` (ends at {prev_end})"
+                        "GGUF tensor #{cur_idx} at offset {cur_start} overlaps tensor #{prev_idx} (ends at {prev_end})"
                     ),
                 });
             }
@@ -884,10 +885,14 @@ fn validate_publish_target(path: &Path) -> Result<(), ExportError> {
 fn backup_existing_file(dest: &Path, backup: &Path) -> Result<bool, ExportError> {
     match fs::symlink_metadata(dest) {
         Ok(meta) if meta.is_file() => {
-            fs::rename(dest, backup).map_err(|source| ExportError::Io {
-                path: dest.display().to_string(),
-                source,
-            })?;
+            // Keep the live destination continuously present until atomic replacement by hard-linking
+            // (falling back to copy on filesystems without hard links).
+            if fs::hard_link(dest, backup).is_err() {
+                fs::copy(dest, backup).map_err(|source| ExportError::Io {
+                    path: dest.display().to_string(),
+                    source,
+                })?;
+            }
             Ok(true)
         }
         Ok(_) => Err(ExportError::Io {
@@ -905,12 +910,61 @@ fn backup_existing_file(dest: &Path, backup: &Path) -> Result<bool, ExportError>
     }
 }
 
-fn restore_or_remove(dest: &Path, backup: &Path, had_backup: bool) {
+fn restore_or_remove(dest: &Path, backup: &Path, had_backup: bool) -> Result<(), String> {
     if had_backup {
-        let _ = fs::rename(backup, dest);
+        fs::rename(backup, dest).map_err(|err| {
+            format!(
+                "failed to restore backup {} -> {}: {err}",
+                backup.display(),
+                dest.display()
+            )
+        })
     } else {
-        let _ = fs::remove_file(dest);
+        match fs::remove_file(dest) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!(
+                "failed to remove partial {}: {err}",
+                dest.display()
+            )),
+        }
     }
+}
+
+fn attach_restore_notes(
+    path: &Path,
+    primary: std::io::Error,
+    restore_notes: &[String],
+) -> ExportError {
+    if restore_notes.is_empty() {
+        return ExportError::Io {
+            path: path.display().to_string(),
+            source: primary,
+        };
+    }
+    ExportError::Io {
+        path: path.display().to_string(),
+        source: std::io::Error::new(
+            primary.kind(),
+            format!("{primary}; rollback issues: {}", restore_notes.join("; ")),
+        ),
+    }
+}
+
+fn canonical_dest_path(path: &Path) -> Result<PathBuf, ExportError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let canon_parent = fs::canonicalize(parent).map_err(|source| ExportError::Io {
+        path: parent.display().to_string(),
+        source,
+    })?;
+    let file_name = path.file_name().ok_or_else(|| ExportError::Io {
+        path: path.display().to_string(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "export destination must include a file name",
+        ),
+    })?;
+    Ok(canon_parent.join(file_name))
 }
 
 fn publish_staged_generation(
@@ -925,39 +979,51 @@ fn publish_staged_generation(
     let backup_quant = dest_quant.with_file_name(format!(".backup-{stage_token}-quant.gguf"));
 
     let had_bf16 = backup_existing_file(dest_bf16, &backup_bf16)?;
+    let had_quant = match backup_existing_file(dest_quant, &backup_quant) {
+        Ok(had) => had,
+        Err(err) => {
+            if had_bf16 {
+                let _ = fs::remove_file(&backup_bf16);
+            }
+            return Err(err);
+        }
+    };
+
     if let Err(source) = fs::rename(staged_bf16, dest_bf16) {
-        restore_or_remove(dest_bf16, &backup_bf16, had_bf16);
+        if had_bf16 {
+            let _ = fs::remove_file(&backup_bf16);
+        }
+        if had_quant {
+            let _ = fs::remove_file(&backup_quant);
+        }
         return Err(ExportError::Io {
             path: dest_bf16.display().to_string(),
             source,
         });
     }
 
-    let had_quant = match backup_existing_file(dest_quant, &backup_quant) {
-        Ok(had) => had,
-        Err(err) => {
-            restore_or_remove(dest_bf16, &backup_bf16, had_bf16);
-            return Err(err);
-        }
-    };
     if let Err(source) = fs::rename(staged_quant, dest_quant) {
-        restore_or_remove(dest_quant, &backup_quant, had_quant);
-        restore_or_remove(dest_bf16, &backup_bf16, had_bf16);
-        return Err(ExportError::Io {
-            path: dest_quant.display().to_string(),
-            source,
-        });
+        let mut notes = Vec::new();
+        if let Err(note) = restore_or_remove(dest_bf16, &backup_bf16, had_bf16) {
+            notes.push(note);
+        }
+        if had_quant {
+            let _ = fs::remove_file(&backup_quant);
+        }
+        return Err(attach_restore_notes(dest_quant, source, &notes));
     }
 
     if let Some((tmp_manifest, dest_manifest)) = staged_manifest
         && let Err(source) = fs::rename(tmp_manifest, dest_manifest)
     {
-        restore_or_remove(dest_quant, &backup_quant, had_quant);
-        restore_or_remove(dest_bf16, &backup_bf16, had_bf16);
-        return Err(ExportError::Io {
-            path: dest_manifest.display().to_string(),
-            source,
-        });
+        let mut notes = Vec::new();
+        if let Err(note) = restore_or_remove(dest_quant, &backup_quant, had_quant) {
+            notes.push(note);
+        }
+        if let Err(note) = restore_or_remove(dest_bf16, &backup_bf16, had_bf16) {
+            notes.push(note);
+        }
+        return Err(attach_restore_notes(dest_manifest, source, &notes));
     }
 
     if had_bf16 {
@@ -1085,6 +1151,15 @@ pub fn execute_quantize_plan_cancellable(
                 source,
             })?;
         }
+    }
+    if canonical_dest_path(&plan.bf16_gguf)? == canonical_dest_path(&plan.quant_gguf)? {
+        return Err(ExportError::Io {
+            path: plan.quant_gguf.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "BF16 intermediate and final quantized GGUF paths resolve to the same destination",
+            ),
+        });
     }
     let stage_token = Uuid::new_v4();
     let staged_bf16 = plan
