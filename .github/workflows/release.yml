@@ -5,14 +5,20 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Existing release tag, for example v0.8.0"
+        required: true
+        type: string
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   build:
     name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -39,21 +45,74 @@ jobs:
             archive: zip
 
     steps:
+      - name: Validate dispatch version format
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          case "$INPUT_VERSION" in
+            v[0-9]*.[0-9]*.[0-9]*)
+              if ! printf '%s\n' "$INPUT_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+                echo "::error::Release tag '$INPUT_VERSION' must match vX.Y.Z"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Release tag '$INPUT_VERSION' must match vX.Y.Z"
+              exit 1
+              ;;
+          esac
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.version) || github.ref }}
           persist-credentials: false
 
       - name: Verify tag matches Cargo.toml and plugin.toml versions
-        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
+        env:
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
         run: |
-          tag_ver="${GITHUB_REF_NAME#v}"
+          set -euo pipefail
+          tag_ver="${TAG_NAME#v}"
           cargo_ver=$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)
           plugin_ver=$(awk -F'"' '/^version =/{print $2; exit}' plugin.toml)
           echo "tag=${tag_ver} Cargo.toml=${cargo_ver} plugin.toml=${plugin_ver}"
           test "$tag_ver" = "$cargo_ver"
           test "$tag_ver" = "$plugin_ver"
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Ensure jq on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Get-Command jq -ErrorAction SilentlyContinue) {
+            jq --version
+            exit 0
+          }
+          if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
+            $asset = "jq-windows-arm64.exe"
+            $expected = "083b5377392bc57cf27052b6d20a2d927770683bca844632901ff38b4b7b0ac7"
+          } else {
+            $asset = "jq-windows-amd64.exe"
+            $expected = "a6fc67fedaf9128a3309a1e2ebb8b986aeccf70122ee46d2cb4849e423f0c627"
+          }
+          $binDir = Join-Path $env:RUNNER_TEMP "jq-bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $dest = Join-Path $binDir "jq.exe"
+          Invoke-WebRequest -Uri "https://github.com/jqlang/jq/releases/download/jq-1.8.2/$asset" -OutFile $dest
+          $actual = (Get-FileHash -Path $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "jq SHA-256 mismatch: expected $expected, got $actual"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -63,8 +122,12 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release --bin mesh-distill
 
+      - name: Test release workspace
+        run: cargo test --workspace --release --locked
+
       - name: Package and smoke-test Unix plugin archive
         if: matrix.archive == 'tar.gz'
+        shell: bash
         env:
           TARGET_TRIPLE: ${{ matrix.target }}
           RUNNER_OS_NAME: ${{ runner.os }}
@@ -76,7 +139,7 @@ jobs:
           root="${stable}/mesh-distill"
           mkdir -p "$root/workers/cuda-qlora" "$root/workers/mlx-lora" "$root/benchmarks/gate0/src"
           cp target/release/mesh-distill "$root/mesh-distill"
-          ./target/release/mesh-distill manifest > "$root/plugin-manifest.json"
+          ./target/release/mesh-distill --print-package-manifest > "$root/plugin-manifest.json"
           if [ "$RUNNER_OS_NAME" = "macOS" ]; then
             codesign --force --sign - "$root/mesh-distill"
             codesign --verify --strict "$root/mesh-distill"
@@ -90,8 +153,6 @@ jobs:
           cp LICENSE "$root/LICENSE"
           tar czf "${stable}.tar.gz" -C "$stable" mesh-distill
           cp "${stable}.tar.gz" "${versioned}.tar.gz"
-          shasum -a 256 "${stable}.tar.gz" > "${stable}.tar.gz.sha256"
-          shasum -a 256 "${versioned}.tar.gz" > "${versioned}.tar.gz.sha256"
           mkdir -p smoke-extract
           tar xzf "${stable}.tar.gz" -C smoke-extract
           test -f smoke-extract/mesh-distill/plugin-manifest.json
@@ -99,6 +160,7 @@ jobs:
           test -f smoke-extract/mesh-distill/workers/mlx-lora/worker.py
           test -f smoke-extract/mesh-distill/benchmarks/gate0/src/mesh_moa_distill/__init__.py
           ./smoke-extract/mesh-distill/mesh-distill --help
+          ./smoke-extract/mesh-distill/mesh-distill --print-package-manifest > /dev/null
 
       - name: Package and smoke-test Windows plugin archive
         if: matrix.archive == 'zip'
@@ -106,13 +168,15 @@ jobs:
         env:
           TARGET_TRIPLE: ${{ matrix.target }}
         run: |
+          $ErrorActionPreference = "Stop"
           $version = (Select-String -Path plugin.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           $stable = "mesh-distill-$env:TARGET_TRIPLE"
           $versioned = "mesh-distill-$version-$env:TARGET_TRIPLE"
           $root = "$stable\mesh-distill"
           New-Item -ItemType Directory -Force -Path "$root\workers\cuda-qlora", "$root\workers\mlx-lora", "$root\benchmarks\gate0\src" | Out-Null
           Copy-Item target\release\mesh-distill.exe "$root\mesh-distill.exe"
-          .\target\release\mesh-distill.exe manifest | Out-File -Encoding utf8NoBOM "$root\plugin-manifest.json"
+          .\target\release\mesh-distill.exe --print-package-manifest | Out-File -Encoding utf8NoBOM "$root\plugin-manifest.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item plugin.toml "$root\plugin.toml"
           Copy-Item workers\cuda-qlora\worker.py "$root\workers\cuda-qlora\worker.py"
           Copy-Item workers\mlx-lora\worker.py "$root\workers\mlx-lora\worker.py"
@@ -122,15 +186,15 @@ jobs:
           Copy-Item LICENSE "$root\LICENSE"
           Compress-Archive -Path "$root" -DestinationPath "$stable.zip" -Force
           Copy-Item "$stable.zip" "$versioned.zip" -Force
-          $hash = (Get-FileHash "$stable.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $stable.zip" | Out-File -Encoding ascii "$stable.zip.sha256"
-          "$hash  $versioned.zip" | Out-File -Encoding ascii "$versioned.zip.sha256"
           Expand-Archive -Path "$stable.zip" -DestinationPath "smoke-extract" -Force
           if (-not (Test-Path "smoke-extract\mesh-distill\plugin-manifest.json")) { throw "missing plugin-manifest.json" }
           if (-not (Test-Path "smoke-extract\mesh-distill\workers\cuda-qlora\worker.py")) { throw "missing worker.py" }
           if (-not (Test-Path "smoke-extract\mesh-distill\workers\mlx-lora\worker.py")) { throw "missing mlx worker.py" }
           if (-not (Test-Path "smoke-extract\mesh-distill\benchmarks\gate0\src\mesh_moa_distill\__init__.py")) { throw "missing mesh_moa_distill" }
           .\smoke-extract\mesh-distill\mesh-distill.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\smoke-extract\mesh-distill\mesh-distill.exe --print-package-manifest | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -138,17 +202,48 @@ jobs:
           name: mesh-distill-${{ matrix.target }}
           path: |
             mesh-distill-*.tar.gz
-            mesh-distill-*.tar.gz.sha256
             mesh-distill-*.zip
-            mesh-distill-*.zip.sha256
           if-no-files-found: error
 
-  publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+  checksums:
+    name: Write SHA256SUMS
     needs: build
     runs-on: ubuntu-latest
     permissions:
+      contents: read
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        working-directory: artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Every target ships a stable and a versioned archive name: 5 targets x 2.
+          expected=10
+          sha256sum ./*.tar.gz ./*.zip | sed 's#  \./#  #' | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq "$expected"
+
+      - name: Upload SHA256SUMS
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SHA256SUMS
+          path: artifacts/SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [build, checksums]
+    runs-on: ubuntu-latest
+    permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -156,14 +251,39 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Publish GitHub Release
+      - name: Verify archives against SHA256SUMS
+        working-directory: artifacts
+        shell: bash
+        run: sha256sum -c SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/SHA256SUMS
+
+      - name: Publish release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            artifacts/*.tar.gz \
-            artifacts/*.tar.gz.sha256 \
-            artifacts/*.zip \
-            artifacts/*.zip.sha256 \
-            --generate-notes
+          set -euo pipefail
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber \
+              artifacts/*.tar.gz \
+              artifacts/*.zip \
+              artifacts/SHA256SUMS
+          else
+            gh release create "$TAG_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG_NAME" \
+              --generate-notes \
+              artifacts/*.tar.gz \
+              artifacts/*.zip \
+              artifacts/SHA256SUMS
+          fi
