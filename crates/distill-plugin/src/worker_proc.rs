@@ -3,9 +3,7 @@
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "linux"))]
 use std::process::Stdio;
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::process::Child;
 #[cfg(windows)]
@@ -101,6 +99,7 @@ fn windows_process_creation_time(pid: u32) -> Option<u64> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> usize;
+        fn GetExitCodeProcess(process: usize, exit_code: *mut u32) -> i32;
         fn GetProcessTimes(
             process: usize,
             creation: *mut FileTime,
@@ -111,24 +110,32 @@ fn windows_process_creation_time(pid: u32) -> Option<u64> {
         fn CloseHandle(object: usize) -> i32;
     }
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
     // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` reads kernel metadata only.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle == 0 {
         return None;
     }
+    let mut exit_code = 0_u32;
+    // SAFETY: `handle` is valid and `exit_code` is a valid stack local.
+    let exit_ok = unsafe { GetExitCodeProcess(handle, &raw mut exit_code) };
     let mut creation = FileTime::default();
     let mut exit = FileTime::default();
     let mut kernel = FileTime::default();
     let mut user = FileTime::default();
     // SAFETY: `handle` is a valid process handle and all four `FileTime` pointers are valid stack locals.
-    let ok = unsafe {
-        GetProcessTimes(
-            handle,
-            &raw mut creation,
-            &raw mut exit,
-            &raw mut kernel,
-            &raw mut user,
-        )
+    let ok = if exit_ok != 0 && exit_code == STILL_ACTIVE {
+        unsafe {
+            GetProcessTimes(
+                handle,
+                &raw mut creation,
+                &raw mut exit,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        }
+    } else {
+        0
     };
     // SAFETY: `handle` was returned by `OpenProcess` above and is closed once here.
     unsafe {
@@ -239,10 +246,11 @@ async fn wait_for_process_group_exit(pgid: i32, deadline: Instant) -> bool {
     loop {
         // SAFETY: signal 0 probes whether any member remains in process group `pgid`.
         let rc = unsafe { libc::kill(-pgid, 0) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            return err.raw_os_error() == Some(libc::ESRCH);
+        if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return true;
         }
+        // On macOS/BSD, `kill(-pgid, 0)` can transiently return `EPERM` while a SIGKILLed
+        // descendant reparented to PID 1 is finishing teardown; retry until `deadline`.
         if Instant::now() >= deadline {
             return false;
         }
@@ -283,7 +291,7 @@ pub(crate) async fn reap_process_group_graceful(
 /// Force-kill and reap a worker process group, returning `true` only when termination of both the
 /// direct child and any process-group descendants is confirmed within `REAP_TIMEOUT`.
 pub(crate) async fn reap_process_group(pid: Option<u32>, mut child: Child) -> bool {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let deadline = Instant::now() + REAP_TIMEOUT;
     #[cfg(windows)]
     if let Some(raw_pid) = pid {
@@ -315,6 +323,7 @@ pub(crate) async fn reap_process_group(pid: Option<u32>, mut child: Child) -> bo
         tokio::time::timeout(REAP_TIMEOUT, child.wait()).await,
         Ok(Ok(_))
     );
+    drop(child);
     if !child_reaped {
         return false;
     }
@@ -324,7 +333,13 @@ pub(crate) async fn reap_process_group(pid: Option<u32>, mut child: Child) -> bo
     }
     #[cfg(windows)]
     if let Some(raw_pid) = pid {
-        return !is_recorded_worker_live(Some(raw_pid), None);
+        while is_recorded_worker_live(Some(raw_pid), None) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        return true;
     }
     true
 }
