@@ -123,8 +123,8 @@ fn windows_process_creation_time(pid: u32) -> Option<u64> {
     let mut exit = FileTime::default();
     let mut kernel = FileTime::default();
     let mut user = FileTime::default();
-    // SAFETY: `handle` is a valid process handle and all four `FileTime` pointers are valid stack locals.
     let ok = if exit_ok != 0 && exit_code == STILL_ACTIVE {
+        // SAFETY: `handle` is a valid process handle and all four `FileTime` pointers are valid stack locals.
         unsafe {
             GetProcessTimes(
                 handle,

@@ -150,7 +150,8 @@ fn write_mock_mesh_llm_auto_server(
         &py,
         format!(
             concat!(
-                "import http.server, json, pathlib, sys, time\n",
+                "import http.server, json, pathlib, socket, sys, time\n",
+                "socket.getfqdn = lambda *a: '127.0.0.1'\n",
                 "args = sys.argv[1:]\n",
                 "gguf = pathlib.Path(args[args.index('--gguf') + 1])\n",
                 "port = int(args[args.index('--port') + 1])\n",
