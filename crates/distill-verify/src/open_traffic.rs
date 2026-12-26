@@ -7,7 +7,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use distill_core::{
-    GradeVerdict, ParseJsonOutcome, normalize_outer_thinking, parse_strict_json_object,
+    GradeVerdict, ParseJsonOutcome, SchemaEvalStatus, normalize_outer_thinking,
+    parse_strict_json_object,
 };
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -32,6 +33,7 @@ const UNSUPPORTED_ASSERTION_KEYWORDS: &[&str] = &[
     "unevaluatedItems",
     "$dynamicRef",
     "$recursiveRef",
+    "contentSchema",
 ];
 
 /// Tool invocation constraint declared on a captured chat completion request.
@@ -108,21 +110,27 @@ impl EvalBudget {
 /// `uniqueItems`, `minLength`, `maxLength`, `pattern`, exact integer and float bounds, `allOf`,
 /// `anyOf`, `oneOf`, `not`, and local `#/$defs/...` or `#/definitions/...` `$ref`s.
 ///
-/// Unsupported JSON Schema assertion keywords (such as `multipleOf`, `contains`, `if`/`then`/`else`,
+/// `pattern` uses Rust `regex` syntax rather than ECMA-262: lookaround and backreferences are
+/// rejected as schema evaluation errors, and `\d`/`\w` are Unicode-aware. Unsupported JSON Schema
+/// assertion/applicator keywords (such as `multipleOf`, `contains`, `if`/`then`/`else`,
 /// `patternProperties`, `propertyNames`, `dependentRequired`, `dependentSchemas`, `dependencies`,
-/// `unevaluatedProperties`, `unevaluatedItems`, `$dynamicRef`, and `$recursiveRef`) are rejected
-/// as evaluation errors; annotation and metadata keywords are ignored.
+/// `unevaluatedProperties`, `unevaluatedItems`, `$dynamicRef`, `$recursiveRef`, and
+/// `contentSchema`) are rejected as evaluation errors; annotation and metadata keywords are ignored.
 ///
 /// # Errors
 ///
-/// Returns a human-readable validation failure description when `instance` violates `schema`
-/// or when `$ref` recursion / node evaluation exceeds safety bounds.
+/// Returns a human-readable validation failure description when `instance` violates `schema`,
+/// when `schema` uses an unsupported keyword or invalid regex/type, or when `$ref` recursion /
+/// node evaluation exceeds safety bounds.
 pub fn validate_json_schema(instance: &Value, schema: &Value) -> Result<(), String> {
+    validate_json_schema_detailed(instance, schema).map_err(SchemaFail::into_message)
+}
+
+fn validate_json_schema_detailed(instance: &Value, schema: &Value) -> Result<(), SchemaFail> {
     let mut budget = EvalBudget { visits: 0 };
     let mut active_refs = BTreeSet::new();
-    validate_schema_syntax(schema, schema, 0, &mut active_refs, &mut budget)
-        .map_err(SchemaFail::into_message)?;
-    validate_schema_node(instance, schema, schema, 0, &mut budget).map_err(SchemaFail::into_message)
+    validate_schema_syntax(schema, schema, 0, &mut active_refs, &mut budget)?;
+    validate_schema_node(instance, schema, schema, 0, &mut budget)
 }
 
 fn validate_schema_type_syntax(type_val: &Value) -> Result<(), SchemaFail> {
@@ -185,6 +193,15 @@ fn validate_schema_syntax<'a>(
     }
     if let Some(type_val) = schema_obj.get("type") {
         validate_schema_type_syntax(type_val)?;
+    }
+    if let Some(pat_val) = schema_obj.get("pattern") {
+        let Some(pat) = pat_val.as_str() else {
+            return Err(SchemaFail::EvalError(
+                "invalid `pattern` keyword in JSON Schema".to_string(),
+            ));
+        };
+        Regex::new(pat)
+            .map_err(|e| SchemaFail::EvalError(format!("invalid regex pattern `{pat}`: {e}")))?;
     }
     if let Some(ref_str) = schema_obj.get("$ref").and_then(Value::as_str) {
         let target = resolve_local_ref(ref_str, root)?;
@@ -837,27 +854,66 @@ fn looks_like_tool_call_entry(val: &Value) -> bool {
         .is_some_and(|o| o.contains_key("function") || o.contains_key("name"))
 }
 
+fn parse_top_level_or_single_fenced_json(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return Some(val);
+    }
+    if let Some(after_open) = trimmed.strip_prefix("```")
+        && let Some(nl) = after_open.find('\n')
+        && let Some(body) = after_open[nl + 1..].strip_suffix("```")
+        && !body.contains("```")
+        && let Ok(val) = serde_json::from_str::<Value>(body.trim())
+    {
+        return Some(val);
+    }
+    None
+}
+
+fn extract_tool_calls_from_json_value(
+    val: &Value,
+    allow_shorthand_object: bool,
+) -> Result<Vec<(String, Value)>, String> {
+    let Some(obj) = val.as_object() else {
+        return Ok(Vec::new());
+    };
+    if let Some(arr) = obj.get("tool_calls").and_then(Value::as_array) {
+        let parsed: Result<Vec<(String, Value)>, String> =
+            arr.iter().map(parse_single_tool_call_value).collect();
+        if allow_shorthand_object || arr.iter().any(looks_like_tool_call_entry) {
+            return parsed;
+        }
+        // Under an explicit JSON response, a non-tool `tool_calls` array is payload.
+        return Ok(parsed.unwrap_or_default());
+    }
+    if allow_shorthand_object && obj.contains_key("name") && obj.contains_key("arguments") {
+        return Ok(vec![parse_single_tool_call_value(val)?]);
+    }
+    Ok(Vec::new())
+}
+
+fn has_json_tool_call_envelope(cleaned: &str, allow_shorthand_object: bool) -> bool {
+    let Some(val) = parse_top_level_or_single_fenced_json(cleaned) else {
+        return false;
+    };
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if let Some(arr) = obj.get("tool_calls").and_then(Value::as_array) {
+        return allow_shorthand_object || arr.iter().any(looks_like_tool_call_entry);
+    }
+    allow_shorthand_object
+        && obj.contains_key("name")
+        && obj.contains_key("arguments")
+        && parse_single_tool_call_value(&val).is_ok()
+}
+
 fn extract_tool_calls_with_mode(
     raw: &str,
     allow_shorthand_object: bool,
 ) -> Result<Vec<(String, Value)>, String> {
-    let trimmed = raw.trim();
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(obj) = val.as_object() {
-            if let Some(arr) = obj.get("tool_calls").and_then(Value::as_array) {
-                let parsed: Result<Vec<(String, Value)>, String> =
-                    arr.iter().map(parse_single_tool_call_value).collect();
-                if allow_shorthand_object || arr.iter().any(looks_like_tool_call_entry) {
-                    return parsed;
-                }
-                // Under an explicit JSON response, a non-tool `tool_calls` array is payload.
-                return Ok(parsed.unwrap_or_default());
-            }
-            if allow_shorthand_object && obj.contains_key("name") && obj.contains_key("arguments") {
-                return Ok(vec![parse_single_tool_call_value(&val)?]);
-            }
-        }
-        return Ok(Vec::new());
+    if let Some(val) = parse_top_level_or_single_fenced_json(raw) {
+        return extract_tool_calls_from_json_value(&val, allow_shorthand_object);
     }
 
     if let Some(first_open) = raw.find("<tool_call>") {
@@ -1067,10 +1123,12 @@ pub fn grade_open_traffic_candidate(spec: &OpenTrafficTurnSpec, raw_text: &str) 
         return GradeVerdict::default();
     }
 
+    let allow_unsolicited_shorthand = spec.response_schema.is_none() && !spec.require_json_object;
     let tool_policy_active = !spec.tools.is_empty()
         || !matches!(spec.tool_choice, ToolChoicePolicy::Auto)
         || cleaned.contains("<tool_call>")
-        || cleaned.contains("</tool_call>");
+        || cleaned.contains("</tool_call>")
+        || has_json_tool_call_envelope(&cleaned, allow_unsolicited_shorthand);
 
     if tool_policy_active && let Some(verdict) = grade_tool_candidate(spec, &cleaned) {
         return verdict;
@@ -1137,6 +1195,7 @@ fn grade_tool_candidate(spec: &OpenTrafficTurnSpec, cleaned: &str) -> Option<Gra
             strict_pass: false,
             schema_exact: false,
             grounding_violation: false,
+            ..GradeVerdict::default()
         });
     }
 
@@ -1148,12 +1207,23 @@ fn grade_tool_candidate(spec: &OpenTrafficTurnSpec, cleaned: &str) -> Option<Gra
                 ..GradeVerdict::default()
             });
         };
-        if validate_json_schema(args, param_schema).is_err() {
-            return Some(GradeVerdict {
-                score: 40,
-                style_score: 40,
-                ..GradeVerdict::default()
-            });
+        match validate_json_schema_detailed(args, param_schema) {
+            Ok(()) => {}
+            Err(SchemaFail::Mismatch(_)) => {
+                return Some(GradeVerdict {
+                    score: 40,
+                    style_score: 40,
+                    ..GradeVerdict::default()
+                });
+            }
+            Err(SchemaFail::EvalError(_)) => {
+                return Some(GradeVerdict {
+                    score: 40,
+                    style_score: 40,
+                    schema_eval_status: SchemaEvalStatus::SchemaError,
+                    ..GradeVerdict::default()
+                });
+            }
         }
     }
 
@@ -1164,6 +1234,7 @@ fn grade_tool_candidate(spec: &OpenTrafficTurnSpec, cleaned: &str) -> Option<Gra
         strict_pass: true,
         schema_exact: true,
         grounding_violation: false,
+        ..GradeVerdict::default()
     })
 }
 
@@ -1192,7 +1263,11 @@ fn grade_json_schema_candidate(schema: &Value, cleaned: &str) -> GradeVerdict {
     let Some(val) = parsed_val else {
         return GradeVerdict::default();
     };
-    let schema_ok = validate_json_schema(&val, schema).is_ok();
+    let (schema_ok, schema_eval_status) = match validate_json_schema_detailed(&val, schema) {
+        Ok(()) => (true, SchemaEvalStatus::Evaluated),
+        Err(SchemaFail::Mismatch(_)) => (false, SchemaEvalStatus::Evaluated),
+        Err(SchemaFail::EvalError(_)) => (false, SchemaEvalStatus::SchemaError),
+    };
     let rea = if schema_ok { 60 } else { 0 };
     let score = style + rea;
     GradeVerdict {
@@ -1202,6 +1277,7 @@ fn grade_json_schema_candidate(schema: &Value, cleaned: &str) -> GradeVerdict {
         strict_pass: score == 100,
         schema_exact: schema_ok,
         grounding_violation: false,
+        schema_eval_status,
     }
 }
 
@@ -1224,6 +1300,7 @@ fn grade_json_object_candidate(
         strict_pass: score == 100,
         schema_exact: keys_ok,
         grounding_violation: false,
+        ..GradeVerdict::default()
     }
 }
 
@@ -1237,6 +1314,7 @@ fn grade_prose_candidate(cleaned: &str) -> GradeVerdict {
             strict_pass: false,
             schema_exact: false,
             grounding_violation: false,
+            ..GradeVerdict::default()
         };
     }
     GradeVerdict {
@@ -1246,5 +1324,6 @@ fn grade_prose_candidate(cleaned: &str) -> GradeVerdict {
         strict_pass: true,
         schema_exact: true,
         grounding_violation: false,
+        ..GradeVerdict::default()
     }
 }

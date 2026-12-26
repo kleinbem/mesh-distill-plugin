@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use distill_core::{JobError, JobId, JobPhase, JobRecord, JobStore};
 use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdin, Command};
 
 use crate::hw_probe::{probe_board_power_mw, probe_free_disk_mib, probe_max_temp_celsius};
 use crate::paths::resolve_effective_worker_python;
@@ -19,20 +19,52 @@ use crate::worker_proc::{
 
 use super::{
     INITIAL_SNAPSHOT_WAIT, LiveRunTelemetry, ObservationFreshness, PendingTransition,
-    PreemptPolicy, RunningWorker, SupervisorError, TrainerSupervisor, WatchdogGuard,
-    WorkerJobEnvelope,
+    PreemptPolicy, RunningWorker, SupervisorError, SupervisorInner, TrainerSupervisor,
+    UnreapedWorker, WatchdogGuard, WorkerJobEnvelope,
 };
 
 /// Upper bound for writing the JSON job envelope to a newly spawned worker's stdin pipe.
 /// Prevents a non-reading worker from wedging admission indefinitely.
 const WORKER_STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-enum AdmitInterrupt {
-    Cancelled,
-    ShuttingDown,
+struct SpawnedWorker {
+    pid: Option<u32>,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    worker_log: Option<(PathBuf, u64)>,
+    command_summary: String,
 }
 
 impl TrainerSupervisor {
+    pub(super) fn refresh_unreaped_slot_locked(guard: &mut SupervisorInner) -> bool {
+        let Some(ref unreaped) = guard.unreaped_worker else {
+            return false;
+        };
+        if unreaped.pid.is_some()
+            && !is_recorded_worker_live(unreaped.pid, unreaped.start_marker.as_deref())
+        {
+            guard.unreaped_worker = None;
+            return false;
+        }
+        true
+    }
+
+    pub(super) async fn record_unreaped_worker(
+        &self,
+        job_id: JobId,
+        pid: Option<u32>,
+        start_marker: Option<String>,
+    ) {
+        {
+            let mut guard = self.inner.lock().await;
+            guard.unreaped_worker = Some(UnreapedWorker {
+                job_id,
+                pid,
+                start_marker,
+            });
+        }
+        self.status_notify.notify_waiters();
+    }
     /// Evaluate disk headroom against an explicit available-MiB reading.
     ///
     /// # Errors
@@ -86,10 +118,7 @@ impl TrainerSupervisor {
         }
     }
 
-    async fn spawn_isolated_worker(
-        &self,
-        record: &JobRecord,
-    ) -> Result<(Option<u32>, Child, Option<(PathBuf, u64)>), SupervisorError> {
+    fn spawn_isolated_worker(&self, record: &JobRecord) -> Result<SpawnedWorker, SupervisorError> {
         let (configured_python, configured_script) = {
             let cfg = self.config.read().expect("supervisor config lock poisoned");
             (cfg.worker_python.clone(), cfg.worker_script.clone())
@@ -130,74 +159,50 @@ impl TrainerSupervisor {
             source,
         })?;
         let pid = child.id();
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let env = WorkerJobEnvelope {
-                job_id: record.id.as_str().to_string(),
-                spec: record.spec.clone(),
-            };
-            let mut line = serde_json::to_vec(&env)?;
-            line.push(b'\n');
-            let write_outcome = tokio::select! {
-                biased;
-                interrupt = self.wait_for_admit_interrupt() => Err(Err(interrupt)),
-                res = async {
-                    stdin.write_all(&line).await?;
-                    stdin.flush().await
-                } => match res {
-                    Ok(()) => Ok(()),
-                    Err(source) => Err(Ok(source)),
-                },
-                () = tokio::time::sleep(WORKER_STDIN_WRITE_TIMEOUT) => Err(Ok(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!(
-                        "timed out writing job envelope to worker stdin after {WORKER_STDIN_WRITE_TIMEOUT:?}"
-                    ),
-                ))),
-            };
-            drop(stdin);
-            match write_outcome {
-                Ok(()) => {}
-                Err(Ok(source)) => {
-                    reap_process_group(pid, child).await;
-                    return Err(SupervisorError::WorkerSpawn {
-                        command: command_summary,
-                        source,
-                    });
-                }
-                Err(Err(AdmitInterrupt::Cancelled)) => {
-                    reap_process_group(pid, child).await;
-                    return Err(SupervisorError::Job(JobError::InvalidTransition {
-                        id: record.id.clone(),
-                        from: JobPhase::Cancelled,
-                        to: JobPhase::RunningSft,
-                    }));
-                }
-                Err(Err(AdmitInterrupt::ShuttingDown)) => {
-                    reap_process_group(pid, child).await;
-                    return Err(SupervisorError::Busy {
-                        detail: "supervisor shutting down".to_string(),
-                    });
-                }
-            }
-        }
-        Ok((pid, child, worker_log))
+        let stdin = child.stdin.take();
+        Ok(SpawnedWorker {
+            pid,
+            child,
+            stdin,
+            worker_log,
+            command_summary,
+        })
     }
 
-    async fn wait_for_admit_interrupt(&self) -> AdmitInterrupt {
-        loop {
-            let notified = self.admit_interrupt_notify.notified();
-            {
-                let guard = self.inner.lock().await;
-                if guard.shutting_down {
-                    return AdmitInterrupt::ShuttingDown;
-                }
-                if guard.cancel_admitting {
-                    return AdmitInterrupt::Cancelled;
-                }
-            }
-            notified.await;
-        }
+    async fn deliver_worker_envelope(
+        stdin: Option<ChildStdin>,
+        record: &JobRecord,
+        watchdog_stop_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), Result<std::io::Error, ()>> {
+        let Some(mut stdin) = stdin else {
+            return Ok(());
+        };
+        let env = WorkerJobEnvelope {
+            job_id: record.id.as_str().to_string(),
+            spec: record.spec.clone(),
+        };
+        let mut line = serde_json::to_vec(&env)
+            .map_err(|err| Ok(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))?;
+        line.push(b'\n');
+        let outcome = tokio::select! {
+            biased;
+            _ = watchdog_stop_rx.changed() => Err(Err(())),
+            res = async {
+                stdin.write_all(&line).await?;
+                stdin.flush().await
+            } => match res {
+                Ok(()) => Ok(()),
+                Err(source) => Err(Ok(source)),
+            },
+            () = tokio::time::sleep(WORKER_STDIN_WRITE_TIMEOUT) => Err(Ok(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "timed out writing job envelope to worker stdin after {WORKER_STDIN_WRITE_TIMEOUT:?}"
+                ),
+            ))),
+        };
+        drop(stdin);
+        outcome
     }
 
     async fn cleanup_failed_launch(
@@ -205,25 +210,32 @@ impl TrainerSupervisor {
         job_id: JobId,
         claim_token: Option<String>,
         prev_phase: JobPhase,
-        child_opt: Option<(Option<u32>, Child)>,
+        child_opt: Option<(Option<u32>, Option<String>, Child)>,
         detail: String,
     ) {
         let sup = self.clone();
         let handle = tokio::spawn(async move {
-            if let Some((pid, child)) = child_opt {
-                reap_process_group(pid, child).await;
+            let mut confirmed_exit = true;
+            if let Some((pid, start_marker, child)) = child_opt {
+                confirmed_exit = reap_process_group(pid, child).await;
+                if !confirmed_exit {
+                    sup.record_unreaped_worker(job_id.clone(), pid, start_marker)
+                        .await;
+                }
             }
-            sup.persist_pending(
-                job_id,
-                PendingTransition {
-                    claim_token,
-                    phase: prev_phase,
-                    detail,
-                    promoted_gguf: None,
-                    is_rollback: true,
-                },
-            )
-            .await;
+            if confirmed_exit {
+                sup.persist_pending(
+                    job_id,
+                    PendingTransition {
+                        claim_token,
+                        phase: prev_phase,
+                        detail,
+                        promoted_gguf: None,
+                        is_rollback: true,
+                    },
+                )
+                .await;
+            }
             sup.clear_admitting().await;
         });
         let _ = handle.await;
@@ -330,8 +342,8 @@ impl TrainerSupervisor {
         self.register_owner_or_rollback(&store, &claimed.id, claim_token.as_deref(), prev_phase)
             .await?;
 
-        let (pid, child, worker_log) = match self.spawn_isolated_worker(&claimed).await {
-            Ok(pair) => pair,
+        let spawned = match self.spawn_isolated_worker(&claimed) {
+            Ok(s) => s,
             Err(err) => {
                 let detail = format!("worker spawn failed: {err}");
                 self.cleanup_failed_launch(claimed.id, claim_token, prev_phase, None, detail)
@@ -339,39 +351,43 @@ impl TrainerSupervisor {
                 return Err(err);
             }
         };
-
+        let pid = spawned.pid;
         let start_marker = pid.and_then(probe_worker_start_marker);
         let rec_id = claimed.id.clone();
         let tok_for_reg = claim_token.clone().unwrap_or_default();
+        let marker_for_reg = start_marker.clone();
         let updated_res = tokio::task::spawn_blocking(move || {
-            store.register_worker_for_claim(&rec_id, &tok_for_reg, pid, start_marker)
+            store.register_worker_for_claim(&rec_id, &tok_for_reg, pid, marker_for_reg)
         })
         .await;
         let updated = match updated_res {
             Ok(Ok(u)) => u,
             Ok(Err(JobError::NotStartable { id: jid, phase })) => {
+                drop(spawned.stdin);
                 self.cleanup_failed_launch(
                     claimed.id,
                     claim_token,
                     prev_phase,
-                    Some((pid, child)),
+                    Some((pid, start_marker, spawned.child)),
                     format!("worker launch superseded by {phase}"),
                 )
                 .await;
                 return Err(SupervisorError::InvalidStartPhase { id: jid, phase });
             }
             Ok(Err(err)) => {
+                drop(spawned.stdin);
                 self.cleanup_failed_launch(
                     claimed.id,
                     claim_token,
                     prev_phase,
-                    Some((pid, child)),
+                    Some((pid, start_marker, spawned.child)),
                     format!("worker registration failed: {err}"),
                 )
                 .await;
                 return Err(SupervisorError::Job(err));
             }
             Err(join_err) => {
+                drop(spawned.stdin);
                 let err = JobError::Io {
                     path: claimed.id.to_string(),
                     source: std::io::Error::other(join_err.to_string()),
@@ -380,7 +396,7 @@ impl TrainerSupervisor {
                     claimed.id,
                     claim_token,
                     prev_phase,
-                    Some((pid, child)),
+                    Some((pid, start_marker, spawned.child)),
                     format!("worker registration join failed: {err}"),
                 )
                 .await;
@@ -392,9 +408,8 @@ impl TrainerSupervisor {
             claimed.id,
             claim_token,
             prev_phase,
-            pid,
-            child,
-            worker_log,
+            start_marker,
+            spawned,
             updated,
         )
         .await
@@ -579,6 +594,16 @@ impl TrainerSupervisor {
                 });
             }
         }
+        if Self::refresh_unreaped_slot_locked(&mut guard)
+            && let Some(ref unreaped) = guard.unreaped_worker
+        {
+            return Err(SupervisorError::Busy {
+                detail: format!(
+                    "{} (unconfirmed worker termination; GPU slot held)",
+                    unreaped.job_id
+                ),
+            });
+        }
         if let Some(existing) = &guard.running {
             return Err(SupervisorError::Busy {
                 detail: existing.job_id.to_string(),
@@ -678,89 +703,257 @@ impl TrainerSupervisor {
             .await;
     }
 
+    async fn handle_failed_envelope_delivery(
+        &self,
+        job_id: JobId,
+        claim_token: Option<String>,
+        prev_phase: JobPhase,
+        command_summary: String,
+        err_kind: Result<std::io::Error, ()>,
+    ) -> SupervisorError {
+        let taken_worker = {
+            let mut guard = self.inner.lock().await;
+            let matches_claim = guard
+                .running
+                .as_ref()
+                .is_some_and(|w| w.job_id == job_id && w.claim_token == claim_token);
+            if matches_claim {
+                guard.finalizing.insert(job_id.clone());
+                guard.running.take()
+            } else {
+                None
+            }
+        };
+        if let Some(worker) = taken_worker {
+            drop(worker.watchdog);
+            if reap_process_group(worker.pid, worker.child).await {
+                let detail = match &err_kind {
+                    Ok(source) => format!("worker stdin delivery failed: {source}"),
+                    Err(()) => "worker launch interrupted during envelope delivery".to_string(),
+                };
+                self.persist_pending(
+                    job_id.clone(),
+                    PendingTransition {
+                        claim_token,
+                        phase: prev_phase,
+                        detail,
+                        promoted_gguf: None,
+                        is_rollback: true,
+                    },
+                )
+                .await;
+            } else {
+                self.record_unreaped_worker(worker.job_id, worker.pid, worker.start_marker)
+                    .await;
+            }
+            self.clear_finalizing(&job_id).await;
+            return match err_kind {
+                Ok(source) => SupervisorError::WorkerSpawn {
+                    command: command_summary,
+                    source,
+                },
+                Err(()) => SupervisorError::Busy {
+                    detail: "worker launch interrupted".to_string(),
+                },
+            };
+        }
+        let (is_shutting_down, is_cancelling) = {
+            let guard = self.inner.lock().await;
+            (guard.shutting_down, guard.cancelling.contains_key(&job_id))
+        };
+        if is_shutting_down {
+            return SupervisorError::Busy {
+                detail: "supervisor shutting down".to_string(),
+            };
+        }
+        if is_cancelling {
+            return SupervisorError::Job(JobError::InvalidTransition {
+                id: job_id,
+                from: JobPhase::Cancelled,
+                to: JobPhase::RunningSft,
+            });
+        }
+        SupervisorError::AdmissionDenied {
+            active_inferences: 1,
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal admission completion transfers ownership of spawned worker, log cursor, and claim metadata"
+        reason = "internal helper finishes published worker envelope delivery and starts monitors"
     )]
+    async fn finish_published_launch(
+        &self,
+        job_id: JobId,
+        claim_token: Option<String>,
+        prev_phase: JobPhase,
+        command_summary: String,
+        stdin: Option<ChildStdin>,
+        child_stdout: Option<tokio::process::ChildStdout>,
+        telemetry: Arc<std::sync::Mutex<LiveRunTelemetry>>,
+        effective_wall_secs: Option<u64>,
+        mut watchdog_stop_rx: tokio::sync::watch::Receiver<bool>,
+        updated: JobRecord,
+    ) -> Result<JobRecord, SupervisorError> {
+        // Only send the JSON job envelope after durable registration and in-memory
+        // admission have committed so rejected/raced workers never touch output_dir.
+        if let Err(err_kind) =
+            Self::deliver_worker_envelope(stdin, &updated, &mut watchdog_stop_rx).await
+        {
+            return Err(self
+                .handle_failed_envelope_delivery(
+                    job_id,
+                    claim_token,
+                    prev_phase,
+                    command_summary,
+                    err_kind,
+                )
+                .await);
+        }
+        let still_running = {
+            let guard = self.inner.lock().await;
+            guard
+                .running
+                .as_ref()
+                .is_some_and(|w| w.job_id == job_id && w.claim_token == claim_token)
+        };
+        if !still_running {
+            return Err(SupervisorError::Job(JobError::InvalidTransition {
+                id: job_id,
+                from: JobPhase::Cancelled,
+                to: JobPhase::RunningSft,
+            }));
+        }
+        let prior_elapsed = super::load_cumulative_telemetry(&updated.spec.output_dir, &job_id)
+            .map_or(0.0, |t| t.elapsed_secs);
+        let wall_budget = effective_wall_secs.map(|limit| {
+            let used = if prior_elapsed.is_finite() && prior_elapsed > 0.0 {
+                Duration::from_secs_f64(prior_elapsed)
+            } else {
+                Duration::ZERO
+            };
+            (limit, Duration::from_secs(limit).saturating_sub(used))
+        });
+        self.start_published_monitors(
+            &job_id,
+            claim_token,
+            child_stdout,
+            telemetry,
+            wall_budget,
+            watchdog_stop_rx,
+        );
+        Ok(updated)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper commits or rejects an admitted worker while holding SupervisorInner"
+    )]
+    fn commit_or_reject_admitted_locked(
+        guard: &mut SupervisorInner,
+        job_id: &JobId,
+        claim_token: Option<String>,
+        start_marker: Option<String>,
+        pid: Option<u32>,
+        child: Child,
+        worker_log: Option<(PathBuf, u64)>,
+        telemetry: Arc<std::sync::Mutex<LiveRunTelemetry>>,
+        watchdog_stop_tx: tokio::sync::watch::Sender<bool>,
+        updated: &JobRecord,
+    ) -> (AdmitOutcome, Option<u64>) {
+        let wall_secs = updated.spec.max_wall_secs.or(guard.max_wall_secs);
+        let out = if guard.cancel_admitting {
+            AdmitOutcome::Cancelled(child)
+        } else if guard.shutting_down {
+            AdmitOutcome::ShuttingDown(child)
+        } else if guard.preempt_policy == PreemptPolicy::PreemptOnInference
+            && (guard.saw_started_during_admit
+                || !guard.active_inferences.is_empty()
+                || guard.freshness == ObservationFreshness::AwaitingSnapshot)
+        {
+            guard.admitting = None;
+            guard.cancel_admitting = false;
+            guard.saw_started_during_admit = false;
+            guard.preemptions_total += 1;
+            guard.finalizing.insert(job_id.clone());
+            AdmitOutcome::Preempted(guard.active_inferences.len().max(1), child)
+        } else {
+            guard.admitting = None;
+            guard.cancel_admitting = false;
+            guard.saw_started_during_admit = false;
+            guard.running = Some(RunningWorker {
+                job_id: job_id.clone(),
+                claim_token,
+                spec: updated.spec.clone(),
+                pid,
+                start_marker,
+                child,
+                worker_log,
+                telemetry,
+                watchdog: WatchdogGuard(Some(watchdog_stop_tx)),
+            });
+            AdmitOutcome::Published
+        };
+        (out, wall_secs)
+    }
+
     async fn publish_or_abort_admitted(
         &self,
         job_id: JobId,
         claim_token: Option<String>,
         prev_phase: JobPhase,
-        pid: Option<u32>,
-        child: Child,
-        worker_log: Option<(PathBuf, u64)>,
+        start_marker: Option<String>,
+        spawned: SpawnedWorker,
         updated: JobRecord,
     ) -> Result<JobRecord, SupervisorError> {
-        let mut child = child;
+        let SpawnedWorker {
+            pid,
+            mut child,
+            stdin,
+            worker_log,
+            command_summary,
+        } = spawned;
         let child_stdout = child.stdout.take();
         let telemetry = Arc::new(std::sync::Mutex::new(LiveRunTelemetry::new()));
         let (watchdog_stop_tx, watchdog_stop_rx) = tokio::sync::watch::channel(false);
         let (outcome, effective_wall_secs) = {
             let mut guard = self.inner.lock().await;
-            let wall_secs = updated.spec.max_wall_secs.or(guard.max_wall_secs);
-            let was_cancelled = guard.cancel_admitting;
-            let is_shutting_down = guard.shutting_down;
-            let saw_started = guard.saw_started_during_admit;
-            let out = if was_cancelled {
-                AdmitOutcome::Cancelled(child)
-            } else if is_shutting_down {
-                AdmitOutcome::ShuttingDown(child)
-            } else if guard.preempt_policy == PreemptPolicy::PreemptOnInference
-                && (saw_started
-                    || !guard.active_inferences.is_empty()
-                    || guard.freshness == ObservationFreshness::AwaitingSnapshot)
-            {
-                guard.admitting = None;
-                guard.cancel_admitting = false;
-                guard.saw_started_during_admit = false;
-                guard.preemptions_total += 1;
-                guard.finalizing.insert(job_id.clone());
-                AdmitOutcome::Preempted(guard.active_inferences.len().max(1), child)
-            } else {
-                guard.admitting = None;
-                guard.cancel_admitting = false;
-                guard.saw_started_during_admit = false;
-                guard.running = Some(RunningWorker {
-                    job_id: job_id.clone(),
-                    claim_token: claim_token.clone(),
-                    spec: updated.spec.clone(),
-                    pid,
-                    child,
-                    worker_log,
-                    telemetry: telemetry.clone(),
-                    watchdog: WatchdogGuard(Some(watchdog_stop_tx)),
-                });
-                AdmitOutcome::Published
-            };
-            (out, wall_secs)
+            Self::commit_or_reject_admitted_locked(
+                &mut guard,
+                &job_id,
+                claim_token.clone(),
+                start_marker.clone(),
+                pid,
+                child,
+                worker_log,
+                telemetry.clone(),
+                watchdog_stop_tx,
+                &updated,
+            )
         };
 
         match outcome {
             AdmitOutcome::Published => {
-                let prior_elapsed =
-                    super::load_cumulative_telemetry(&updated.spec.output_dir, &job_id)
-                        .map_or(0.0, |t| t.elapsed_secs);
-                let wall_budget = effective_wall_secs.map(|limit| {
-                    let used = if prior_elapsed.is_finite() && prior_elapsed > 0.0 {
-                        Duration::from_secs_f64(prior_elapsed)
-                    } else {
-                        Duration::ZERO
-                    };
-                    (limit, Duration::from_secs(limit).saturating_sub(used))
-                });
-                self.start_published_monitors(
-                    &job_id,
+                self.finish_published_launch(
+                    job_id,
                     claim_token,
+                    prev_phase,
+                    command_summary,
+                    stdin,
                     child_stdout,
                     telemetry,
-                    wall_budget,
+                    effective_wall_secs,
                     watchdog_stop_rx,
-                );
-                Ok(updated)
+                    updated,
+                )
+                .await
             }
             AdmitOutcome::Cancelled(raced_child) => {
-                reap_process_group(pid, raced_child).await;
+                drop(stdin);
+                if !reap_process_group(pid, raced_child).await {
+                    self.record_unreaped_worker(job_id.clone(), pid, start_marker)
+                        .await;
+                }
                 self.clear_admitting().await;
                 Err(SupervisorError::Job(JobError::InvalidTransition {
                     id: job_id,
@@ -769,11 +962,12 @@ impl TrainerSupervisor {
                 }))
             }
             AdmitOutcome::ShuttingDown(raced_child) => {
+                drop(stdin);
                 self.cleanup_failed_launch(
                     job_id,
                     claim_token,
                     prev_phase,
-                    Some((pid, raced_child)),
+                    Some((pid, start_marker, raced_child)),
                     "worker launch aborted during supervisor shutdown".to_string(),
                 )
                 .await;
@@ -782,8 +976,15 @@ impl TrainerSupervisor {
                 })
             }
             AdmitOutcome::Preempted(active_inferences, raced_child) => {
-                self.reap_and_persist_raced_preemption(job_id, claim_token, pid, raced_child)
-                    .await;
+                drop(stdin);
+                self.reap_and_persist_raced_preemption(
+                    job_id,
+                    claim_token,
+                    pid,
+                    start_marker,
+                    raced_child,
+                )
+                .await;
                 Err(SupervisorError::AdmissionDenied { active_inferences })
             }
         }
@@ -794,22 +995,28 @@ impl TrainerSupervisor {
         job_id: JobId,
         claim_token: Option<String>,
         pid: Option<u32>,
+        start_marker: Option<String>,
         raced_child: Child,
     ) {
         let sup = self.clone();
         let handle = tokio::spawn(async move {
-            reap_process_group(pid, raced_child).await;
-            sup.persist_pending(
-                job_id.clone(),
-                PendingTransition {
-                    claim_token,
-                    phase: JobPhase::Preempted,
-                    detail: "preempted immediately for concurrent local inference".to_string(),
-                    promoted_gguf: None,
-                    is_rollback: false,
-                },
-            )
-            .await;
+            let reaped = reap_process_group(pid, raced_child).await;
+            if reaped {
+                sup.persist_pending(
+                    job_id.clone(),
+                    PendingTransition {
+                        claim_token,
+                        phase: JobPhase::Preempted,
+                        detail: "preempted immediately for concurrent local inference".to_string(),
+                        promoted_gguf: None,
+                        is_rollback: false,
+                    },
+                )
+                .await;
+            } else {
+                sup.record_unreaped_worker(job_id.clone(), pid, start_marker)
+                    .await;
+            }
             sup.clear_finalizing(&job_id).await;
         });
         let _ = handle.await;

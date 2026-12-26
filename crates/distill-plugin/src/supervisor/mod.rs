@@ -214,10 +214,18 @@ struct RunningWorker {
     claim_token: Option<String>,
     spec: JobSpec,
     pid: Option<u32>,
+    start_marker: Option<String>,
     child: Child,
     worker_log: Option<(PathBuf, u64)>,
     telemetry: Arc<std::sync::Mutex<LiveRunTelemetry>>,
     watchdog: WatchdogGuard,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct UnreapedWorker {
+    pub(super) job_id: JobId,
+    pub(super) pid: Option<u32>,
+    pub(super) start_marker: Option<String>,
 }
 
 struct ExitedWorker {
@@ -245,6 +253,7 @@ struct SupervisorInner {
     active_inferences: BTreeSet<u64>,
     saw_started_during_admit: bool,
     running: Option<RunningWorker>,
+    unreaped_worker: Option<UnreapedWorker>,
     admitting: Option<JobId>,
     cancelling: BTreeMap<JobId, usize>,
     finalizing: BTreeSet<JobId>,
@@ -352,6 +361,7 @@ impl TrainerSupervisor {
                 active_inferences: BTreeSet::new(),
                 saw_started_during_admit: false,
                 running: None,
+                unreaped_worker: None,
                 admitting: None,
                 cancelling: BTreeMap::new(),
                 finalizing: BTreeSet::new(),
@@ -1447,13 +1457,15 @@ impl TrainerSupervisor {
     /// Inspect current idle-GPU and active-worker status, reaping exited workers cleanly.
     pub async fn status(&self) -> SupervisorStatus {
         self.reap_finished_if_any().await;
-        let guard = self.inner.lock().await;
+        let mut guard = self.inner.lock().await;
+        Self::refresh_unreaped_slot_locked(&mut guard);
         let observation_ready = guard.freshness != ObservationFreshness::AwaitingSnapshot
             || guard.preempt_policy == PreemptPolicy::AllowConcurrent;
         let active_job_id = guard
             .running
             .as_ref()
             .map(|w| w.job_id.clone())
+            .or_else(|| guard.unreaped_worker.as_ref().map(|u| u.job_id.clone()))
             .or_else(|| guard.post_train_cancels.keys().next().cloned());
         let (active_job_phase, active_job_progress) = active_job_id
             .as_ref()
@@ -1475,12 +1487,17 @@ impl TrainerSupervisor {
             idle_gpu: observation_ready
                 && guard.active_inferences.is_empty()
                 && guard.running.is_none()
+                && guard.unreaped_worker.is_none()
                 && guard.admitting.is_none()
                 && guard.finalizing.is_empty(),
             active_job_id,
             active_job_phase,
             active_job_progress,
-            active_worker_pid: guard.running.as_ref().and_then(|w| w.pid),
+            active_worker_pid: guard
+                .running
+                .as_ref()
+                .and_then(|w| w.pid)
+                .or_else(|| guard.unreaped_worker.as_ref().and_then(|u| u.pid)),
             preemptions_total: guard.preemptions_total,
             preempt_policy: guard.preempt_policy,
             auto_resume_idle_secs: guard
@@ -1601,6 +1618,7 @@ impl TrainerSupervisor {
         let job_id = worker.job_id;
         let claim_token = worker.claim_token;
         let pid = worker.pid;
+        let start_marker = worker.start_marker;
         let child = worker.child;
         let output_dir = worker.spec.output_dir;
         let (claim_elapsed, claim_peak_temp, claim_peak_power) = worker
@@ -1615,6 +1633,7 @@ impl TrainerSupervisor {
                 job_id,
                 claim_token,
                 pid,
+                start_marker,
                 child,
                 output_dir,
                 (claim_elapsed, claim_peak_temp, claim_peak_power),
@@ -1635,16 +1654,27 @@ impl TrainerSupervisor {
         job_id: JobId,
         claim_token: Option<String>,
         pid: Option<u32>,
+        start_marker: Option<String>,
         child: Child,
         output_dir: PathBuf,
         telemetry: (f64, Option<u32>, Option<u64>),
         reason_owned: String,
         wall_limit_secs: Option<u64>,
     ) -> JobId {
-        if wall_limit_secs.is_some() {
-            reap_process_group_graceful(pid, child, Duration::from_secs(5)).await;
+        let reaped = if wall_limit_secs.is_some() {
+            reap_process_group_graceful(pid, child, Duration::from_secs(5)).await
         } else {
-            reap_process_group(pid, child).await;
+            reap_process_group(pid, child).await
+        };
+        if !reaped {
+            tracing::error!(
+                "worker process group for {} (pid={pid:?}) did not confirm exit during preemption; holding GPU slot",
+                job_id
+            );
+            sup.record_unreaped_worker(job_id.clone(), pid, start_marker)
+                .await;
+            sup.clear_finalizing(&job_id).await;
+            return job_id;
         }
         let jid_tel = job_id.clone();
         let (claim_elapsed, claim_peak_temp, claim_peak_power) = telemetry;
@@ -1684,6 +1714,22 @@ impl TrainerSupervisor {
         .await;
         sup.clear_finalizing(&job_id).await;
         job_id
+    }
+
+    async fn reap_worker_for_cancel(
+        &self,
+        id: &JobId,
+        worker: RunningWorker,
+    ) -> Result<(), SupervisorError> {
+        drop(worker.watchdog);
+        if reap_process_group(worker.pid, worker.child).await {
+            return Ok(());
+        }
+        self.record_unreaped_worker(worker.job_id, worker.pid, worker.start_marker)
+            .await;
+        Err(SupervisorError::Busy {
+            detail: format!("{id} (worker termination unconfirmed; GPU slot held)"),
+        })
     }
 
     async fn release_cancelling(&self, id: &JobId) {
@@ -1773,8 +1819,7 @@ impl TrainerSupervisor {
                 self.wait_for_admitting_clear(id).await;
             }
             if let Some(worker) = active_match {
-                drop(worker.watchdog);
-                reap_process_group(worker.pid, worker.child).await;
+                self.reap_worker_for_cancel(id, worker).await?;
             }
             let store = self.open_store()?;
             let id_cloned = id.clone();

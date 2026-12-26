@@ -20,10 +20,15 @@ def _normalize_prompt(text: str) -> str:
     return " ".join(text.split()).lower()
 
 
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
 def _write_and_verify_suite(out_path: Path, payload: str) -> bool:
     tmp_path = out_path.with_suffix(".jsonl.tmp")
-    tmp_path.write_text(payload, encoding="utf-8")
     try:
+        tmp_path.write_text(payload, encoding="utf-8")
         bin_path = shutil.which("mesh-distill")
         if bin_path:
             subprocess.run([bin_path, "verify-suite", "--tasks", str(tmp_path)], check=True)  # noqa: S603
@@ -664,7 +669,7 @@ def _build_jq_train() -> list[dict[str, Any]]:
         [([], []), ([{"name": "x", "priority": 0, "ready": False}], [])],
         "[.[] | select(.ready)] | sort_by([.priority, .name]) | map(.name)",
     )
-    assert len(tasks) == 50, len(tasks)
+    _require(len(tasks) == 50, f"expected 50 tasks, got {len(tasks)}")
     return tasks
 
 
@@ -891,7 +896,7 @@ def _build_jq_eval() -> list[dict[str, Any]]:
         ],
         ".done as $d | ([.tasks[] | select(.id as $i | ($d | index($i)) == null)]) as $rem | {ready: ([$rem[] | select((.deps // []) | all(. as $dep | $d | index($dep) != null)) | .id] | sort), blocked: ([$rem[] | select(((.deps // []) | all(. as $dep | $d | index($dep) != null)) | not) | .id] | sort)}",
     )
-    assert len(tasks) == 15, len(tasks)
+    _require(len(tasks) == 15, f"expected 15 tasks, got {len(tasks)}")
     return tasks
 
 
@@ -1525,7 +1530,7 @@ def _build_sql_train() -> list[dict[str, Any]]:
         ],
         "SELECT queue, ROUND(1.0 * SUM(retries * weight) / SUM(weight), 2) FROM tasks_q GROUP BY queue ORDER BY queue ASC",
     )
-    assert len(tasks) == 50, len(tasks)
+    _require(len(tasks) == 50, f"expected 50 tasks, got {len(tasks)}")
     return tasks
 
 
@@ -1759,7 +1764,7 @@ def _build_sql_eval() -> list[dict[str, Any]]:
         ],
         "WITH buyers AS (SELECT DISTINCT user_id FROM touches WHERE event = 'purchase'), first_t AS (SELECT t.user_id, t.channel, ROW_NUMBER() OVER (PARTITION BY t.user_id ORDER BY t.ts ASC) AS rn FROM touches t JOIN buyers b ON b.user_id = t.user_id) SELECT channel, COUNT(*) AS cnt FROM first_t WHERE rn = 1 GROUP BY channel ORDER BY cnt DESC, channel ASC",
     )
-    assert len(tasks) == 15, len(tasks)
+    _require(len(tasks) == 15, f"expected 15 tasks, got {len(tasks)}")
     return tasks
 
 
@@ -2204,7 +2209,7 @@ def _build_python_train() -> list[dict[str, Any]]:
         [({"scores": []}, []), ({"scores": [{"name": "x", "pts": 5}]}, [{"name": "x", "rank": 1}])],
         "def solve(data):\n    uniq = sorted({r['pts'] for r in data['scores']}, reverse=True)\n    rmap = {p: i + 1 for i, p in enumerate(uniq)}\n    rows = [{'name': r['name'], 'rank': rmap[r['pts']]} for r in data['scores']]\n    return sorted(rows, key=lambda x: (x['rank'], x['name']))",
     )
-    assert len(tasks) == 50, len(tasks)
+    _require(len(tasks) == 50, f"expected 50 tasks, got {len(tasks)}")
     return tasks
 
 
@@ -2382,7 +2387,7 @@ def _build_python_eval() -> list[dict[str, Any]]:
         ],
         "import ipaddress\ndef solve(data):\n    net = ipaddress.IPv4Network(data['cidr'], strict=False)\n    ok = []\n    for raw in data['ips']:\n        try:\n            ip = ipaddress.IPv4Address(raw)\n        except ValueError:\n            continue\n        if ip in net:\n            ok.append(ip)\n    return [str(ip) for ip in sorted(ok)]",
     )
-    assert len(tasks) == 15, len(tasks)
+    _require(len(tasks) == 15, f"expected 15 tasks, got {len(tasks)}")
     return tasks
 
 
@@ -2514,7 +2519,7 @@ def _build_replay_and_control() -> list[dict[str, Any]]:
         for line in v1_path.read_text(encoding="utf-8").splitlines()
         if line.strip() and json.loads(line)["split"] == "control"
     ]
-    assert len(controls) == 10, len(controls)
+    _require(len(controls) == 10, f"expected 10 controls, got {len(controls)}")
     return replay_tasks + controls
 
 
@@ -2536,14 +2541,18 @@ def main() -> int:
 
     for task in all_tasks:
         tid = task["id"]
-        assert tid not in seen_ids, f"duplicate id: {tid}"
+        _require(tid not in seen_ids, f"duplicate id: {tid}")
         seen_ids.add(tid)
         norm = _normalize_prompt(task["prompt"])
-        assert norm not in seen_prompts, f"duplicate prompt: {tid}"
+        _require(norm not in seen_prompts, f"duplicate prompt: {tid}")
         seen_prompts.add(norm)
         if task.get("task_type") == "exec":
             exec_count += 1
-        elif task["split"] == "train_replay" and "reference_answer" in task:
+        elif task["split"] == "train_replay":
+            has_ref = isinstance(
+                task.get("reference_answer") or task.get("reference_solution"), str
+            )
+            _require(has_ref, f"train_replay task missing reference answer: {tid}")
             replay_count += 1
 
     out_path = Path(__file__).resolve().parent.parent / "prompts" / "exec_tasks.jsonl"

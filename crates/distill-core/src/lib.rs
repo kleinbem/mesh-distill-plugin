@@ -9,7 +9,7 @@ mod schema;
 
 pub use capture::{
     CapturePrepError, DraftRecovery, GradeVerdict, PrepareOptions, PrepareStats, PreparedDpoRow,
-    PreparedProvenanceRow, PreparedSftRow, VerificationMode, prepare_dataset,
+    PreparedProvenanceRow, PreparedSftRow, SchemaEvalStatus, VerificationMode, prepare_dataset,
     prepare_open_traffic_dataset,
 };
 pub use dataset::{DatasetFormat, IngestManifest, IngestOptions, normalize_consented_dataset};
@@ -29,6 +29,7 @@ pub use schema::{
     CLI_SYSTEM_PROMPT, CONTROL_SYSTEM_PROMPT, ChatMessage, CliCategory, CliTool,
     EXEC_PLAN_SYSTEM_PROMPT, EXEC_SYSTEM_PROMPT, ExecCase, ExecKind, ParseEnumError,
     ParseJsonOutcome, SchemaError, SchemaMode, Split, Task, TaskSpec, build_task_messages,
-    index_tasks_by_prompt, load_tasks, load_tasks_with_sha256, normalize_outer_thinking,
-    normalize_prompt, parse_strict_json_object, strip_outer_thinking, strip_thinking,
+    contains_blocked_prompt, index_tasks_by_prompt, load_tasks, load_tasks_with_sha256,
+    normalize_outer_thinking, normalize_prompt, parse_strict_json_object, strip_outer_thinking,
+    strip_thinking, try_index_tasks_by_prompt,
 };

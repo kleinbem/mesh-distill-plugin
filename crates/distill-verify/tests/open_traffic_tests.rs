@@ -320,7 +320,7 @@ fn prepare_open_traffic_dataset_rescues_verified_drafts_mines_dpo_and_blocks_hol
     let holdout_path = dir.path().join("holdout.jsonl");
     fs::write(
         &holdout_path,
-        r#"{"id":"e-1","split":"eval","task_type":"exec","exec_kind":"jq","prompt":"Held-out eval prompt"}"#,
+        r#"{"id":"e-1","split":"eval","task_type":"exec","exec_kind":"jq","prompt":"Held-out eval prompt","public_cases":[{"input":1,"expected":1}]}"#,
     )
     .expect("write holdout");
 
@@ -606,4 +606,47 @@ fn json_schema_syntax_prevalidation_rejects_unreached_unsupported_keywords_and_b
         )
         .is_ok()
     );
+}
+
+#[test]
+fn open_traffic_reports_schema_error_preserves_json_think_strings_and_gates_unsolicited_tool_envelopes()
+ {
+    use distill_core::SchemaEvalStatus;
+    use distill_verify::OpenTrafficTurnSpec;
+
+    // #1400: unsupported regex pattern or unsupported keyword reports SchemaError distinct from Mismatch.
+    let bad_pat_spec = OpenTrafficTurnSpec {
+        response_schema: Some(json!({"type": "string", "pattern": "(?=foo)bar"})),
+        ..OpenTrafficTurnSpec::default()
+    };
+    let pat_v = grade_open_traffic_candidate(&bad_pat_spec, r#""foobar""#);
+    assert!(!pat_v.strict_pass);
+    assert_eq!(pat_v.schema_eval_status, SchemaEvalStatus::SchemaError);
+
+    let mismatch_spec = OpenTrafficTurnSpec {
+        response_schema: Some(json!({"type": "string", "pattern": "^ok$"})),
+        ..OpenTrafficTurnSpec::default()
+    };
+    let mismatch_v = grade_open_traffic_candidate(&mismatch_spec, r#""bad""#);
+    assert!(!mismatch_v.strict_pass);
+    assert_eq!(mismatch_v.schema_eval_status, SchemaEvalStatus::Evaluated);
+
+    // #1404: top-level JSON string containing literal <think> tags is preserved.
+    let str_schema = OpenTrafficTurnSpec {
+        response_schema: Some(json!({"type": "string", "minLength": 1})),
+        ..OpenTrafficTurnSpec::default()
+    };
+    let think_str_v = grade_open_traffic_candidate(&str_schema, r#""<think>x</think>""#);
+    assert_eq!(think_str_v.score, 100);
+    let unclosed_str_v = grade_open_traffic_candidate(&str_schema, r#""<think>unclosed""#);
+    assert_eq!(unclosed_str_v.score, 100);
+
+    // #1405: JSON tool_calls envelope without declared tools scores 70 (unverified), not prose 100.
+    let plain_spec = OpenTrafficTurnSpec::default();
+    let json_tc_v = grade_open_traffic_candidate(
+        &plain_spec,
+        r#"{"tool_calls":[{"function":{"name":"missing","arguments":"{}"}}]}"#,
+    );
+    assert_eq!(json_tc_v.score, 70);
+    assert!(!json_tc_v.strict_pass);
 }

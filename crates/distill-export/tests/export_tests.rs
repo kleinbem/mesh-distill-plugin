@@ -185,9 +185,9 @@ fn stage_dataset_repo_sanitizes_host_paths_and_blocks_prompt_leaks() {
     fs::write(
         &tasks_path,
         concat!(
-            r#"{"id":"t-1","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Train query","public_cases":[],"hidden_cases":[]}"#,
+            r#"{"id":"t-1","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Train query","public_cases":[{"setup_sql":"SELECT 1;","expected":[[1]]}],"hidden_cases":[]}"#,
             "\n",
-            r#"{"id":"e-1","split":"eval","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Held-out secret eval query","public_cases":[],"hidden_cases":[]}"#,
+            r#"{"id":"e-1","split":"eval","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Held-out secret eval query","public_cases":[{"setup_sql":"SELECT 1;","expected":[[1]]}],"hidden_cases":[]}"#,
             "\n",
             r#"{"id":"c-1","split":"control","prompt":"Plain control","answer_any":["ok"]}"#,
             "\n",
@@ -810,4 +810,252 @@ fn verify_bundle_manifest_uses_recorded_adapter_rel_dir_and_rejects_tree_symlink
     .unwrap();
     let missing_dpo = verify_bundle_manifest(&out_dir).unwrap();
     assert_eq!(missing_dpo.status, BundleVerifyStatus::Incomplete);
+}
+
+#[test]
+fn hf_staging_hardening_covers_sanitization_leaks_restage_and_adapter_card() {
+    let dir = tempdir().expect("tempdir");
+    let tasks_path = dir.path().join("tasks.jsonl");
+    fs::write(
+        &tasks_path,
+        concat!(
+            r#"{"id":"t-1","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Train query","public_cases":[{"setup_sql":"SELECT 1;","expected":[[1]]}],"hidden_cases":[]}"#,
+            "\n",
+            r#"{"id":"e-1","split":"eval","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Held-out secret eval query","public_cases":[{"setup_sql":"SELECT 1;","expected":[[1]]}],"hidden_cases":[]}"#,
+            "\n",
+            r#"{"id":"c-1","split":"control","prompt":"Plain control","answer_any":["ok"]}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let prep = dir.path().join("prepared");
+    fs::create_dir_all(&prep).unwrap();
+    let clean_row = json!({"messages": [{"role":"user","content":"Train query"}, {"role":"assistant","content":"ok"}]});
+    fs::write(
+        prep.join("train_provenance.jsonl"),
+        format!("{clean_row}\n"),
+    )
+    .unwrap();
+    fs::write(prep.join("train_sft.jsonl"), format!("{clean_row}\n")).unwrap();
+    // #1131: 0-byte train_dpo.jsonl must NOT emit a dpo config or Quick Load snippet.
+    fs::write(prep.join("train_dpo.jsonl"), "").unwrap();
+    // #1128: unfiltered manifest must not claim rows are verified.
+    fs::write(
+        prep.join("manifest.json"),
+        serde_json::to_string(&json!({
+            "filters": {"require_grade_pass": false},
+            "outputs": {"train_provenance": "train_provenance.jsonl", "train_sft": "train_sft.jsonl", "train_dpo": "train_dpo.jsonl"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let ds_out = dir.path().join("ds-out");
+    // #1127: stale pre-existing Parquet file must not override freshly staged raw/*.jsonl.
+    fs::create_dir_all(ds_out.join("data/sft")).unwrap();
+    fs::write(
+        ds_out.join("data/sft/train-00000-of-00001.parquet"),
+        b"stale",
+    )
+    .unwrap();
+    fs::create_dir_all(ds_out.join("raw")).unwrap();
+    fs::write(ds_out.join("raw/eval_runs.jsonl"), b"stale\n").unwrap();
+
+    stage_dataset_repo(&DatasetStageSpec {
+        prepared_dir: prep,
+        tasks_path,
+        eval_reports: vec![],
+        out_dir: ds_out.clone(),
+        repo_id: "kleinbem/test-ds".to_string(),
+        source_repo_url: "https://example.invalid/repo".to_string(),
+        domain_summary: None,
+        capture_note: None,
+    })
+    .unwrap();
+
+    let ds_readme = fs::read_to_string(ds_out.join("README.md")).unwrap();
+    assert!(!ds_readme.contains(".parquet"));
+    assert!(!ds_readme.contains("config_name: dpo"));
+    assert!(ds_readme.contains("Unfiltered Mixture-of-Agents"));
+    assert!(!ds_out.join("raw/eval_runs.jsonl").exists());
+    assert!(!ds_out.join("raw/train_dpo.jsonl").exists());
+    let staged_man: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(ds_out.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(
+        staged_man["outputs"]["train_provenance"],
+        "raw/train_captured.jsonl"
+    );
+    assert_eq!(staged_man["outputs"]["train_sft"], "raw/train_sft.jsonl");
+    assert!(staged_man["outputs"].get("train_dpo").is_none());
+}
+
+#[test]
+fn hf_dataset_staging_blocks_embedded_and_dpo_answer_leaks() {
+    let dir = tempdir().expect("tempdir");
+    let tasks_path = dir.path().join("tasks.jsonl");
+    fs::write(
+        &tasks_path,
+        concat!(
+            r#"{"id":"t-1","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Train query","public_cases":[{"setup_sql":"SELECT 1;","expected":[[1]]}],"hidden_cases":[]}"#,
+            "\n",
+            r#"{"id":"e-1","split":"eval","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Held-out secret eval query","public_cases":[{"setup_sql":"SELECT 1;","expected":[[1]]}],"hidden_cases":[]}"#,
+            "\n",
+            r#"{"id":"c-1","split":"control","prompt":"Plain control","answer_any":["ok"]}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let prep = dir.path().join("prepared");
+    fs::create_dir_all(&prep).unwrap();
+    let clean_row = json!({"messages": [{"role":"user","content":"Train query"}, {"role":"assistant","content":"ok"}]});
+    fs::write(
+        prep.join("train_provenance.jsonl"),
+        format!("{clean_row}\n"),
+    )
+    .unwrap();
+    fs::write(prep.join("manifest.json"), "{}").unwrap();
+
+    // #1123: embedded held-out prompt inside a larger message is blocked.
+    fs::write(
+        prep.join("train_sft.jsonl"),
+        format!(
+            "{}\n",
+            json!({"messages": [{"role":"user","content":"Please answer: Held-out secret eval query right now"}]})
+        ),
+    )
+    .unwrap();
+    let emb_err = stage_dataset_repo(&DatasetStageSpec {
+        prepared_dir: prep.clone(),
+        tasks_path: tasks_path.clone(),
+        eval_reports: vec![],
+        out_dir: dir.path().join("ds-emb-leak"),
+        repo_id: "kleinbem/test-ds".to_string(),
+        source_repo_url: "https://example.invalid/repo".to_string(),
+        domain_summary: None,
+        capture_note: None,
+    });
+    assert!(matches!(emb_err, Err(ExportError::PromptLeak { .. })));
+    fs::write(prep.join("train_sft.jsonl"), format!("{clean_row}\n")).unwrap();
+
+    // #1129: DPO `rejected` containing a held-out prompt is blocked.
+    fs::write(
+        prep.join("train_dpo.jsonl"),
+        format!(
+            "{}\n",
+            json!({"prompt_messages": [{"role":"user","content":"Train query"}], "chosen": "ok", "rejected": "See Plain control for details"})
+        ),
+    )
+    .unwrap();
+    let dpo_err = stage_dataset_repo(&DatasetStageSpec {
+        prepared_dir: prep,
+        tasks_path,
+        eval_reports: vec![],
+        out_dir: dir.path().join("ds-dpo-leak"),
+        repo_id: "kleinbem/test-ds".to_string(),
+        source_repo_url: "https://example.invalid/repo".to_string(),
+        domain_summary: None,
+        capture_note: None,
+    });
+    assert!(matches!(dpo_err, Err(ExportError::PromptLeak { .. })));
+}
+
+#[test]
+fn hf_model_staging_sanitizes_configs_reasons_cards_and_validates_artefacts_upfront() {
+    let dir = tempdir().expect("tempdir");
+    // Model staging checks (#1122, #1124, #1125, #1126, #1133, #1135).
+    let base_rep = dir.path().join("base.json");
+    let tuned_rep = dir.path().join("tuned.json");
+    let rep_json = |model: &str, reason: &str, score: u32, pct: f64| {
+        json!({
+            "model": model,
+            "base_url": "http://192.168.1.50:9338/v1",
+            "tasks_file": "/home/secret/prompts/fleet_sql_tasks.jsonl",
+            "summary": {
+                "eval": {"count": 1, "strict_pass_pct": pct, "mean_score": f64::from(score), "mean_style_score": 40.0, "mean_reasoning_score": f64::from(score.saturating_sub(40)), "grounding_violation_pct": 0.0, "escalation_rate_pct": 0.0, "p50_elapsed_ms": 10.0, "p95_elapsed_ms": 10.0},
+                "control": {"count": 1, "strict_pass_pct": 100.0, "mean_score": 100.0, "mean_style_score": 40.0, "mean_reasoning_score": 60.0, "grounding_violation_pct": 0.0, "escalation_rate_pct": 0.0, "p50_elapsed_ms": 5.0, "p95_elapsed_ms": 5.0}
+            },
+            "results": [
+                {"task_id": "e-1", "split": "eval", "score": score, "style_score": 40, "reasoning_score": score.saturating_sub(40), "strict_pass": score == 100, "grounding_violation": false, "should_escalate": false, "elapsed_ms": 10.0, "checks": {}, "reasons": [reason]},
+                {"task_id": "c-1", "split": "control", "score": 100, "style_score": 40, "reasoning_score": 60, "strict_pass": true, "grounding_violation": false, "should_escalate": false, "elapsed_ms": 5.0, "checks": {}, "reasons": []}
+            ]
+        })
+    };
+    fs::write(
+        &base_rep,
+        serde_json::to_string(&rep_json(
+            "/home/secret/models/Qwen3-4B-Base.gguf",
+            "unsafe or forbidden diagnosis_cmd: \"rm -rf /home/secret/db\"",
+            40,
+            0.0,
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &tuned_rep,
+        serde_json::to_string(&rep_json("Qwen/Qwen3-4B", "ok", 100, 100.0)).unwrap(),
+    )
+    .unwrap();
+
+    // #1133: missing explicitly supplied run_config_path fails upfront without creating out_dir.
+    let missing_out = dir.path().join("should-not-exist");
+    let miss_res = stage_model_repo(&ModelStageSpec {
+        base_report: base_rep.clone(),
+        tuned_report: tuned_rep.clone(),
+        teacher_report: None,
+        run_config_path: Some(dir.path().join("does-not-exist.json")),
+        dpo_config_path: None,
+        adapter_dir: None,
+        quant_gguf_name: "m.gguf".to_string(),
+        quant_gguf_sha256: None,
+        quant_gguf_bytes: None,
+        export_method: None,
+        out_dir: missing_out.clone(),
+        repo_id: "kleinbem/test-model".to_string(),
+        base_model: "Qwen/Qwen3-4B".to_string(),
+        dataset_repo_id: "kleinbem/test-ds".to_string(),
+        source_repo_url: "https://example.invalid/repo".to_string(),
+    });
+    assert!(matches!(miss_res, Err(ExportError::Io { .. })));
+    assert!(!missing_out.exists());
+
+    // #1122, #1125, #1126, #1135: sanitize config model/base_model, README model ID, reasons, omit PeftModel without adapter.
+    let run_cfg = dir.path().join("run_config.json");
+    fs::write(
+        &run_cfg,
+        serde_json::to_string(
+            &json!({"model": "/home/secret/checkpoints/qwen3-4b", "base_model": "Qwen/Qwen3-4B"}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let model_out = dir.path().join("model-out");
+    stage_model_repo(&ModelStageSpec {
+        base_report: base_rep,
+        tuned_report: tuned_rep,
+        teacher_report: None,
+        run_config_path: Some(run_cfg),
+        dpo_config_path: None,
+        adapter_dir: None,
+        quant_gguf_name: "m.gguf".to_string(),
+        quant_gguf_sha256: None,
+        quant_gguf_bytes: None,
+        export_method: None,
+        out_dir: model_out.clone(),
+        repo_id: "kleinbem/test-model".to_string(),
+        base_model: "Qwen/Qwen3-4B".to_string(),
+        dataset_repo_id: "kleinbem/test-ds".to_string(),
+        source_repo_url: "https://example.invalid/repo".to_string(),
+    })
+    .unwrap();
+
+    let model_readme = fs::read_to_string(model_out.join("README.md")).unwrap();
+    assert!(!model_readme.contains("/home/secret"));
+    assert!(!model_readme.contains("PeftModel.from_pretrained"));
+    let clean_base = fs::read_to_string(model_out.join("eval-base.json")).unwrap();
+    assert!(!clean_base.contains("rm -rf /home/secret/db"));
+    let clean_cfg = fs::read_to_string(model_out.join("run_config.json")).unwrap();
+    assert!(!clean_cfg.contains("/home/secret/checkpoints"));
+    assert!(clean_cfg.contains("Qwen/Qwen3-4B"));
 }

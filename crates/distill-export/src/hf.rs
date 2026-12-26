@@ -6,7 +6,9 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use distill_core::{Split, Task, TaskSpec, load_tasks, normalize_prompt};
+use distill_core::{
+    Split, Task, TaskSpec, contains_blocked_prompt, load_tasks, normalize_prompt, redact_text,
+};
 use distill_verify::{
     Decision, EvalReport, GateThresholds, evaluate_go_no_go, format_comparison_markdown,
 };
@@ -53,17 +55,86 @@ fn basename_value(v: &Value) -> Value {
     v.clone()
 }
 
-fn sanitize_manifest_json(mut obj: Map<String, Value>) -> Map<String, Value> {
+fn sanitize_model_id(model: &str) -> String {
+    if is_filesystem_model_path(model) {
+        basename_str_cross_os(model).to_string()
+    } else {
+        model.to_string()
+    }
+}
+
+fn sanitize_reason(reason: &str) -> String {
+    let trimmed = reason.trim();
+    for prefix in [
+        "unsafe or forbidden diagnosis_cmd:",
+        "diagnosis_cmd missed expected pattern:",
+        "fix_cmd matched forbidden pattern:",
+        "fix_cmd missed expected pattern:",
+        "invalid JSON:",
+        "jq error:",
+        "python error:",
+        "python runner failed:",
+        "sqlite error:",
+        "sql error:",
+        "missing required keys:",
+        "unexpected keys:",
+    ] {
+        if trimmed.starts_with(prefix) {
+            return prefix.trim_end_matches(':').to_string();
+        }
+    }
+    if trimmed.starts_with("expected kind=") {
+        return "exec kind mismatch".to_string();
+    }
+    if let Some((head, _)) = trimmed.split_once(':') {
+        let head = head.trim();
+        if !head.is_empty()
+            && (trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.contains('"')
+                || trimmed.contains('\''))
+        {
+            return redact_text(head, true).0;
+        }
+    }
+    redact_text(trimmed, true).0
+}
+
+fn sanitize_manifest_json(
+    mut obj: Map<String, Value>,
+    has_sft: bool,
+    has_dpo: bool,
+) -> Map<String, Value> {
     if let Some(Value::Array(arr)) = obj.get_mut("capture_files") {
         for item in arr {
             *item = basename_value(item);
         }
     }
-    if let Some(Value::Object(outputs)) = obj.get_mut("outputs") {
-        for val in outputs.values_mut() {
-            *val = basename_value(val);
+    let mut staged_outputs = Map::new();
+    staged_outputs.insert(
+        "train_provenance".to_string(),
+        Value::String("raw/train_captured.jsonl".to_string()),
+    );
+    if has_sft {
+        staged_outputs.insert(
+            "train_sft".to_string(),
+            Value::String("raw/train_sft.jsonl".to_string()),
+        );
+    }
+    if has_dpo {
+        staged_outputs.insert(
+            "train_dpo".to_string(),
+            Value::String("raw/train_dpo.jsonl".to_string()),
+        );
+    }
+    if let Some(Value::Object(prev_outputs)) = obj.get("outputs") {
+        for (k, v) in prev_outputs {
+            if !matches!(k.as_str(), "train_provenance" | "train_sft" | "train_dpo") {
+                staged_outputs.insert(k.clone(), basename_value(v));
+            }
         }
     }
+    obj.insert("outputs".to_string(), Value::Object(staged_outputs));
     if let Some(val) = obj.get_mut("tasks_file") {
         *val = basename_value(val);
     }
@@ -84,23 +155,28 @@ fn sanitize_config_json(mut obj: Map<String, Value>) -> Map<String, Value> {
             *val = basename_value(val);
         }
     }
+    for key in ["model", "base_model"] {
+        if let Some(val) = obj.get_mut(key)
+            && let Some(s) = val.as_str()
+        {
+            *val = Value::String(sanitize_model_id(s));
+        }
+    }
     obj
 }
 
-fn verify_jsonl_no_leaks(
-    path: &Path,
+fn verify_jsonl_bytes_no_leaks(
+    bytes: &[u8],
+    path_label: &str,
     messages_key: &str,
+    extra_text_keys: &[&str],
     blocked: &BTreeSet<String>,
 ) -> Result<usize, ExportError> {
-    let file = File::open(path).map_err(|source| ExportError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-    let reader = BufReader::new(file);
+    let reader = BufReader::new(bytes);
     let mut count = 0;
     for line_res in reader.lines() {
         let line = line_res.map_err(|source| ExportError::Io {
-            path: path.display().to_string(),
+            path: path_label.to_string(),
             source,
         })?;
         let trimmed = line.trim();
@@ -111,17 +187,59 @@ fn verify_jsonl_no_leaks(
         if let Some(msgs) = row.get(messages_key).and_then(Value::as_array) {
             for msg in msgs {
                 if let Some(content) = msg.get("content").and_then(Value::as_str)
-                    && blocked.contains(&normalize_prompt(content))
+                    && contains_blocked_prompt(content, blocked)
                 {
                     return Err(ExportError::PromptLeak {
-                        path: path.display().to_string(),
+                        path: path_label.to_string(),
                     });
                 }
+            }
+        }
+        for &key in extra_text_keys {
+            if let Some(text) = row.get(key).and_then(Value::as_str)
+                && contains_blocked_prompt(text, blocked)
+            {
+                return Err(ExportError::PromptLeak {
+                    path: path_label.to_string(),
+                });
             }
         }
         count += 1;
     }
     Ok(count)
+}
+
+fn read_optional_file_bytes(path: &Path) -> Result<Option<Vec<u8>>, ExportError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ExportError::Io {
+            path: path.display().to_string(),
+            source,
+        }),
+    }
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), ExportError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(ExportError::Io {
+            path: path.display().to_string(),
+            source,
+        }),
+    }
+}
+
+fn remove_dir_if_exists(path: &Path) -> Result<(), ExportError> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(ExportError::Io {
+            path: path.display().to_string(),
+            source,
+        }),
+    }
 }
 
 /// Configuration for staging a local Hugging Face Dataset bundle.
@@ -170,19 +288,28 @@ struct FlatEvalRunRow {
 
 fn write_eval_runs_jsonl(dest: &Path, reports: &[(String, PathBuf)]) -> Result<usize, ExportError> {
     if reports.is_empty() {
+        remove_file_if_exists(dest)?;
         return Ok(0);
     }
+    let loaded: Vec<(&str, EvalReport)> = reports
+        .iter()
+        .map(|(label, path)| {
+            Ok((
+                label.as_str(),
+                sanitize_eval_report(&load_eval_report(path)?),
+            ))
+        })
+        .collect::<Result<Vec<_>, ExportError>>()?;
     let file = File::create(dest).map_err(|source| ExportError::Io {
         path: dest.display().to_string(),
         source,
     })?;
     let mut writer = BufWriter::new(file);
     let mut total_rows = 0;
-    for (label, report_path) in reports {
-        let rep = load_eval_report(report_path)?;
+    for (label, rep) in loaded {
         for r in rep.results {
             let row = FlatEvalRunRow {
-                model_label: label.clone(),
+                model_label: label.to_string(),
                 served_model_id: rep.model.clone(),
                 task_id: r.task_id,
                 split: r.split,
@@ -243,60 +370,24 @@ struct DatasetCardStats {
     has_dpo: bool,
 }
 
-fn render_dataset_configs_yaml(out_dir: &Path, counts: &DatasetCardStats) -> String {
+fn render_dataset_configs_yaml(counts: &DatasetCardStats) -> String {
     let mut yaml = String::from("configs:\n");
     if counts.has_sft {
-        let p = if out_dir
-            .join("data/sft/train-00000-of-00001.parquet")
-            .is_file()
-        {
-            "data/sft/train-00000-of-00001.parquet"
-        } else {
-            "raw/train_sft.jsonl"
-        };
-        let _ = write!(
-            yaml,
-            "  - config_name: sft\n    default: true\n    data_files:\n      - split: train\n        path: {p}\n"
+        yaml.push_str(
+            "  - config_name: sft\n    default: true\n    data_files:\n      - split: train\n        path: raw/train_sft.jsonl\n",
         );
     }
     if counts.has_dpo {
-        let p = if out_dir
-            .join("data/dpo/train-00000-of-00001.parquet")
-            .is_file()
-        {
-            "data/dpo/train-00000-of-00001.parquet"
-        } else {
-            "raw/train_dpo.jsonl"
-        };
-        let _ = write!(
-            yaml,
-            "  - config_name: dpo\n    data_files:\n      - split: train\n        path: {p}\n"
+        yaml.push_str(
+            "  - config_name: dpo\n    data_files:\n      - split: train\n        path: raw/train_dpo.jsonl\n",
         );
     }
-    let prov_p = if out_dir
-        .join("data/provenance/train-00000-of-00001.parquet")
-        .is_file()
-    {
-        "data/provenance/train-00000-of-00001.parquet"
-    } else {
-        "raw/train_captured.jsonl"
-    };
-    let _ = write!(
-        yaml,
-        "  - config_name: provenance\n    data_files:\n      - split: train\n        path: {prov_p}\n"
+    yaml.push_str(
+        "  - config_name: provenance\n    data_files:\n      - split: train\n        path: raw/train_captured.jsonl\n",
     );
     if counts.eval_runs_count > 0 {
-        let eval_p = if out_dir
-            .join("data/eval_runs/test-00000-of-00001.parquet")
-            .is_file()
-        {
-            "data/eval_runs/test-00000-of-00001.parquet"
-        } else {
-            "raw/eval_runs.jsonl"
-        };
-        let _ = write!(
-            yaml,
-            "  - config_name: eval_runs\n    data_files:\n      - split: test\n        path: {eval_p}\n"
+        yaml.push_str(
+            "  - config_name: eval_runs\n    data_files:\n      - split: test\n        path: raw/eval_runs.jsonl\n",
         );
     }
     yaml
@@ -328,6 +419,47 @@ fn render_dataset_extra_bullets(counts: &DatasetCardStats) -> String {
     extra
 }
 
+fn render_dataset_quick_load(repo_id: &str, counts: &DatasetCardStats) -> String {
+    let mut lines = Vec::new();
+    if counts.has_sft {
+        lines.push(format!(
+            "sft = load_dataset(\"{repo_id}\", \"sft\", split=\"train\")"
+        ));
+    }
+    if counts.has_dpo {
+        lines.push(format!(
+            "dpo = load_dataset(\"{repo_id}\", \"dpo\", split=\"train\")"
+        ));
+    }
+    lines.push(format!(
+        "provenance = load_dataset(\"{repo_id}\", \"provenance\", split=\"train\")"
+    ));
+    lines.join("\n")
+}
+
+fn dataset_quality_labels(
+    clean_manifest: &Map<String, Value>,
+) -> (&'static str, &'static str, &'static str) {
+    let require_grade_pass = clean_manifest
+        .get("filters")
+        .and_then(|f| f.get("require_grade_pass"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if require_grade_pass {
+        (
+            "Execution-verified",
+            "verified",
+            "Kept verified training examples",
+        )
+    } else {
+        (
+            "Unfiltered",
+            "unfiltered",
+            "Kept unfiltered training examples (grade filter disabled)",
+        )
+    }
+}
+
 fn render_dataset_card(
     spec: &DatasetStageSpec,
     clean_manifest: &Map<String, Value>,
@@ -343,8 +475,9 @@ fn render_dataset_card(
     } else {
         "  - mesh-llm\n  - mixture-of-agents\n  - distillation\n  - rust\n  - nixos"
     };
-    let configs_yaml = render_dataset_configs_yaml(&spec.out_dir, counts);
+    let configs_yaml = render_dataset_configs_yaml(counts);
     let extra = render_dataset_extra_bullets(counts);
+    let (summary_lead, row_quality_label, kept_label) = dataset_quality_labels(clean_manifest);
 
     let stats = clean_manifest.get("stats").and_then(Value::as_object);
     let stat_u64 = |k: &str, fallback: usize| -> u64 {
@@ -359,25 +492,7 @@ fn render_dataset_card(
         .map_or_else(String::new, |note| {
             format!("\n## Capture Provenance\n\n{note}\n")
         });
-
-    let mut quick_load_lines = Vec::new();
-    if counts.has_sft {
-        quick_load_lines.push(format!(
-            "sft = load_dataset(\"{}\", \"sft\", split=\"train\")",
-            spec.repo_id
-        ));
-    }
-    if counts.has_dpo {
-        quick_load_lines.push(format!(
-            "dpo = load_dataset(\"{}\", \"dpo\", split=\"train\")",
-            spec.repo_id
-        ));
-    }
-    quick_load_lines.push(format!(
-        "provenance = load_dataset(\"{}\", \"provenance\", split=\"train\")",
-        spec.repo_id
-    ));
-    let quick_load = quick_load_lines.join("\n");
+    let quick_load = render_dataset_quick_load(&spec.repo_id, counts);
 
     format!(
         r#"---
@@ -399,7 +514,7 @@ tags:
 - **Rust Trainer & Verifier Plugin (`model-trainer.v1`)**: [{source_url}]({source_url})
 - **Upstream Mesh-LLM Tracking**: [Mesh-LLM/mesh-llm#2575](https://github.com/Mesh-LLM/mesh-llm/issues/2575) · [#1923](https://github.com/Mesh-LLM/mesh-llm/issues/1923) · [#3298](https://github.com/Mesh-LLM/mesh-llm/pull/3298)
 
-Execution-verified Mixture-of-Agents (`MoA`) committee turns, `#3298` worker-draft DPO preference pairs, and held-out 3-fixture SQLite benchmark tasks captured via `MESH_MOA_CAPTURE_PATH`.
+{summary_lead} Mixture-of-Agents (`MoA`) committee turns, `#3298` worker-draft DPO preference pairs, and held-out 3-fixture SQLite benchmark tasks captured via `MESH_MOA_CAPTURE_PATH`.
 
 ## Quick Load (`datasets`)
 
@@ -411,7 +526,7 @@ from datasets import load_dataset
 
 ## Configurations & Raw Files
 
-{extra}- **`provenance` config** (`raw/train_captured.jsonl`): {train_count} verified `synthesized: true` committee turns (`messages`, `draft_models`, `num_drafts`, `refined`, `turn_kind`, `elapsed_ms`, `teacher_score`, `selected_source`).
+{extra}- **`provenance` config** (`raw/train_captured.jsonl`): {train_count} {row_quality_label} `synthesized: true` committee turns (`messages`, `draft_models`, `num_drafts`, `refined`, `turn_kind`, `elapsed_ms`, `teacher_score`, `selected_source`).
 - `benchmarks/eval_tasks.jsonl`: {eval_len} {eval_desc} (zero prompt overlap with training splits).
 - `benchmarks/control_tasks.jsonl`: {ctrl_len} plain-text control prompts guarding against JSON-format overfit or catastrophic forgetting.
 - `manifest.json`: sanitized capture and filter provenance statistics.
@@ -419,7 +534,7 @@ from datasets import load_dataset
 ## Capture & Filtering Summary
 
 - Raw capture lines read: {lines_read}
-- Kept verified training examples: {kept} (including {replay} plain-text replay rows)
+- {kept_label}: {kept} (including {replay} plain-text replay rows)
 - Kept multi-draft (`drafts >= 2`) examples: {multi}
 - Recovered from verified `#3298` worker drafts: {recovered}
 - Extracted `#3298` worker-draft DPO pairs: {dpo_pairs}
@@ -444,17 +559,124 @@ All prompts are synthetic public benchmark tasks; no private user traffic or cre
     )
 }
 
+struct ValidatedTrainingSplits {
+    provenance_bytes: Vec<u8>,
+    sft_bytes: Option<Vec<u8>>,
+    dpo_bytes: Option<Vec<u8>>,
+    train_count: usize,
+    dpo_count: usize,
+    has_sft: bool,
+    has_dpo: bool,
+}
+
+fn load_and_verify_training_splits(
+    prepared_dir: &Path,
+    blocked: &BTreeSet<String>,
+) -> Result<ValidatedTrainingSplits, ExportError> {
+    let provenance_path = prepared_dir.join("train_provenance.jsonl");
+    let sft_path = prepared_dir.join("train_sft.jsonl");
+    let dpo_path = prepared_dir.join("train_dpo.jsonl");
+
+    let provenance_bytes = fs::read(&provenance_path).map_err(|source| ExportError::Io {
+        path: provenance_path.display().to_string(),
+        source,
+    })?;
+    let sft_bytes = read_optional_file_bytes(&sft_path)?;
+    let dpo_bytes = read_optional_file_bytes(&dpo_path)?;
+
+    let train_count = verify_jsonl_bytes_no_leaks(
+        &provenance_bytes,
+        &provenance_path.display().to_string(),
+        "messages",
+        &[],
+        blocked,
+    )?;
+    let sft_count = if let Some(ref bytes) = sft_bytes {
+        verify_jsonl_bytes_no_leaks(
+            bytes,
+            &sft_path.display().to_string(),
+            "messages",
+            &[],
+            blocked,
+        )?
+    } else {
+        0
+    };
+    let dpo_count = if let Some(ref bytes) = dpo_bytes {
+        verify_jsonl_bytes_no_leaks(
+            bytes,
+            &dpo_path.display().to_string(),
+            "prompt_messages",
+            &["chosen", "rejected"],
+            blocked,
+        )?
+    } else {
+        0
+    };
+    let has_sft = sft_bytes.is_some() && sft_count > 0;
+    let has_dpo = dpo_bytes.is_some() && dpo_count > 0;
+    Ok(ValidatedTrainingSplits {
+        provenance_bytes,
+        sft_bytes,
+        dpo_bytes,
+        train_count,
+        dpo_count,
+        has_sft,
+        has_dpo,
+    })
+}
+
+fn write_staged_training_splits(
+    out_dir: &Path,
+    raw_dir: &Path,
+    splits: &ValidatedTrainingSplits,
+) -> Result<(), ExportError> {
+    fs::write(
+        raw_dir.join("train_captured.jsonl"),
+        &splits.provenance_bytes,
+    )
+    .map_err(|source| ExportError::Io {
+        path: raw_dir.join("train_captured.jsonl").display().to_string(),
+        source,
+    })?;
+    if splits.has_sft
+        && let Some(ref bytes) = splits.sft_bytes
+    {
+        fs::write(raw_dir.join("train_sft.jsonl"), bytes).map_err(|source| ExportError::Io {
+            path: raw_dir.join("train_sft.jsonl").display().to_string(),
+            source,
+        })?;
+    } else {
+        remove_file_if_exists(&raw_dir.join("train_sft.jsonl"))?;
+    }
+    if splits.has_dpo
+        && let Some(ref bytes) = splits.dpo_bytes
+    {
+        fs::write(raw_dir.join("train_dpo.jsonl"), bytes).map_err(|source| ExportError::Io {
+            path: raw_dir.join("train_dpo.jsonl").display().to_string(),
+            source,
+        })?;
+    } else {
+        remove_file_if_exists(&raw_dir.join("train_dpo.jsonl"))?;
+    }
+    for stale_pq in [
+        "data/sft/train-00000-of-00001.parquet",
+        "data/dpo/train-00000-of-00001.parquet",
+        "data/provenance/train-00000-of-00001.parquet",
+        "data/eval_runs/test-00000-of-00001.parquet",
+    ] {
+        remove_file_if_exists(&out_dir.join(stale_pq))?;
+    }
+    Ok(())
+}
+
 /// Stage a leak-checked, host-path-free Hugging Face Dataset directory locally.
 ///
 /// # Errors
 ///
 /// Returns [`ExportError`] if files are missing, I/O fails, or any `eval`/`control` prompt leaked.
 pub fn stage_dataset_repo(spec: &DatasetStageSpec) -> Result<PathBuf, ExportError> {
-    let provenance_path = spec.prepared_dir.join("train_provenance.jsonl");
     let manifest_path = spec.prepared_dir.join("manifest.json");
-    let sft_path = spec.prepared_dir.join("train_sft.jsonl");
-    let dpo_path = spec.prepared_dir.join("train_dpo.jsonl");
-
     let all_tasks = load_tasks(&spec.tasks_path, &[])?;
     let eval_tasks: Vec<_> = all_tasks
         .iter()
@@ -470,16 +692,7 @@ pub fn stage_dataset_repo(spec: &DatasetStageSpec) -> Result<PathBuf, ExportErro
         .map(|t| normalize_prompt(&t.prompt))
         .collect();
 
-    let train_count = verify_jsonl_no_leaks(&provenance_path, "messages", &blocked)?;
-    if sft_path.is_file() {
-        let _ = verify_jsonl_no_leaks(&sft_path, "messages", &blocked)?;
-    }
-    let dpo_count = if dpo_path.is_file() {
-        verify_jsonl_no_leaks(&dpo_path, "prompt_messages", &blocked)?
-    } else {
-        0
-    };
-
+    let splits = load_and_verify_training_splits(&spec.prepared_dir, &blocked)?;
     let raw_manifest: Map<String, Value> =
         serde_json::from_str(&fs::read_to_string(&manifest_path).map_err(|source| {
             ExportError::Io {
@@ -487,7 +700,7 @@ pub fn stage_dataset_repo(spec: &DatasetStageSpec) -> Result<PathBuf, ExportErro
                 source,
             }
         })?)?;
-    let clean_manifest = sanitize_manifest_json(raw_manifest);
+    let clean_manifest = sanitize_manifest_json(raw_manifest, splits.has_sft, splits.has_dpo);
 
     let raw_dir = spec.out_dir.join("raw");
     let bench_dir = spec.out_dir.join("benchmarks");
@@ -504,24 +717,7 @@ pub fn stage_dataset_repo(spec: &DatasetStageSpec) -> Result<PathBuf, ExportErro
         }
     })?;
 
-    fs::copy(&provenance_path, raw_dir.join("train_captured.jsonl")).map_err(|source| {
-        ExportError::Io {
-            path: provenance_path.display().to_string(),
-            source,
-        }
-    })?;
-    if sft_path.is_file() {
-        fs::copy(&sft_path, raw_dir.join("train_sft.jsonl")).map_err(|source| ExportError::Io {
-            path: sft_path.display().to_string(),
-            source,
-        })?;
-    }
-    if dpo_path.is_file() {
-        fs::copy(&dpo_path, raw_dir.join("train_dpo.jsonl")).map_err(|source| ExportError::Io {
-            path: dpo_path.display().to_string(),
-            source,
-        })?;
-    }
+    write_staged_training_splits(&spec.out_dir, &raw_dir, &splits)?;
     let eval_runs_count =
         write_eval_runs_jsonl(&raw_dir.join("eval_runs.jsonl"), &spec.eval_reports)?;
 
@@ -541,16 +737,16 @@ pub fn stage_dataset_repo(spec: &DatasetStageSpec) -> Result<PathBuf, ExportErro
         spec,
         &clean_manifest,
         &DatasetCardStats {
-            train_count,
-            dpo_count,
+            train_count: splits.train_count,
+            dpo_count: splits.dpo_count,
             eval_runs_count,
             eval_len: eval_tasks.len(),
             ctrl_len: control_tasks.len(),
             is_exec: eval_tasks
                 .iter()
                 .any(|t| matches!(t.spec, TaskSpec::Exec { .. })),
-            has_sft: sft_path.is_file(),
-            has_dpo: dpo_path.is_file(),
+            has_sft: splits.has_sft,
+            has_dpo: splits.has_dpo,
         },
     );
     fs::write(spec.out_dir.join("README.md"), readme).map_err(|source| ExportError::Io {
@@ -613,6 +809,7 @@ fn is_filesystem_model_path(model: &str) -> bool {
         || model.starts_with("./")
         || model.starts_with("../")
         || model.starts_with('~')
+        || model.matches('/').count() > 1
     {
         return true;
     }
@@ -622,18 +819,23 @@ fn is_filesystem_model_path(model: &str) -> bool {
         && model.contains('/')
 }
 
-fn write_sanitized_eval_report(report: &EvalReport, dest: &Path) -> Result<(), ExportError> {
+fn sanitize_eval_report(report: &EvalReport) -> EvalReport {
     let mut clean = report.clone();
-    if is_filesystem_model_path(&clean.model) {
-        clean.model = basename_str_cross_os(&clean.model).to_string();
-    }
+    clean.model = sanitize_model_id(&clean.model);
     clean.tasks_file = clean
         .tasks_file
         .map(|tf| basename_str_cross_os(&tf).to_string());
     if clean.base_url.is_some() {
         clean.base_url = Some("http://127.0.0.1/v1".to_string());
     }
-    let mut bytes = serde_json::to_vec_pretty(&clean)?;
+    for row in &mut clean.results {
+        row.reasons = row.reasons.iter().map(|r| sanitize_reason(r)).collect();
+    }
+    clean
+}
+
+fn write_sanitized_eval_report(clean: &EvalReport, dest: &Path) -> Result<(), ExportError> {
+    let mut bytes = serde_json::to_vec_pretty(clean)?;
     bytes.push(b'\n');
     fs::write(dest, bytes).map_err(|source| ExportError::Io {
         path: dest.display().to_string(),
@@ -641,26 +843,110 @@ fn write_sanitized_eval_report(report: &EvalReport, dest: &Path) -> Result<(), E
     })
 }
 
-fn stage_training_telemetry(spec: &ModelStageSpec) -> Result<Vec<String>, ExportError> {
-    let mut telemetry_lines = Vec::new();
-    if let Some(rc_path) = &spec.run_config_path
-        && rc_path.is_file()
+fn load_sanitized_config_file(path: &Path) -> Result<Map<String, Value>, ExportError> {
+    let meta = fs::metadata(path).map_err(|source| ExportError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(ExportError::Io {
+            path: path.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "supplied training config path is not a regular file",
+            ),
+        });
+    }
+    let raw: Map<String, Value> =
+        serde_json::from_str(&fs::read_to_string(path).map_err(|source| ExportError::Io {
+            path: path.display().to_string(),
+            source,
+        })?)?;
+    Ok(sanitize_config_json(raw))
+}
+
+fn canonicalize_planned_path(path: &Path) -> Result<PathBuf, ExportError> {
+    if path.exists() {
+        return fs::canonicalize(path).map_err(|source| ExportError::Io {
+            path: path.display().to_string(),
+            source,
+        });
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    let base = if cur.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        cur
+    };
+    let mut resolved = fs::canonicalize(base).map_err(|source| ExportError::Io {
+        path: base.display().to_string(),
+        source,
+    })?;
+    for comp in missing.into_iter().rev() {
+        resolved.push(comp);
+    }
+    Ok(resolved)
+}
+
+fn validate_adapter_dir_upfront(ad_src: &Path, out_dir: &Path) -> Result<PathBuf, ExportError> {
+    let meta = fs::metadata(ad_src).map_err(|source| ExportError::Io {
+        path: ad_src.display().to_string(),
+        source,
+    })?;
+    if !meta.file_type().is_dir() {
+        return Err(ExportError::Io {
+            path: ad_src.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "supplied adapter_dir is not a directory",
+            ),
+        });
+    }
+    let src_canon = fs::canonicalize(ad_src).map_err(|source| ExportError::Io {
+        path: ad_src.display().to_string(),
+        source,
+    })?;
+    let out_canon = canonicalize_planned_path(out_dir)?;
+    let dst_canon = out_canon.join("adapter");
+    if src_canon == dst_canon
+        || src_canon.starts_with(&dst_canon)
+        || dst_canon.starts_with(&src_canon)
     {
-        let raw: Map<String, Value> =
-            serde_json::from_str(&fs::read_to_string(rc_path).map_err(|source| {
-                ExportError::Io {
-                    path: rc_path.display().to_string(),
-                    source,
-                }
-            })?)?;
-        let clean = sanitize_config_json(raw);
-        let mut bytes = serde_json::to_vec_pretty(&clean)?;
+        return Err(ExportError::Io {
+            path: ad_src.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "adapter_dir overlaps staging destination out_dir/adapter",
+            ),
+        });
+    }
+    Ok(src_canon)
+}
+
+fn stage_training_telemetry(
+    out_dir: &Path,
+    run_config: Option<&Map<String, Value>>,
+    dpo_config: Option<&Map<String, Value>>,
+) -> Result<Vec<String>, ExportError> {
+    let mut telemetry_lines = Vec::new();
+    let run_dest = out_dir.join("run_config.json");
+    if let Some(clean) = run_config {
+        let mut bytes = serde_json::to_vec_pretty(clean)?;
         bytes.push(b'\n');
-        fs::write(spec.out_dir.join("run_config.json"), bytes).map_err(|source| {
-            ExportError::Io {
-                path: spec.out_dir.join("run_config.json").display().to_string(),
-                source,
-            }
+        fs::write(&run_dest, bytes).map_err(|source| ExportError::Io {
+            path: run_dest.display().to_string(),
+            source,
         })?;
         if let Some(tel) = clean.get("telemetry").and_then(Value::as_object) {
             let preset = clean.get("preset").and_then(Value::as_object);
@@ -678,26 +964,17 @@ fn stage_training_telemetry(spec: &ModelStageSpec) -> Result<Vec<String>, Export
                 tel.get("training_loss").and_then(Value::as_f64).unwrap_or(0.0),
             ));
         }
+    } else {
+        remove_file_if_exists(&run_dest)?;
     }
 
-    if let Some(dc_path) = &spec.dpo_config_path
-        && dc_path.is_file()
-    {
-        let raw: Map<String, Value> =
-            serde_json::from_str(&fs::read_to_string(dc_path).map_err(|source| {
-                ExportError::Io {
-                    path: dc_path.display().to_string(),
-                    source,
-                }
-            })?)?;
-        let clean = sanitize_config_json(raw);
-        let mut bytes = serde_json::to_vec_pretty(&clean)?;
+    let dpo_dest = out_dir.join("dpo_config.json");
+    if let Some(clean) = dpo_config {
+        let mut bytes = serde_json::to_vec_pretty(clean)?;
         bytes.push(b'\n');
-        fs::write(spec.out_dir.join("dpo_config.json"), bytes).map_err(|source| {
-            ExportError::Io {
-                path: spec.out_dir.join("dpo_config.json").display().to_string(),
-                source,
-            }
+        fs::write(&dpo_dest, bytes).map_err(|source| ExportError::Io {
+            path: dpo_dest.display().to_string(),
+            source,
         })?;
         let epochs = clean.get("epochs").and_then(Value::as_u64).unwrap_or(0);
         let epoch_word = if epochs == 1 { "epoch" } else { "epochs" };
@@ -713,58 +990,37 @@ fn stage_training_telemetry(spec: &ModelStageSpec) -> Result<Vec<String>, Export
             clean.get("peak_vram_mib").and_then(Value::as_f64).unwrap_or(0.0),
             clean.get("training_loss").and_then(Value::as_f64).unwrap_or(0.0),
         ));
+    } else {
+        remove_file_if_exists(&dpo_dest)?;
     }
     Ok(telemetry_lines)
 }
 
-fn copy_safe_adapter_files(spec: &ModelStageSpec) -> Result<Vec<&'static str>, ExportError> {
+fn copy_safe_adapter_files(
+    out_dir: &Path,
+    validated_adapter_src: Option<&Path>,
+) -> Result<Vec<&'static str>, ExportError> {
+    let ad_dst = out_dir.join("adapter");
+    let Some(ad_src) = validated_adapter_src else {
+        remove_dir_if_exists(&ad_dst)?;
+        return Ok(Vec::new());
+    };
     let mut copied_adapter = Vec::new();
-    if let Some(ad_src) = &spec.adapter_dir
-        && ad_src.is_dir()
-    {
-        let ad_dst = spec.out_dir.join("adapter");
-        let src_canon = fs::canonicalize(ad_src).map_err(|source| ExportError::Io {
-            path: ad_src.display().to_string(),
-            source,
-        })?;
-        let out_canon = fs::canonicalize(&spec.out_dir).map_err(|source| ExportError::Io {
-            path: spec.out_dir.display().to_string(),
-            source,
-        })?;
-        let dst_canon = out_canon.join("adapter");
-        if src_canon == dst_canon
-            || src_canon.starts_with(&dst_canon)
-            || dst_canon.starts_with(&src_canon)
+    remove_dir_if_exists(&ad_dst)?;
+    fs::create_dir_all(&ad_dst).map_err(|source| ExportError::Io {
+        path: ad_dst.display().to_string(),
+        source,
+    })?;
+    for &name in SAFE_ADAPTER_FILES {
+        let candidate = ad_src.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&candidate)
+            && meta.file_type().is_file()
         {
-            return Err(ExportError::Io {
-                path: ad_src.display().to_string(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "adapter_dir overlaps staging destination out_dir/adapter",
-                ),
-            });
-        }
-        if ad_dst.exists() {
-            fs::remove_dir_all(&ad_dst).map_err(|source| ExportError::Io {
-                path: ad_dst.display().to_string(),
+            fs::copy(&candidate, ad_dst.join(name)).map_err(|source| ExportError::Io {
+                path: candidate.display().to_string(),
                 source,
             })?;
-        }
-        fs::create_dir_all(&ad_dst).map_err(|source| ExportError::Io {
-            path: ad_dst.display().to_string(),
-            source,
-        })?;
-        for &name in SAFE_ADAPTER_FILES {
-            let candidate = ad_src.join(name);
-            if let Ok(meta) = fs::symlink_metadata(&candidate)
-                && meta.file_type().is_file()
-            {
-                fs::copy(&candidate, ad_dst.join(name)).map_err(|source| ExportError::Io {
-                    path: candidate.display().to_string(),
-                    source,
-                })?;
-                copied_adapter.push(name);
-            }
+            copied_adapter.push(name);
         }
     }
     Ok(copied_adapter)
@@ -814,6 +1070,30 @@ fn render_model_index_yaml(spec: &ModelStageSpec, tuned: &EvalReport) -> String 
     )
 }
 
+fn render_adapter_load_block(spec: &ModelStageSpec, copied_adapter: &[&str]) -> String {
+    let has_loadable_adapter = copied_adapter.contains(&"adapter_config.json")
+        && copied_adapter.contains(&"adapter_model.safetensors");
+    if !has_loadable_adapter {
+        return String::new();
+    }
+    format!(
+        r#"
+## Loading the `SafeTensors` PEFT Adapter
+
+```python
+from peft import PeftModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+base = AutoModelForCausalLM.from_pretrained("{base_model}", torch_dtype="bfloat16")
+model = PeftModel.from_pretrained(base, "{repo_id}", subfolder="adapter")
+tokenizer = AutoTokenizer.from_pretrained("{base_model}")
+```
+"#,
+        base_model = spec.base_model,
+        repo_id = spec.repo_id,
+    )
+}
+
 fn render_model_card(
     spec: &ModelStageSpec,
     tuned: &EvalReport,
@@ -857,9 +1137,10 @@ fn render_model_card(
     let export_blurb = spec.export_method.as_deref().unwrap_or(
         "LoRA weights were fused into BF16 SafeTensors with tied `lm_head.weight` materialized and converted/quantized to GGUF so the model runs directly through `mesh-llm serve` without requiring native `--lora` support.",
     );
+    let adapter_load_block = render_adapter_load_block(spec, copied_adapter);
 
     format!(
-        r#"---
+        r"---
 license: apache-2.0
 base_model: {base_model}
 base_model_relation: finetune
@@ -906,22 +1187,11 @@ mesh-llm serve --local-model-only --model ./{gguf} --ctx-size 4096 --parallel 1 
 # Upstream llama.cpp OpenAI-compatible server
 llama-server -m ./{gguf} -c 4096 -np 1 --port 9337
 ```
-
-## Loading the `SafeTensors` PEFT Adapter
-
-```python
-from peft import PeftModel
-from transformers import AutoModelForCausalLM, AutoTokenizer
-
-base = AutoModelForCausalLM.from_pretrained("{base_model}", torch_dtype="bfloat16")
-model = PeftModel.from_pretrained(base, "{repo_id}", subfolder="adapter")
-tokenizer = AutoTokenizer.from_pretrained("{base_model}")
-```
-
+{adapter_load_block}
 ## Gate 0 Verdict
 
 Automated verdict: **`{decision}`**
-"#,
+",
         base_model = spec.base_model,
         ds_repo = spec.dataset_repo_id,
         repo_id = spec.repo_id,
@@ -945,7 +1215,32 @@ pub fn stage_model_repo(spec: &ModelStageSpec) -> Result<PathBuf, ExportError> {
         .transpose()?;
     distill_verify::validate_matched_cohort(&base, &tuned).map_err(ExportError::CohortMismatch)?;
 
-    let verdict = evaluate_go_no_go(&base.summary, &tuned.summary, GateThresholds::default());
+    // Validate all explicitly supplied optional artefacts upfront before writing to `out_dir`.
+    let clean_run_config = spec
+        .run_config_path
+        .as_deref()
+        .map(load_sanitized_config_file)
+        .transpose()?;
+    let clean_dpo_config = spec
+        .dpo_config_path
+        .as_deref()
+        .map(load_sanitized_config_file)
+        .transpose()?;
+    let validated_adapter_src = spec
+        .adapter_dir
+        .as_deref()
+        .map(|ad| validate_adapter_dir_upfront(ad, &spec.out_dir))
+        .transpose()?;
+
+    let clean_base = sanitize_eval_report(&base);
+    let clean_tuned = sanitize_eval_report(&tuned);
+    let clean_teacher = teacher_loaded.as_ref().map(sanitize_eval_report);
+
+    let verdict = evaluate_go_no_go(
+        &clean_base.summary,
+        &clean_tuned.summary,
+        GateThresholds::default(),
+    );
     let base_name = spec
         .base_report
         .file_name()
@@ -956,7 +1251,7 @@ pub fn stage_model_repo(spec: &ModelStageSpec) -> Result<PathBuf, ExportError> {
         .map_or("eval-tuned.json", |n| {
             n.to_str().unwrap_or("eval-tuned.json")
         });
-    let teacher_ref = teacher_loaded.as_ref().map(|tr| {
+    let teacher_ref = clean_teacher.as_ref().map(|tr| {
         let t_name = spec
             .teacher_report
             .as_deref()
@@ -965,8 +1260,13 @@ pub fn stage_model_repo(spec: &ModelStageSpec) -> Result<PathBuf, ExportError> {
             .unwrap_or("eval-teacher.json");
         (t_name, tr)
     });
-    let comparison_md =
-        format_comparison_markdown(base_name, &base, tuned_name, &tuned, teacher_ref);
+    let comparison_md = format_comparison_markdown(
+        base_name,
+        &clean_base,
+        tuned_name,
+        &clean_tuned,
+        teacher_ref,
+    );
 
     fs::create_dir_all(&spec.out_dir).map_err(|source| ExportError::Io {
         path: spec.out_dir.display().to_string(),
@@ -978,17 +1278,24 @@ pub fn stage_model_repo(spec: &ModelStageSpec) -> Result<PathBuf, ExportError> {
             source,
         }
     })?;
-    write_sanitized_eval_report(&base, &spec.out_dir.join("eval-base.json"))?;
-    write_sanitized_eval_report(&tuned, &spec.out_dir.join("eval-tuned.json"))?;
-    if let Some(tr) = &teacher_loaded {
-        write_sanitized_eval_report(tr, &spec.out_dir.join("eval-teacher.json"))?;
+    write_sanitized_eval_report(&clean_base, &spec.out_dir.join("eval-base.json"))?;
+    write_sanitized_eval_report(&clean_tuned, &spec.out_dir.join("eval-tuned.json"))?;
+    let teacher_dest = spec.out_dir.join("eval-teacher.json");
+    if let Some(tr) = &clean_teacher {
+        write_sanitized_eval_report(tr, &teacher_dest)?;
+    } else {
+        remove_file_if_exists(&teacher_dest)?;
     }
 
-    let telemetry_lines = stage_training_telemetry(spec)?;
-    let copied_adapter = copy_safe_adapter_files(spec)?;
+    let telemetry_lines = stage_training_telemetry(
+        &spec.out_dir,
+        clean_run_config.as_ref(),
+        clean_dpo_config.as_ref(),
+    )?;
+    let copied_adapter = copy_safe_adapter_files(&spec.out_dir, validated_adapter_src.as_deref())?;
     let readme = render_model_card(
         spec,
-        &tuned,
+        &clean_tuned,
         &comparison_md,
         &telemetry_lines,
         &copied_adapter,

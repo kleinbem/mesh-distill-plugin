@@ -1,4 +1,12 @@
 //! Sandboxed deterministic execution graders for SQLite SQL, `jq`, and Python (`v2`–`v4.1`).
+//!
+//! # Threat Model
+//!
+//! These graders are designed for local-operator benchmark evaluation and distillation dataset
+//! curation. The Python runner applies defense-in-depth in-process restrictions (`-I -S -B`,
+//! cleared environment, isolated scratch working directory, `setrlimit`, AST allowlisting,
+//! restricted builtins, and `sys.addaudithook`) rather than OS-level container/namespace
+//! isolation, and should not be exposed as a multi-tenant untrusted code execution service.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};

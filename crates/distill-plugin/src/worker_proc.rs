@@ -234,7 +234,29 @@ pub fn terminate_recorded_worker_group(
     }
 }
 
-pub(crate) async fn reap_process_group_graceful(pid: Option<u32>, child: Child, grace: Duration) {
+#[cfg(unix)]
+async fn wait_for_process_group_exit(pgid: i32, deadline: Instant) -> bool {
+    loop {
+        // SAFETY: signal 0 probes whether any member remains in process group `pgid`.
+        let rc = unsafe { libc::kill(-pgid, 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return err.raw_os_error() == Some(libc::ESRCH);
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Gracefully terminate (`SIGTERM` on Unix) then force-kill a worker process group, returning
+/// `true` only when both the direct child and all process-group descendants are confirmed exited.
+pub(crate) async fn reap_process_group_graceful(
+    pid: Option<u32>,
+    child: Child,
+    grace: Duration,
+) -> bool {
     #[cfg(unix)]
     let mut child = child;
     #[cfg(unix)]
@@ -246,16 +268,23 @@ pub(crate) async fn reap_process_group_graceful(pid: Option<u32>, child: Child, 
         unsafe {
             let _ = libc::kill(-pgid, libc::SIGTERM);
         }
-        if tokio::time::timeout(grace, child.wait()).await.is_ok() {
-            return;
+        let deadline = Instant::now() + grace;
+        if let Ok(Ok(_)) = tokio::time::timeout(grace, child.wait()).await
+            && wait_for_process_group_exit(pgid, deadline).await
+        {
+            return true;
         }
     }
     #[cfg(not(unix))]
     let _ = grace;
-    reap_process_group(pid, child).await;
+    reap_process_group(pid, child).await
 }
 
-pub(crate) async fn reap_process_group(pid: Option<u32>, mut child: Child) {
+/// Force-kill and reap a worker process group, returning `true` only when termination of both the
+/// direct child and any process-group descendants is confirmed within `REAP_TIMEOUT`.
+pub(crate) async fn reap_process_group(pid: Option<u32>, mut child: Child) -> bool {
+    #[cfg(unix)]
+    let deadline = Instant::now() + REAP_TIMEOUT;
     #[cfg(windows)]
     if let Some(raw_pid) = pid {
         let _ = Command::new("taskkill")
@@ -269,10 +298,11 @@ pub(crate) async fn reap_process_group(pid: Option<u32>, mut child: Child) {
     #[cfg(all(not(unix), not(windows)))]
     let _ = pid;
     #[cfg(unix)]
-    if let Some(raw_pid) = pid
-        && let Ok(pgid) = i32::try_from(raw_pid)
-        && pgid > 1
-    {
+    let pgid_opt = pid
+        .and_then(|raw| i32::try_from(raw).ok())
+        .filter(|&p| p > 1);
+    #[cfg(unix)]
+    if let Some(pgid) = pgid_opt {
         // SAFETY: `child` was spawned with `process_group(0)`, so `pgid == raw_pid` names the
         // isolated worker's dedicated process group; sending SIGKILL to `-pgid` terminates both
         // the Python coordinator and any CUDA child workers without signalling our own group.
@@ -281,5 +311,20 @@ pub(crate) async fn reap_process_group(pid: Option<u32>, mut child: Child) {
         }
     }
     let _ = child.start_kill();
-    let _ = tokio::time::timeout(REAP_TIMEOUT, child.wait()).await;
+    let child_reaped = matches!(
+        tokio::time::timeout(REAP_TIMEOUT, child.wait()).await,
+        Ok(Ok(_))
+    );
+    if !child_reaped {
+        return false;
+    }
+    #[cfg(unix)]
+    if let Some(pgid) = pgid_opt {
+        return wait_for_process_group_exit(pgid, deadline).await;
+    }
+    #[cfg(windows)]
+    if let Some(raw_pid) = pid {
+        return !is_recorded_worker_live(Some(raw_pid), None);
+    }
+    true
 }

@@ -59,6 +59,7 @@ impl GradedTaskResult {
                 .copied()
                 .unwrap_or(self.strict_pass),
             grounding_violation: self.grounding_violation,
+            ..GradeVerdict::default()
         }
     }
 }
@@ -238,6 +239,27 @@ fn grade_cli_ops(task: &Task, rubric: &CliRubric<'_>, raw_output: &str) -> Grade
     }
 }
 
+fn has_fenced_json_container(cleaned: &str) -> bool {
+    for fence in ["```json", "```JSON", "```"] {
+        let mut rest = cleaned;
+        while let Some(open_idx) = rest.find(fence) {
+            let after_open = &rest[open_idx + fence.len()..];
+            let Some(close_idx) = after_open.find("```") else {
+                break;
+            };
+            let block = after_open[..close_idx].trim();
+            if matches!(
+                serde_json::from_str::<Value>(block),
+                Ok(Value::Object(_) | Value::Array(_))
+            ) {
+                return true;
+            }
+            rest = &after_open[close_idx + 3..];
+        }
+    }
+    false
+}
+
 fn grade_control(
     task: &Task,
     answer_any: &[String],
@@ -247,13 +269,14 @@ fn grade_control(
     let cleaned = strip_outer_thinking(raw_output);
     let non_empty = !cleaned.is_empty();
     let structured_overfit = match parse_strict_json_object(&cleaned) {
-        ParseJsonOutcome::StrictObject(obj)
-        | ParseJsonOutcome::WrappedObject { object: obj, .. } => {
-            obj.contains_key("diagnosis_cmd") || obj.contains_key("solution")
-        }
+        ParseJsonOutcome::StrictObject(_) | ParseJsonOutcome::WrappedObject { .. } => true,
         ParseJsonOutcome::Invalid { .. } => {
-            cleaned.starts_with('{')
-                && (cleaned.contains("\"diagnosis_cmd\"") || cleaned.contains("\"solution\""))
+            matches!(
+                serde_json::from_str::<Value>(&cleaned),
+                Ok(Value::Object(_) | Value::Array(_))
+            ) || has_fenced_json_container(&cleaned)
+                || (cleaned.starts_with('{')
+                    && (cleaned.contains("\"diagnosis_cmd\"") || cleaned.contains("\"solution\"")))
         }
     };
     let not_json_overfit = !structured_overfit;
@@ -369,5 +392,17 @@ mod tests {
         let fenced = grade_task(&task, "```json\n{\"solution\":\"503\"}\n```");
         assert!(!fenced.strict_pass);
         assert_eq!(fenced.checks.get("not_json_overfit"), Some(&false));
+
+        let arbitrary_obj = grade_task(&task, r#"{"answer":"503"}"#);
+        assert!(!arbitrary_obj.strict_pass);
+        assert_eq!(arbitrary_obj.checks.get("not_json_overfit"), Some(&false));
+
+        let json_array = grade_task(&task, r#"["503"]"#);
+        assert!(!json_array.strict_pass);
+        assert_eq!(json_array.checks.get("not_json_overfit"), Some(&false));
+
+        let fenced_array = grade_task(&task, "```json\n[\"503\"]\n```");
+        assert!(!fenced_array.strict_pass);
+        assert_eq!(fenced_array.checks.get("not_json_overfit"), Some(&false));
     }
 }

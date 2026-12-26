@@ -85,11 +85,12 @@ fn verify_suite_references(tasks_path: &Path) -> Result<()> {
                 verified_exec += 1;
             }
             TaskSpec::Control { .. } => {
-                if let Some(ref_ans) = task
+                let ref_ans = task
                     .raw_json
                     .get("reference_answer")
-                    .and_then(serde_json::Value::as_str)
-                {
+                    .or_else(|| task.raw_json.get("reference_solution"))
+                    .and_then(serde_json::Value::as_str);
+                if let Some(ref_ans) = ref_ans {
                     let graded = grade_task(task, ref_ans);
                     if !graded.strict_pass {
                         bail!(
@@ -100,6 +101,11 @@ fn verify_suite_references(tasks_path: &Path) -> Result<()> {
                         );
                     }
                     verified_replay += 1;
+                } else if task.split == distill_core::Split::TrainReplay {
+                    bail!(
+                        "train_replay task {} missing reference_answer/reference_solution",
+                        task.id
+                    );
                 }
             }
             TaskSpec::Exec {

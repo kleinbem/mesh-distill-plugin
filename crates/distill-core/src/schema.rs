@@ -82,6 +82,14 @@ pub enum SchemaError {
         /// Human-readable validation message.
         detail: String,
     },
+    /// Two trainable tasks normalize to the same prompt string.
+    #[error("duplicate normalized training prompt shared by `{first_id}` and `{second_id}`")]
+    DuplicateTrainPrompt {
+        /// ID of the first task using the normalized prompt.
+        first_id: String,
+        /// ID of the conflicting task using the same normalized prompt.
+        second_id: String,
+    },
 }
 
 /// Error returned when parsing a [`Split`], [`CliTool`], or [`CliCategory`] from a string fails.
@@ -493,6 +501,13 @@ fn build_task_spec(
             line: line_no,
             detail: "exec task missing exec_kind".to_string(),
         })?;
+        if wire.public_cases.is_empty() && wire.hidden_cases.is_empty() {
+            return Err(SchemaError::InvalidTask {
+                path: path_str.to_string(),
+                line: line_no,
+                detail: "exec task must define at least one public or hidden test case".to_string(),
+            });
+        }
         TaskSpec::Exec {
             exec_kind,
             schema_mode: wire.schema_mode,
@@ -565,6 +580,19 @@ pub fn load_tasks_with_sha256(
         if trimmed.is_empty() {
             continue;
         }
+        let raw_json: Value =
+            serde_json::from_str(trimmed).map_err(|source| SchemaError::Json {
+                path: display_path(),
+                line: line_no,
+                source,
+            })?;
+        if !raw_json.is_object() {
+            return Err(SchemaError::InvalidTask {
+                path: display_path(),
+                line: line_no,
+                detail: "task row must be a JSON object".to_string(),
+            });
+        }
         let wire: RawTaskWire =
             serde_json::from_str(trimmed).map_err(|source| SchemaError::Json {
                 path: display_path(),
@@ -590,12 +618,6 @@ pub fn load_tasks_with_sha256(
             continue;
         }
 
-        let raw_json: Value =
-            serde_json::from_str(trimmed).map_err(|source| SchemaError::Json {
-                path: display_path(),
-                line: line_no,
-                source,
-            })?;
         let path_str = display_path();
         let (id, split, prompt, system_prompt, spec) = build_task_spec(wire, &path_str, line_no)?;
         tasks.push(Task {
@@ -666,6 +688,18 @@ pub fn normalize_outer_thinking(text: &str) -> Result<String, &'static str> {
                 }
             }
         }
+        if out.trim().is_empty() && rest.starts_with('"') {
+            let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            if let Some(Ok(_)) = stream.next() {
+                let consumed = stream.byte_offset();
+                let trailing = rest[consumed..].trim_start();
+                if consumed > 0 && (trailing.is_empty() || trailing.starts_with("<think>")) {
+                    out.push_str(&rest[..consumed]);
+                    idx += consumed;
+                    continue;
+                }
+            }
+        }
 
         let ch = rest.chars().next().unwrap_or('\0');
         out.push(ch);
@@ -691,6 +725,52 @@ pub fn normalize_prompt(text: &str) -> String {
         out.push_str(word);
     }
     out
+}
+
+/// Return `true` if `text` equals or embeds any normalized held-out prompt from `blocked` on
+/// token/non-alphanumeric boundaries.
+#[must_use]
+pub fn contains_blocked_prompt(text: &str, blocked: &std::collections::BTreeSet<String>) -> bool {
+    if blocked.is_empty() {
+        return false;
+    }
+    let norm = normalize_prompt(text);
+    if norm.is_empty() {
+        return false;
+    }
+    if blocked.contains(&norm) {
+        return true;
+    }
+    for pat in blocked {
+        if pat.is_empty() || pat.len() > norm.len() {
+            continue;
+        }
+        let pat_starts_alnum = pat.chars().next().is_some_and(char::is_alphanumeric);
+        let pat_ends_alnum = pat.chars().last().is_some_and(char::is_alphanumeric);
+        let mut search_from = 0_usize;
+        while let Some(rel) = norm[search_from..].find(pat.as_str()) {
+            let start = search_from + rel;
+            let end = start + pat.len();
+            let left_ok = start == 0
+                || !pat_starts_alnum
+                || !norm[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric);
+            let right_ok = end == norm.len()
+                || !pat_ends_alnum
+                || !norm[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric);
+            if left_ok && right_ok {
+                return true;
+            }
+            let step = norm[start..].chars().next().map_or(1, char::len_utf8);
+            search_from = start + step;
+        }
+    }
+    false
 }
 
 /// Result of parsing a raw model output expecting a strict JSON object.
@@ -741,9 +821,12 @@ pub fn parse_strict_json_object(raw: &str) -> ParseJsonOutcome {
     }
 
     for fence in ["```json", "```JSON", "```"] {
-        if let Some(after_open) = cleaned.find(fence).map(|i| &cleaned[i + fence.len()..])
-            && let Some(close_idx) = after_open.find("```")
-        {
+        let mut rest = cleaned.as_str();
+        while let Some(open_idx) = rest.find(fence) {
+            let after_open = &rest[open_idx + fence.len()..];
+            let Some(close_idx) = after_open.find("```") else {
+                break;
+            };
             let block = after_open[..close_idx].trim();
             if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(block) {
                 return ParseJsonOutcome::WrappedObject {
@@ -751,6 +834,7 @@ pub fn parse_strict_json_object(raw: &str) -> ParseJsonOutcome {
                     reason: "wrapped in non-JSON text or markdown fence".to_string(),
                 };
             }
+            rest = &after_open[close_idx + 3..];
         }
     }
 
@@ -825,6 +909,35 @@ pub fn index_tasks_by_prompt(
     (train, blocked)
 }
 
+/// Build an index of normalized prompts partitioned into trainable tasks and blocked
+/// (`eval`/`control`) prompts, rejecting ambiguous duplicate normalized trainable prompts.
+///
+/// # Errors
+///
+/// Returns [`SchemaError::DuplicateTrainPrompt`] if two trainable tasks normalize to the same
+/// prompt string.
+pub fn try_index_tasks_by_prompt(
+    tasks: &[Task],
+) -> Result<(BTreeMap<String, Task>, std::collections::BTreeSet<String>), SchemaError> {
+    let mut train: BTreeMap<String, Task> = BTreeMap::new();
+    let mut blocked = std::collections::BTreeSet::new();
+    for task in tasks {
+        let norm = normalize_prompt(&task.prompt);
+        if task.split.is_trainable() {
+            if let Some(existing) = train.get(&norm) {
+                return Err(SchemaError::DuplicateTrainPrompt {
+                    first_id: existing.id.clone(),
+                    second_id: task.id.clone(),
+                });
+            }
+            train.insert(norm, task.clone());
+        } else {
+            blocked.insert(norm);
+        }
+    }
+    Ok((train, blocked))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,5 +952,47 @@ mod tests {
             strip_outer_thinking(prose_with_range),
             r#"Range [0, 1). "502""#
         );
+    }
+
+    #[test]
+    fn normalize_outer_thinking_preserves_top_level_json_strings() {
+        assert_eq!(
+            normalize_outer_thinking(r#""<think>x</think>""#),
+            Ok(r#""<think>x</think>""#.to_string())
+        );
+        assert_eq!(
+            normalize_outer_thinking(r#""<think>unclosed""#),
+            Ok(r#""<think>unclosed""#.to_string())
+        );
+        assert_eq!(
+            normalize_outer_thinking(r#"<think>draft</think>"<think>kept</think>""#),
+            Ok(r#""<think>kept</think>""#.to_string())
+        );
+    }
+
+    #[test]
+    fn parse_strict_json_object_skips_non_object_fences() {
+        let raw = "Note {x}\n```json\n[1, 2]\n```\n```json\n{\"ok\":true}\n```";
+        match parse_strict_json_object(raw) {
+            ParseJsonOutcome::WrappedObject { object, .. } => {
+                assert_eq!(object.get("ok"), Some(&Value::Bool(true)));
+            }
+            other => panic!("expected WrappedObject, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn contains_blocked_prompt_respects_boundaries() {
+        let blocked = std::collections::BTreeSet::from(["Plain control".to_string()]);
+        assert!(contains_blocked_prompt("Plain control", &blocked));
+        assert!(contains_blocked_prompt(
+            "Please answer: Plain   control!",
+            &blocked
+        ));
+        assert!(!contains_blocked_prompt("Plain controller", &blocked));
+        assert!(contains_blocked_prompt(
+            "Plain controller; then Plain control.",
+            &blocked
+        ));
     }
 }

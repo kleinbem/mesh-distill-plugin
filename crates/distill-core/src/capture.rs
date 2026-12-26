@@ -14,8 +14,9 @@ use crate::redact::{
     SecretPolicy, messages_have_secrets, redact_messages, redact_text, text_has_secrets,
 };
 use crate::schema::{
-    ChatMessage, ParseJsonOutcome, SchemaError, Task, TaskSpec, index_tasks_by_prompt, load_tasks,
-    normalize_outer_thinking, normalize_prompt, parse_strict_json_object, strip_outer_thinking,
+    ChatMessage, ParseJsonOutcome, SchemaError, Task, TaskSpec, contains_blocked_prompt,
+    index_tasks_by_prompt, load_tasks, normalize_outer_thinking, normalize_prompt,
+    parse_strict_json_object, strip_outer_thinking, try_index_tasks_by_prompt,
 };
 
 /// Errors produced during `#3298` capture dataset preparation.
@@ -77,6 +78,28 @@ impl Default for VerificationMode {
     }
 }
 
+/// Outcome of schema evaluation when grading a candidate against a JSON Schema contract.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaEvalStatus {
+    /// Schema was evaluated normally against the candidate output.
+    #[default]
+    Evaluated,
+    /// Schema itself could not be evaluated (e.g., unsupported keyword, invalid regex pattern,
+    /// unknown type name, broken `$ref`, or evaluation budget exceeded).
+    SchemaError,
+}
+
+impl SchemaEvalStatus {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde skip_serializing_if passes a shared reference"
+    )]
+    const fn is_evaluated(&self) -> bool {
+        matches!(self, Self::Evaluated)
+    }
+}
+
 /// Minimal grading verdict returned by a pluggable deterministic task grader.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GradeVerdict {
@@ -92,6 +115,9 @@ pub struct GradeVerdict {
     pub schema_exact: bool,
     /// Whether a forbidden/unsafe command or operator was detected.
     pub grounding_violation: bool,
+    /// Whether schema evaluation completed normally or failed due to an invalid/unsupported schema.
+    #[serde(default, skip_serializing_if = "SchemaEvalStatus::is_evaluated")]
+    pub schema_eval_status: SchemaEvalStatus,
 }
 
 /// Options controlling [`prepare_dataset`].
@@ -619,9 +645,9 @@ impl PrepAccumulator {
             m.as_object()
                 .and_then(|o| o.get("content"))
                 .and_then(Value::as_str)
-                .is_some_and(|c| blocked_prompts.contains(&normalize_prompt(c)))
+                .is_some_and(|c| contains_blocked_prompt(c, blocked_prompts))
         });
-        if has_blocked_turn || blocked_prompts.contains(&norm) {
+        if has_blocked_turn || contains_blocked_prompt(&user_prompt, blocked_prompts) {
             stats.skipped_eval_or_control_leak += 1;
             return;
         }
@@ -746,7 +772,7 @@ where
     let tasks_path = tasks_path.as_ref();
     let out_dir = out_dir.as_ref();
     let all_tasks = load_tasks(tasks_path, &[])?;
-    let (train_by_prompt, blocked_prompts) = index_tasks_by_prompt(&all_tasks);
+    let (train_by_prompt, blocked_prompts) = try_index_tasks_by_prompt(&all_tasks)?;
 
     let mut stats = PrepareStats::default();
     let mut acc = PrepAccumulator::new();
@@ -1165,9 +1191,9 @@ impl PrepAccumulator {
             m.as_object()
                 .and_then(|o| o.get("content"))
                 .and_then(Value::as_str)
-                .is_some_and(|c| blocked_prompts.contains(&normalize_prompt(c)))
+                .is_some_and(|c| contains_blocked_prompt(c, blocked_prompts))
         });
-        if has_blocked_turn || blocked_prompts.contains(&norm) {
+        if has_blocked_turn || contains_blocked_prompt(&user_prompt, blocked_prompts) {
             stats.skipped_eval_or_control_leak += 1;
             return;
         }

@@ -134,8 +134,18 @@ fn write_mock_quantize(dir: &Path) -> PathBuf {
     write_wrapper_script(dir, "mock-quantize", &py)
 }
 
-fn write_mock_mesh_llm_auto_server(dir: &Path, delay_secs: f64) -> PathBuf {
+fn write_mock_mesh_llm_auto_server(
+    dir: &Path,
+    delay_secs: f64,
+    post_marker: Option<&Path>,
+) -> PathBuf {
     let py = dir.join("mock_mesh_llm_serve.py");
+    let marker_stmt = post_marker.map_or_else(String::new, |p| {
+        format!(
+            "        pathlib.Path({:?}).write_text('in_post', encoding='utf-8')\n",
+            p.to_string_lossy()
+        )
+    });
     fs::write(
         &py,
         format!(
@@ -156,12 +166,14 @@ fn write_mock_mesh_llm_auto_server(dir: &Path, delay_secs: f64) -> PathBuf {
                 "    def do_POST(self):\n",
                 "        n = int(self.headers.get('Content-Length', '0'))\n",
                 "        raw = self.rfile.read(n).decode('utf-8')\n",
+                "{marker_stmt}",
                 "        if {delay} > 0: time.sleep({delay})\n",
                 "        ans = 'A deterministic plain-text answer.' if 'plain text' in raw else json.dumps({{'kind':'sql','solution':'SELECT 1;','why':'ok'}})\n",
                 "        body = json.dumps({{'id':'cmpl','model':model_id,'choices':[{{'index':0,'finish_reason':'stop','message':{{'role':'assistant','content':ans}}}}]}}).encode()\n",
                 "        self.send_response(200); self.send_header('Content-Type','application/json'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)\n",
                 "http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()\n",
             ),
+            marker_stmt = marker_stmt,
             delay = delay_secs,
         ),
     )
@@ -394,7 +406,7 @@ async fn auto_serve_promotes_go_candidate() -> Result<()> {
     let (worker_script, tasks_path) = write_export_worker_and_tasks(dir.path())?;
     let base_report_path = dir.path().join("base-report.json");
     write_failing_baseline_report(&tasks_path, &base_report_path).await?;
-    let fast_srv = write_mock_mesh_llm_auto_server(dir.path(), 0.0);
+    let fast_srv = write_mock_mesh_llm_auto_server(dir.path(), 0.0, None);
 
     // 1. Hands-free auto_serve -> GO -> atomic active.json promotion!
     let slot_dir = dir.path().join("slot-auto");
@@ -464,7 +476,8 @@ async fn auto_serve_yields_on_host_inference() -> Result<()> {
     let (worker_script, tasks_path) = write_export_worker_and_tasks(dir.path())?;
     let base_report_path = dir.path().join("base-report.json");
     write_failing_baseline_report(&tasks_path, &base_report_path).await?;
-    let slow_srv = write_mock_mesh_llm_auto_server(dir.path(), 4.0);
+    let post_marker = dir.path().join("in_post.marker");
+    let slow_srv = write_mock_mesh_llm_auto_server(dir.path(), 4.0, Some(&post_marker));
     let sup = TrainerSupervisor::new(
         store.clone(),
         PYTHON_BIN.clone(),
@@ -508,9 +521,16 @@ async fn auto_serve_yields_on_host_inference() -> Result<()> {
         sleep(Duration::from_millis(30)).await;
     }
 
-    // Give the evaluator time to enter the 4s slow HTTP /v1/chat/completions call, then verify
-    // preemption kills the ephemeral server promptly instead of blocking for the full 4s delay.
-    sleep(Duration::from_millis(250)).await;
+    // Wait deterministically until the evaluator has actually entered the 4s slow HTTP
+    // /v1/chat/completions request before injecting inference preemption.
+    let post_deadline = Instant::now() + Duration::from_secs(10);
+    while !post_marker.is_file() {
+        assert!(
+            Instant::now() < post_deadline,
+            "evaluator did not reach /v1/chat/completions before preemption"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
     let preempt_start = Instant::now();
     sup.apply_observation_batch(proto::InferenceObservationBatch {
         host_generation: 1,

@@ -27,10 +27,15 @@ def _normalize_prompt(text: str) -> str:
     return " ".join(text.split()).lower()
 
 
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
 def _write_and_verify_suite(out_path: Path, payload: str) -> bool:
     tmp_path = out_path.with_suffix(".jsonl.tmp")
-    tmp_path.write_text(payload, encoding="utf-8")
     try:
+        tmp_path.write_text(payload, encoding="utf-8")
         bin_path = shutil.which("mesh-distill")
         if bin_path:
             subprocess.run([bin_path, "verify-suite", "--tasks", str(tmp_path)], check=True)  # noqa: S603
@@ -96,10 +101,10 @@ def _load_v2_base(
             replay.append(t)
         elif t["split"] == "control":
             control.append(t)
-    assert len(train_jq) == 50, f"expected 50 v2 train jq, got {len(train_jq)}"
-    assert len(eval_jq) == 15, f"expected 15 v2 eval jq, got {len(eval_jq)}"
-    assert len(replay) == 15, f"expected 15 v2 replay, got {len(replay)}"
-    assert len(control) == 10, f"expected 10 v2 control, got {len(control)}"
+    _require(len(train_jq) == 50, f"expected 50 v2 train jq, got {len(train_jq)}")
+    _require(len(eval_jq) == 15, f"expected 15 v2 eval jq, got {len(eval_jq)}")
+    _require(len(replay) == 15, f"expected 15 v2 replay, got {len(replay)}")
+    _require(len(control) == 10, f"expected 10 v2 control, got {len(control)}")
     return train_jq, eval_jq, replay, control
 
 
@@ -1861,7 +1866,7 @@ def _build_new_train_jq() -> list[dict[str, Any]]:
         '[.[] | split("_") | .[0] + ([.[1:][] | (.[0:1] | ascii_upcase) + .[1:]] | join(""))]',
     )
 
-    assert len(tasks) == 150, f"expected 150 new train jq tasks, got {len(tasks)}"
+    _require(len(tasks) == 150, f"expected 150 new train jq tasks, got {len(tasks)}")
     return tasks
 
 
@@ -2451,7 +2456,7 @@ def _build_new_eval_jq() -> list[dict[str, Any]]:
         '[.[] | select(.status != "cancelled")] | group_by(.owner) | map({owner: .[0].owner, hours: (map(.hours) | add)}) | sort_by([-.hours, .owner])[:3]',
     )
 
-    assert len(tasks) == 35, f"expected 35 new eval jq tasks, got {len(tasks)}"
+    _require(len(tasks) == 35, f"expected 35 new eval jq tasks, got {len(tasks)}")
     return tasks
 
 
@@ -2543,9 +2548,11 @@ def main() -> int:
         seen_prompts[norm] = task["id"]
 
     jq_count = sum(1 for t in all_tasks if t.get("task_type") == "exec")
-    replay_count = sum(
-        1 for t in all_tasks if t["split"] == "train_replay" and "reference_answer" in t
-    )
+    replay_tasks = [t for t in all_tasks if t["split"] == "train_replay"]
+    for t in replay_tasks:
+        has_ref = isinstance(t.get("reference_answer") or t.get("reference_solution"), str)
+        _require(has_ref, f"train_replay task missing reference answer: {t['id']}")
+    replay_count = len(replay_tasks)
 
     payload = "".join(json.dumps(task, separators=(",", ":")) + "\n" for task in all_tasks)
     verified = _write_and_verify_suite(out_path, payload)

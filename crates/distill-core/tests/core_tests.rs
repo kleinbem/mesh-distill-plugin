@@ -32,8 +32,8 @@ fn strict_vs_fence_wrapped_json_is_distinguished() {
 
 fn write_sample_fixture_files(tasks_path: &std::path::Path, capture_path: &std::path::Path) {
     let tasks = [
-        json!({"id":"train-1","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Count active nodes","public_cases":[],"hidden_cases":[]}),
-        json!({"id":"eval-1","split":"eval","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Secret held-out eval query","public_cases":[],"hidden_cases":[]}),
+        json!({"id":"train-1","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Count active nodes","public_cases":[{"setup_sql":"SELECT 1;","expected":[[1]]}],"hidden_cases":[]}),
+        json!({"id":"eval-1","split":"eval","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Secret held-out eval query","public_cases":[{"setup_sql":"SELECT 1;","expected":[[1]]}],"hidden_cases":[]}),
     ];
     fs::write(
         tasks_path,
@@ -117,6 +117,7 @@ fn prepare_recovers_verified_drafts_mines_dpo_and_blocks_leaks() {
                 strict_pass: style + rea == 100,
                 schema_exact: obj_opt.is_some(),
                 grounding_violation: false,
+                ..GradeVerdict::default()
             }
         },
     )
@@ -157,14 +158,15 @@ fn grade_select_sql(expected_sql: &str, raw: &str) -> GradeVerdict {
         strict_pass: style + rea == 100,
         schema_exact: obj_opt.is_some(),
         grounding_violation: false,
+        ..GradeVerdict::default()
     }
 }
 
 fn write_truncated_draft_fixtures(tasks_path: &std::path::Path, capture_path: &std::path::Path) {
     let tasks = [
-        json!({"id":"t-blocked","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Blocked truncated rescue","public_cases":[],"hidden_cases":[]}),
-        json!({"id":"t-dpo","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Skip truncated DPO","public_cases":[],"hidden_cases":[]}),
-        json!({"id":"t-null","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Null truncated legacy row","public_cases":[],"hidden_cases":[]}),
+        json!({"id":"t-blocked","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Blocked truncated rescue","public_cases":[{"setup_sql":"SELECT 1;","expected":[[1]]}],"hidden_cases":[]}),
+        json!({"id":"t-dpo","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Skip truncated DPO","public_cases":[{"setup_sql":"SELECT 1;","expected":[[1]]}],"hidden_cases":[]}),
+        json!({"id":"t-null","split":"train","task_type":"exec","exec_kind":"sql","schema_mode":"plan_first","prompt":"Null truncated legacy row","public_cases":[{"setup_sql":"SELECT 1;","expected":[[1]]}],"hidden_cases":[]}),
     ];
     fs::write(
         tasks_path,
@@ -474,13 +476,42 @@ fn load_tasks_rejects_invalid_rubric_regex_and_duplicate_task_ids() {
     fs::write(
         &dup_id_path,
         concat!(
-            r#"{"id":"dup-1","split":"train","task_type":"exec","exec_kind":"jq","prompt":"A"}"#,
+            r#"{"id":"dup-1","split":"train","task_type":"exec","exec_kind":"jq","prompt":"A","public_cases":[{"input":1,"expected":1}]}"#,
             "\n",
-            r#"{"id":"dup-1","split":"eval","task_type":"exec","exec_kind":"jq","prompt":"B"}"#,
+            r#"{"id":"dup-1","split":"eval","task_type":"exec","exec_kind":"jq","prompt":"B","public_cases":[{"input":1,"expected":1}]}"#,
         ),
     )
     .unwrap();
     assert!(distill_core::load_tasks(&dup_id_path, &[]).is_err());
+
+    let empty_cases_path = dir.path().join("empty_cases.jsonl");
+    fs::write(
+        &empty_cases_path,
+        r#"{"id":"e-empty","split":"eval","task_type":"exec","exec_kind":"jq","prompt":"No cases"}"#,
+    )
+    .unwrap();
+    assert!(distill_core::load_tasks(&empty_cases_path, &[]).is_err());
+
+    let array_row_path = dir.path().join("array_row.jsonl");
+    fs::write(&array_row_path, r#"["t","control","p"]"#).unwrap();
+    assert!(distill_core::load_tasks(&array_row_path, &[]).is_err());
+    assert!(distill_core::load_tasks(&array_row_path, &[Split::Eval]).is_err());
+
+    let dup_prompt_path = dir.path().join("dup_prompt.jsonl");
+    fs::write(
+        &dup_prompt_path,
+        concat!(
+            r#"{"id":"t-1","split":"train","task_type":"exec","exec_kind":"jq","prompt":"Same   prompt","public_cases":[{"input":1,"expected":1}]}"#,
+            "\n",
+            r#"{"id":"t-2","split":"train","task_type":"exec","exec_kind":"jq","prompt":"Same prompt","public_cases":[{"input":2,"expected":2}]}"#,
+        ),
+    )
+    .unwrap();
+    let loaded = distill_core::load_tasks(&dup_prompt_path, &[]).unwrap();
+    assert!(matches!(
+        distill_core::try_index_tasks_by_prompt(&loaded),
+        Err(distill_core::SchemaError::DuplicateTrainPrompt { .. })
+    ));
 }
 
 #[test]
@@ -619,7 +650,7 @@ fn schema_enums_cli_tasks_and_json_parser_edge_cases() {
         concat!(
             r#"{"id":"cli-1","split":"train","prompt":"Fix linker","expected_tool":"cargo","expected_category":"linker","diagnosis_any":["cargo"],"fix_any":["cargo"]}"#,
             "\n",
-            r#"{"id":"custom-1","split":"eval","task_type":"exec","exec_kind":"jq","prompt":"Run jq","system_prompt":"Custom sys"}"#,
+            r#"{"id":"custom-1","split":"eval","task_type":"exec","exec_kind":"jq","prompt":"Run jq","system_prompt":"Custom sys","public_cases":[{"input":1,"expected":1}]}"#,
             "\n",
         ),
     )
