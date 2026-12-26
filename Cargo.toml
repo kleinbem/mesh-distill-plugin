@@ -1,0 +1,88 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/distill-core",
+    "crates/distill-verify",
+    "crates/distill-export",
+    "crates/distill-plugin",
+    "xtask",
+]
+exclude = ["workers", "benchmarks"]
+
+[workspace.package]
+version = "0.8.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0"
+repository = "https://github.com/kleinbem/mesh-distill-plugin"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+wildcard_imports = "warn"
+redundant_clone = "warn"
+string_add = "warn"
+struct_excessive_bools = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+# Size-optimize cold CLI/MCP/TOML/plugin crates while keeping verification & I/O fast.
+[profile.release.package.clap]
+opt-level = "z"
+[profile.release.package.clap_builder]
+opt-level = "z"
+[profile.release.package.ureq]
+opt-level = "z"
+[profile.release.package.rustls]
+opt-level = "z"
+[profile.release.package.webpki-roots]
+opt-level = "z"
+[profile.release.package.rmcp]
+opt-level = "z"
+[profile.release.package.schemars]
+opt-level = "z"
+[profile.release.package.mesh-llm-plugin]
+opt-level = "z"
+[profile.release.package.mesh-llm-plugin-config]
+opt-level = "z"
+[profile.release.package.toml]
+opt-level = "z"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+hex = "0.4"
+libc = "0.2"
+# v0.81.0 release commit (includes Mesh-LLM/mesh-llm#3298 and Mesh-LLM/mesh-llm#3316).
+mesh-llm-plugin = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "ad237997506ee31297749f656483ab0c14fd093f" }
+regex = "1"
+rusqlite = { version = "0.44", features = ["bundled", "hooks", "limits"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal", "process", "fs"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+uuid = { version = "1", features = ["v4"] }
